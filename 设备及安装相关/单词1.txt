@@ -1,0 +1,247 @@
+### 1. **bin**
+* 缩写：**bin** = **binary**
+* 英文：binary → 二进制
+* 中文含义：指二进制可执行文件（命令、程序）
+
+### 2. **bin.usr-is-merged** 【只是一个 标记目录，真正的二进制文件还是在 /usr/bin 里。】
+* **bin** = binary（二进制）
+* **usr** = Unix System Resources（Unix系统资源）
+* **is merged** = 已合并
+* 中文含义：表示 **bin 已合并到 /usr/bin** 的标记文件。
+
+### 3. **boot**
+* 英文：boot（来自 bootstrap → “拉靴带”）
+* 中文含义：引导、开机启动时需要的内容。
+
+### 4. **cdrom**
+* 缩写：**CD-ROM** = **Compact Disc Read-Only Memory**
+* 英文：紧凑光盘只读存储器
+* 中文含义：光驱（光盘设备）。
+
+### 5. **dev**
+* 缩写：**dev** = **device**
+* 英文：设备
+* 中文含义：设备文件所在目录。
+
+### 6. **etc**
+* 缩写：**etc.** = **et cetera**（拉丁语）
+* 英文：and the rest → 以及其他
+* 中文含义：杂项，这里指 **系统配置文件集合**。
+
+### 7. **home**
+* 英文：home
+* 中文含义：家，表示 **用户的家目录**。
+
+### 8. **lib**
+* 缩写：**lib** = **library**
+* 英文：图书馆，引申为程序函数库
+* 中文含义：【库文件目录】。
+
+### 9. **lib64**
+* **lib** = library（库）
+* **64** = 64-bit（64 位）
+* 中文含义：存放 **64 位的库文件**。
+
+### 10. **lib.usr-is-merged**
+* **lib** = library（库）
+* **usr-is-merged** = 已合并到 /usr
+* 中文含义：标记文件，说明 **/lib 已合并到 /usr/lib**。
+
+### 11. **lost+found**
+* **lost** = 丢失
+* **found** = 找到
+* 中文含义：丢失和找回（用于恢复文件系统出错时的文件片段）。
+
+### 12. **media**
+* 英文：media = medium 的复数 → 媒介、介质
+* 中文含义：存储介质（U 盘、光盘等）。
+
+### 13. **mnt**
+* 缩写：**mnt** = **mount**
+* 英文：挂载
+* 中文含义：【临时挂载点】。
+
+### 14. **opt**
+* 缩写：**opt** = **optional**
+* 英文：可选的
+* 中文含义：【额外可选的软件目录】。
+
+### 15. **proc**
+* 缩写：**proc** = **process**
+* 英文：进程
+* 中文含义：【内核和进程信息的虚拟文件系统】。
+
+### 16. **root**
+* 英文：root = 根
+* 中文含义：这里专指 **超级用户 root 的家目录**。
+
+### 17. **run**
+* 英文：run
+* 中文含义：运行时（运行中使用的数据，如 PID、socket 等）。
+
+### 18. **sbin**
+* 缩写：**sbin** = **system binaries**
+* 英文：系统二进制文件
+* 中文含义：【系统管理程序目录】。
+
+### 19. **sbin.usr-is-merged**
+* **sbin** = system binaries（系统二进制）
+* **usr-is-merged** = 已合并到 /usr
+* 中文含义：说明 **/sbin 已合并到 /usr/sbin**。
+
+### 20. **snap**
+* 英文：snap = 快照
+* 中文含义：【Ubuntu 的 Snap 软件包目录（软件以快照方式挂载）】。
+
+### 21. **srv**
+* 缩写：**srv** = **service**
+* 英文：服务
+* 中文含义：【提供服务用的数据目录】。
+
+### 22. **swap.img**
+
+* **swap** = 交换（虚拟内存）
+* **img** = image（镜像）
+* 中文含义：【交换空间镜像文件】。
+
+### 23. **sys**
+* 缩写：**sys** = **system**
+* 英文：系统
+* 中文含义：内核系统信息接口（虚拟文件系统）。
+
+### 24. **tmp**
+* 缩写：**tmp** = **temporary**
+* 英文：临时的
+* 中文含义：【临时文件目录】。
+
+### 25. **usr**
+* 缩写：历史上常解释为 **Unix System Resources**
+* 英文：用户空间资源
+* 中文含义：【存放大多数用户程序和库】。
+
+### 26. **var**
+* 缩写：**var** = **variable**
+* 英文：可变的
+* 中文含义：【存放经常变化的数据（日志、缓存、邮件队列等）】。
+
+SUBSYSTEM=="tty", ATTRS{serial}=="FTAAML4L", ENV{ID_MM_DEVICE_IGNORE}="1", ATTR{device/latency_timer}="1", SYMLINK+="ttyDXL_follower_right"
+    1. SUBSYSTEM
+        英文：sub + system
+        sub = “子、下级”
+        system = “系统”
+        含义：子系统。
+    3. "tty" tty 来自 teletypewriter（电传打字机）。
+        在 Linux 中表示 【终端/串口子系统】。
+    4. ATTRS
+        英文：attributes（属性，复数）。
+        含义：设备或父设备的属性值。
+        ATTRS{serial} 指设备的 “序列号” 属性。
+    5. {serial}
+        serial = 序列号。
+        含义：硬件的唯一编号（USB 转串口芯片自带的 ID）。
+    7. ENV
+        英文：environment（环境）。
+        含义：设置或修改 环境变量。
+    8. {ID_MM_DEVICE_IGNORE}
+        ID = identifier（标识符）
+        MM = ModemManager（Linux 下的调制解调器管理器）Modem：调制解调器
+        DEVICE（device） = 设备
+        IGNORE（ignore） = 忽略
+        合起来：告诉 ModemManager 忽略这个设备，不要去占用它。
+        把变量 ID_MM_DEVICE_IGNORE 赋值为 1（true，表示启用忽略）。
+    10. ATTR
+        同样来自 attribute（属性）。
+        和 ATTRS 类似，但 【【ATTR 只查找设备本身的属性】】，不会看父设备。
+    11. {device/latency_timer}
+        device = 设备
+        latency = 延迟
+        timer = 计时器
+        合起来：设备的延迟计时器属性。对 USB-串口芯片来说，它决定数据包多久才发一次。
+        把 latency_timer 属性设置为 1 毫秒，表示低延迟。
+    13. SYMLINK
+        英文：symbolic link（符号链接）。symbolic（象征性的）
+        含义：在 /dev/ 下给设备创建一个固定别名。
+    14. +=
+        含义：追加。
+        说明可以为同一个设备创建多个符号链接，而不是覆盖已有的。
+    15. "ttyDXL_follower_right"
+        tty = 终端/串口
+        DXL = Dynamixel（机器人常用的舵机）缩写
+
+
+sudo udevadm control --reload && sudo udevadm trigger
+    sudo
+        翻译：“以超级用户执行”（superuser do）。
+        作用：临时用管理员权限运行后面的命令，因为管理设备与规则通常需要 root 权限。
+
+    udevadm
+        翻译：“udev 设备管理器”（udev admin）。
+        作用：与 udev 守护进程交互的命令行工具。现代系统里 udev 守护进程一般叫 systemd-udevd，但管理命令仍是 udevadm。
+
+    control
+        翻译：“控制”。
+        作用：udevadm 的一个子命令，用来控制/配置 udev 守护进程（例如让它重载规则、调整日志级别等）。
+
+    --reload
+        翻译：“重新加载”。
+        作用：让 udev 守护进程重新读取规则文件（如 /usr/lib/udev/rules.d/、/etc/udev/rules.d/）。
+        说明：很多发行版里 --reload 等价于更明确的 --reload-rules（重载规则）。它只重读规则，不会立刻把新规则应用到已存在的设备——要配合 trigger。
+
+    &&
+        翻译：“并且，仅当前一条成功时才继续”。（shell 的“逻辑与”运算符）
+        作用：只有当 --reload 成功（退出状态为 0），才会继续执行右侧的 sudo udevadm trigger。这样可以避免在规则没成功重载时，错误地去触发设备重处理。
+    udevadm trigger
+        翻译：udev 管理器 触发。
+        作用：为现有设备“触发”一次 uevent（默认通常是 change 事件，除非你用 --action=add 指定），从而让 udev 重新套用规则、重新创建/更新符号链接等。
+        直观理解：不拔线、不重启，模拟一次“设备状态变化”，让新规则立即对已经插着的设备生效。
+    trigger 用的是动词义 → 触发 / 引发 / 激活。
+    具体到 udevadm trigger：
+        就是触发一次事件，让系统“假装”设备发生了变化，从而让 udev 按规则重新处理设备。
+        可以理解为“拉一下扳机 → 让 udev 马上行动”。
+
+设备查询：
+udevadm info --query=property --name=/dev/ttyUSB0 | grep ID_SERIAL_SHORT | cut -d '=' -f2
+udevadm info --query=all --name=/dev/ttyUSB0 | grep ID_SERIAL_SHORT | cut -d '=' -f2
+udevadm info --name=/dev/ttyUSB0 --attribute-walk | grep ATTRS{serial} | head -n 1 | cut -d '"' -f2
+udevadm: Linux系统中的udev设备管理器命令行工具
+info: 显示设备信息
+--name=/dev/ttyUSB0: 指定要查询的设备名称（这里是USB串口设备0）
+--attribute-walk: 递归显示设备的所有属性，包括父设备的属性
+|: 管道符，将前一个命令的输出作为后一个命令的输入
+grep ATTRS{serial}: 过滤出包含 ATTRS{serial} 的行
+head -n 1: 只显示第一行
+tail -n 1：只显示最后一行
+cut -d '"': 以双引号作为分隔符
+-f2: 取第二个字段
+
+udevadm: 设备管理器命令行工具
+    常用命令：
+    1. udevadm info	查看设备属性信息
+        --query=property 
+    2. udevadm monitor	监控设备插拔事件
+    3. udevadm trigger	触发 udev 重新扫描设备
+    4. udevadm control --reload	重新加载 udev 规则
+    5. udevadm settle	等待 udev 处理完所有事件
+
+
+
+
+Docker相关：
+        docker（名词）：码头工人，专门负责 装卸船只货物的人。
+        dock = 码头、船坞
+    Docker 技术的命名就来自这个意思：
+        就像码头工人把货物装到集装箱（container）里，然后船运到世界各地；
+        Docker 软件把程序和依赖打包进“容器（container）”，然后在不同电脑、服务器、云平台上都能运行。
+    所以 Docker 的名字，形象地表达了它的功能。
+镜像（Image）
+    就像软件的安装包，包含程序和运行它所需的环境。
+    比如：一个 Python3.10 的镜像，就带有完整的 Python3.10 解释器和基础库。
+
+容器（Container）
+    是运行中的镜像。相当于你“安装并运行”了这个软件。
+    容器可以随时启动、停止、删除，非常灵活。
+
+Docker 引擎（Docker Engine）
+    Docker 的核心程序，负责管理镜像和容器。
+
+

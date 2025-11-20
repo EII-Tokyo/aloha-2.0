@@ -1,0 +1,110 @@
+udevadm info --query=property --name=/dev/ttyUSB0 | grep ID_SERIAL_SHORT | cut -d '=' -f2
+
+udevadm info --query=all --name=/dev/ttyUSB0 | grep ID_SERIAL_SHORT | cut -d '=' -f2
+
+udevadm info --name=/dev/ttyUSB0 --attribute-walk | grep ATTRS{serial} | head -n 1 | cut -d '"' -f2
+udevadm: Linux系统中的udev设备管理器命令行工具
+info: 显示设备信息
+--name=/dev/ttyUSB0: 指定要查询的设备名称（这里是USB串口设备0）
+--attribute-walk: 递归显示设备的所有属性，包括父设备的属性
+|: 管道符，将前一个命令的输出作为后一个命令的输入
+grep ATTRS{serial}: 过滤出包含 ATTRS{serial} 的行
+head -n 1: 只显示第一行
+tail -n 1：只显示最后一行
+cut -d '"': 以双引号作为分隔符
+-f2: 取第二个字段
+
+udevadm: 设备管理器命令行工具
+    常用命令：
+    1. udevadm info	查看设备属性信息
+        --query=property 
+    2. udevadm monitor	监控设备插拔事件
+    3. udevadm trigger	触发 udev 重新扫描设备
+    4. udevadm control --reload	重新加载 udev 规则
+    5. udevadm settle	等待 udev 处理完所有事件
+
+
+SUBSYSTEM=="tty", ATTRS{serial}=="FTAAML4L", ENV{ID_MM_DEVICE_IGNORE}="1", ATTR{device/latency_timer}="1", SYMLINK+="ttyDXL_follower_right"
+    1. SUBSYSTEM
+        英文：sub + system
+        sub = “子、下级”
+        system = “系统”
+        含义：子系统。
+    3. "tty" tty 来自 teletypewriter（电传打字机）。
+        在 Linux 中表示 终端/串口子系统。
+    4. ATTRS
+        英文：attributes（属性，复数）。
+        含义：设备或父设备的属性值。
+        ATTRS{serial} 指设备的 “序列号” 属性。
+    5. {serial}
+        serial = 序列号。
+        含义：硬件的唯一编号（USB 转串口芯片自带的 ID）。
+    7. ENV
+        英文：environment（环境）。
+        含义：设置或修改 环境变量。
+    8. {ID_MM_DEVICE_IGNORE}
+        ID = identifier（标识符）
+        MM = ModemManager（Linux 下的调制解调器管理器）Modem：调制解调器
+        DEVICE（device） = 设备
+        IGNORE（ignore） = 忽略
+        合起来：告诉 ModemManager 忽略这个设备，不要去占用它。
+        把变量 ID_MM_DEVICE_IGNORE 赋值为 1（true，表示启用忽略）。
+    10. ATTR
+        同样来自 attribute（属性）。
+        和 ATTRS 类似，但 ATTR 只查找设备本身的属性，不会看父设备。
+    11. {device/latency_timer}
+        device = 设备
+        latency = 延迟
+        timer = 计时器
+        合起来：设备的延迟计时器属性。对 USB-串口芯片来说，它决定数据包多久才发一次。
+        把 latency_timer 属性设置为 1 毫秒，表示低延迟。
+    13. SYMLINK
+        英文：symbolic link（符号链接）。symbolic（象征性的）
+        含义：在 /dev/ 下给设备创建一个固定别名。
+    14. +=
+        含义：追加。
+        说明可以为同一个设备创建多个符号链接，而不是覆盖已有的。
+    15. "ttyDXL_follower_right"
+        tty = 终端/串口
+        DXL = Dynamixel（机器人常用的舵机）缩写
+
+
+在 udev 里表示设备属于哪一个内核子系统（比如 tty、usb、block 等）。
+    1. SUBSYSTEM=="tty"
+        SUBSYSTEM 表示设备属于哪一类子系统。
+        这里的 "tty" 表示这个规则只匹配 串口类设备 (终端设备)。
+        举例：USB 转串口设备 /dev/ttyUSB0 就属于 tty 子系统。
+        👉 所以这条规则只对串口设备生效。
+
+
+
+
+
+1. tty 的字面意思
+
+tty 来自英文 teletypewriter（电传打字机）。
+
+早期计算机没有显示器，人们用打字机式的终端输入和输出命令。
+
+后来，“tty” 就成了 【终端设备】 的通用代号。
+
+2. Linux 里的 tty
+
+在 Linux 里，tty 是 终端子系统，主要负责 字符设备的输入/输出。
+
+具体包括：
+
+物理终端：老式的串口终端（通过 RS-232 串口连接）。
+
+虚拟终端：你按下 Ctrl+Alt+F1~F6 切换的控制台，就是 /dev/tty1、/dev/tty2 …。
+
+伪终端 (pty)：SSH、Xshell 这样的远程终端，其实就是伪装成 tty 的一个软件接口。
+
+USB 转串口：比如 /dev/ttyUSB0，就是通过 USB 设备模拟出的串口。
+
+6) TTL
+    Transistor-Transistor Logic（晶体管-晶体管逻辑电平） 的缩写。
+    在 Dynamixel 语境下，指 TTL 半双工 UART 总线（常见 3 针接口：电源、地、数据）
+    特性（和 RS-485 对比理解）：
+    TTL：单端信号、线短/抗干扰一般、接线 3 针、常见于 XL-/XM- 的 TTL 版本。
+    RS-485：差分信号、可长距离/更抗干扰、接线 4 针（A/B + 电源/地）。

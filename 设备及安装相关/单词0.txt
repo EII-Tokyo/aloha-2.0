@@ -1,0 +1,219 @@
+*Prerequisites 前置条件 / 预备要求。
+versions 版本
+LTS＝Long-Term Support，长期支持版，稳定、维护周期长。
+*【scripts and commands 脚本和命令
+*invoke 调用
+*wget：命令行下载工具（走 HTTP/HTTPS）。
+git：代码版本管理/拉取仓库（也走 HTTP/HTTPS 或 SSH）。
+*add-apt-repository：向 APT 增加软件源（需要访问外部服务器）。
+Infrequently 少数情况下
+*mirrors/repositories：软件镜像站/仓库服务器。有时服务器拥塞、故障或地理位置太远，会出现连接超时。处理思路：换一个镜像源、稍后重试，或检查代理设置。
+*librealsense：Intel RealSense 的开源库与工具集。
+
+enterprise 企业
+configuring 配置
+*system-wide 系统范围
+*proxy 代理人
+
+防火墙问题常见做法：设置 /etc/environment 的 http_proxy/https_proxy，以及 /etc/apt/apt.conf.d/ 中的 APT 代理；使用能访问外网的 HTTP/HTTPS 代理地址。
+
+*patching 修补/打补丁：把编译好的模块加载进内核（如 modprobe），或用 DKMS 机制在升级内核后自动重建并加载。
+*inserting 插入/插入驱动：为兼容某些相机功能，对驱动源码/模块做改动。
+*modified 修改的
+
+内核驱动（kernel drivers）：操作系统与硬件沟通的模块。
+
+7) Some OEM/Vendors choose to lock the kernel for modifications. Unlocking this capability may require modification of BIOS settings
+翻译：一些整机厂/设备供应商会把内核锁定，禁止修改。要解锁这种能力，可能需要调整 BIOS 设置。
+讲解：
+锁内核：常见于开启 Secure Boot 或“Kernel Lockdown”，阻止加载未签名或自编译的内核模块。
+BIOS/UEFI 设置：
+典型做法是关闭 Secure Boot，或使用 MOK（Machine Owner Key） 为模块签名并登记。
+不同品牌主板菜单名称略有差异（如 Security、Boot、Secure Boot、Kernel Lockdown）。
+若内核被锁，你可能无法加载 RealSense 所需的已修改驱动。
+
+*dependencies 依赖：完成安装/编译/运行所必需的系统包和开发库（如编译工具链、USB/视频相关库等）
+
+update：先把“可升级清单”更新到最新。
+upgrade：把能“无新增/无卸载”就能升级的包都升级掉。
+*dist-upgrade：处理剩下那些需要新增/删除依赖才能完成的升级（例如新内核或核心库过渡）。
+
+系统/包管理
+
+LTS (Long-Term Support)：长期支持版。
+kernel / stable kernel：内核 / 稳定内核。
+apt-get update / upgrade / dist-upgrade：更新索引 / 升级包 / 允许变更依赖的升级。
+binaries：可执行文件（编译后的产物）。
+*kernel modules：内核模块（如驱动）。
+affected：受影响的、需要一起处理的。
+*dependencies / core packages：依赖 / 核心包。
+pkg-config：包配置查询工具（给出编译/链接参数）。
+dev (development)：开发版（含头文件与静态库）。
+
+构建/编译
+CMake / CMAKE flags：构建系统 / CMake 编译选项（例如 -D...=ON）。
+CUDA：NVIDIA 的通用并行计算平台（GPU 加速）。
+build tools / toolchain：构建工具 / 工具链。
+build-essential：基础编译工具集合（gcc、g++、make）。
+git / wget：代码版本管理 / 网络下载工具。
+
+图形/后端相关
+Linux Backend：此处指与图形/视频/设备交互的底层环境。
+GLFW：跨平台窗口/上下文/输入库（OpenGL）。
+Mesa：开源 OpenGL 实现。
+GLU (OpenGL Utility Library)：OpenGL 实用函数库。
+OpenGL context：OpenGL 渲染上下文。
+
+设备/调度
+udev：用户空间设备管理（热插拔、设备节点）。
+unplug：拔下（设备）。
+at：一次性任务调度工具（在指定时间运行命令）。
+
+开发工具
+IDE (Integrated Development Environment)：集成开发环境。
+Qt Creator：Qt 官方 IDE（支持 CMake/调试/代码补全）。
+
+
+非常好 👍 你是希望我把前面所有英文文档里出现的单词（安装、编译、驱动、CMake、RealSense 等）都**系统地整理出来**，以 **0 基础学习** 为标准。
+
+我会分成几个层次来总结：
+
+1. **最常用日常词（计算机/生活通用）**
+2. **Linux/命令行必备词**
+3. **软件安装/编译相关词**
+4. **RealSense & 驱动相关词**
+5. **专业扩展词（逐步接触）**
+
+---
+
+# 📌 1. 最常用日常词（建议先背，会反复遇到）
+
+| 单词                 | 中文       | 举例                     |
+| ------------------ | -------- | ---------------------- |
+| install            | 安装       | install software 安装软件  |
+| update             | 更新       | update system 更新系统     |
+| *upgrade            | 升级       | upgrade package 升级包    |
+| run                | 运行       | run a command 运行命令     |
+| use                | 使用       | use this option 使用这个选项 |
+| check              | 检查       | check log 检查日志         |
+| error              | 错误       | error message 错误信息     |
+| warning            | 警告       | warning report 警告报告    |
+| success            | 成功       | build success 构建成功     |
+| fail               | 失败       | install failed 安装失败    |
+| *remove             | 移除       | remove package 删除包     |
+| *clean              | 清理       | make clean 清理编译文件      |
+| new                | 新的       | new version 新版本        |
+| old                | 旧的       | old kernel 老内核         |
+| log                | 日志       | check log 查看日志         |
+| message            | 消息       | error message 错误消息     |
+| file               | 文件       | config file 配置文件       |
+| folder / directory | 文件夹 / 目录 | root directory 根目录     |
+| path               | 路径       | file path 文件路径         |
+| latest             | 最新的      | latest version 最新版     |
+| stable             | 稳定的      | stable release 稳定发布    |
+
+---
+
+# 📌 2. Linux / 命令行必备词
+
+| 单词        | 中文      | 举例                        |
+| --------- | ------- | ------------------------- |
+| sudo      | 超级用户权限  | sudo install 以管理员身份安装     |
+| apt-get   | 包管理工具   | apt-get install xxx       |
+| *script    | 脚本      | run script 运行脚本           |
+| *shell     | 终端      | open shell 打开终端           |
+| *command   | 命令      | run command 运行命令          |
+| *make      | 构建工具    | make build 编译             |
+| *cmake     | 跨平台构建系统 | run cmake 运行 CMake        |
+| configure | 配置      | configure build 配置构建      |
+| build     | 构建 / 编译 | build project 编译项目        |
+| binary    | 二进制文件   | binary demo 可执行示例         |
+| example   | 示例      | build examples 构建示例       |
+| *tutorial  | 教程      | read tutorial 学习教程        |
+| test      | 测试      | run test 运行测试             |
+| uninstall | 卸载      | make uninstall 卸载         |
+| *parallel  | 并行      | parallel compilation 并行编译 |
+| core      | 内核/核心   | CPU core 处理器核心            |
+
+---
+
+# 📌 3. 软件安装 / 编译相关词
+
+| 单词            | 中文       | 举例                           |
+| ------------- | -------- | ---------------------------- |
+| package       | 软件包      | install package 安装软件包        |
+| *dependency    | 依赖       | install dependency 安装依赖      |
+| *library (lib) | 库        | OpenSSL library 加密库          |
+| header        | 头文件      | include header 包含头文件         |
+| include       | 包含       | include path 头文件路径           |
+| source        | 源码       | source code 源代码              |
+| version       | 版本       | check version 查看版本           |
+| option        | 选项       | build option 构建选项            |
+| *flag          | 标志/参数    | CMake flag CMake 编译参数        |
+| *release       | 发布 / 优化版 | release build 发布版            |
+| debug         | 调试       | debug build 调试版              |
+| *optimization  | 优化       | build with optimization 优化编译 |
+| install path  | 安装路径     | /usr/local/lib               |
+| *configuration | 配置       | build configuration 构建配置     |
+
+---
+
+# 📌 4. RealSense & 驱动相关词
+
+| 单词           | 中文            | 举例                       |
+| ------------ | ------------- | ------------------------ |
+| *RealSense    | 英特尔深度相机       | Intel RealSense Camera   |
+| *librealsense | RealSense SDK | install librealsense 安装库 |
+| camera       | 摄像头           | depth camera 深度相机        |
+| depth        | 深度            | depth image 深度图          |
+| driver       | 驱动            | uvcvideo driver          |
+| *kernel       | 内核            | Linux kernel             |
+| module       | 模块            | kernel module 内核模块       |
+| *patch        | 补丁            | patch driver 打补丁         |
+| insert       | 插入            | insert module 加载模块       |
+| *restore      | 恢复            | restore original 恢复原始模块  |
+| *register     | 注册            | driver registered 驱动已注册  |
+| *uvcvideo     | USB 视频驱动      | patched uvcvideo 打补丁驱动   |
+| USB          | 通用串口总线        | USB device               |
+| *device       | 设备            | list device 列出设备         |
+| *permission   | 权限            | device permission 设备权限   |
+| udev rules   | udev 规则       | setup udev rules         |
+| backend      | 后端            | V4L2 backend             |
+| *V4L2         | Linux 视频接口    | Video4Linux2             |
+
+---
+
+# 📌 5. 专业扩展词（逐步接触）
+
+| 单词                    | 中文         | 举例                       |
+| --------------------- | ---------- | ------------------------ |
+| *repository (repo)     | 仓库         | Git repository           |
+| clone                 | 克隆         | git clone                |
+| branch                | 分支         | master branch            |
+| master                | 主分支        | master branch            |
+| *focal / jammy / noble | Ubuntu 代号  | Ubuntu 20.04/22.04/24.04 |
+| LTS                   | 长期支持版      | Ubuntu LTS               |
+| HWE                   | 硬件使能内核     | HWE kernel               |
+| Secure Boot           | 安全启动       | disable Secure Boot      |
+| MOK                   | 机主密钥       | MOK signing              |
+| OpenGL                | 图形库        | OpenGL rendering         |
+| X11                   | Linux 图形系统 | X11 display              |
+| swap                  | 交换空间       | enable swap              |
+
+---
+
+# 📌 总结（适合 0 基础学习的分层顺序）
+
+1. **先记最常用日常词**：install / update / error / log / file / run / check / remove
+2. **再记 Linux 命令行词**：sudo / apt-get / script / build / cmake / make
+3. **然后记安装编译词**：package / library / dependency / release / debug
+4. **接着学 RealSense 驱动词**：driver / kernel / module / patch / USB / device
+5. **最后扩展专业词**：repository / branch / LTS / Secure Boot / OpenGL
+
+---
+
+✅ 这样你可以从 **最常用到专业** 逐步掌握，不会被太多术语淹没。
+
+要不要我帮你做一份 **“最常用前 100 个单词 + 例句”** 清单？你可以直接用来背诵和练习。
+
+attribute-walk

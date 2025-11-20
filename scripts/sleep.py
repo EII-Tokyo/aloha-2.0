@@ -45,6 +45,12 @@ def main() -> None:
         action='store_true',
         default=False,
     )
+    argparser.add_argument(
+        '--fast-sleep',
+        help='Use faster sleep movement (2.0 seconds instead of default 5.0 seconds)',
+        action='store_true',
+        default=False,
+    )
     args = argparser.parse_args()
 
     # Load robot configuration
@@ -110,7 +116,10 @@ def main() -> None:
         torque_on(bot)
 
     # Move selected bots to their sleep positions
-    sleep_arms(bots_to_sleep, home_first=True, dt=dt)
+    # ★ 根据参数选择sleep速度
+    moving_time = 2.0 if args.fast_sleep else 5.0
+    print(f"Sleep movement time: {moving_time} seconds")
+    sleep_arms(bots_to_sleep, home_first=True, dt=dt, moving_time=moving_time)
 
     # 打印休眠后的关节角度
     print_final_joint_positions(robots)

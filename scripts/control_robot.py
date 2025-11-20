@@ -42,7 +42,8 @@ class RobotController:
             node=node,
             iterative_update_fk=False,
         )
-
+        self.bot.core.robot_torque_enable('single', 'gripper', False)
+        self.bot.core.robot_torque_enable('single', 'gripper', True)
         self.gripper_command = JointSingleCommand(name='gripper')
     
     def get_gripper_position(self):
@@ -105,7 +106,7 @@ class RobotController:
 
 def main():
 
-    right_robot_name = "follower_right"
+    right_robot_name = "follower_left"
     left_robot_name = "leader_left"
     node = create_interbotix_global_node()
     
@@ -123,7 +124,7 @@ def main():
         
         # controller_right.set_gripper_position(FOLLOWER_GRIPPER_JOINT_CLOSE)
         # time.sleep(1)
-        # controller_right.set_gripper_position((FOLLOWER_GRIPPER_JOINT_OPEN + FOLLOWER_GRIPPER_JOINT_CLOSE) / 2)
+        controller_right.set_gripper_position(0.05)
         # time.sleep(1)
         # controller_left.set_gripper_position(0.8)
         

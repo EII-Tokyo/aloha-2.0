@@ -2,6 +2,8 @@
 
 import argparse
 from aloha.real_env import get_action, make_real_env
+import aloha.real_env
+print(f"aloha.real_env 文件位置: {aloha.real_env.__file__}")
 from aloha.robot_utils import (
     disable_gravity_compensation,
     enable_gravity_compensation,
@@ -43,20 +45,20 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
     :param gravity_compensation: Boolean flag to enable gravity compensation for the leader robots.
     :param dt: Duration for each step in seconds.
     """
-    # Separate leader and follower robots based on naming conventions
+    # Separate leader and follower robots based on naming conventions 翻译：根据命名约定分离领导者和跟随者机器人
     leader_bots = {name: bot for name,
                    bot in robots.items() if "leader" in name}
     follower_bots = {name: bot for name,
                      bot in robots.items() if "follower" in name}
 
-    # Initialize an empty list to store matched pairs of leader and follower robots
+    # Initialize an empty list to store matched pairs of leader and follower robots 翻译：初始化一个空列表来存储匹配的领导者和跟随者机器人对
     pairs = []
 
-    # Create dictionaries mapping suffixes to leader and follower robots
+    # Create dictionaries mapping suffixes to leader and follower robots 翻译：创建字典映射后缀到领导者和跟随者机器人
     leader_suffixes = {name.split('_', 1)[1]: bot for name, bot in leader_bots.items()}
     follower_suffixes = {name.split('_', 1)[1]: bot for name, bot in follower_bots.items()}
 
-    # Pair leader and follower robots based on matching suffixes
+    # Pair leader and follower robots based on matching suffixes 翻译：根据匹配的后缀配对领导者和跟随者机器人
     for suffix, leader_bot in leader_suffixes.items():
         if suffix in follower_suffixes:
             # If matching follower exists, pair it with the leader
@@ -77,10 +79,10 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
 
     torque_off(follower_bots['follower_right'])
     follower_bots['follower_right'].core.robot_set_motor_registers(
-        'single', 'gripper', 'Current_Limit', 550)
+        'single', 'gripper', 'Current_Limit', 300)
     torque_off(follower_bots['follower_left'])
     follower_bots['follower_left'].core.robot_set_motor_registers(
-        'single', 'gripper', 'Current_Limit', 300)
+        'single', 'gripper', 'Current_Limit', 550)
 
     # Initialize each pair by setting their operating modes and moving to start positions
     print("pairs:", pairs)
@@ -112,11 +114,11 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
         # Move both leader and follower robots to the starting arm position 
         START_ARM_POSE = [
             [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239], 
-            [0.0, -0.96, 1.16, 0.0, -0.0, 0.0, 0.02239, -0.02239]
-            
+            # [0.0, -0.96, 1.16, 0.0, -0.0, 0.0, 0.02239, -0.02239]
+            # [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239]
         
         ]
-        #[0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239]
+        #
         #    [0.0, -0.96, 1.16, 0.0, -0.0, 0.0, 0.02239, -0.02239]
         # RIGHT_ARM_QPOS = [0.0, -0.96, 1.16, 1.57, 0.0, -1.57]
         # LEFT_ARM_QPOS  = [0.1, -0.85, 1.05, 1.57, -0.1, -1.45]
@@ -227,6 +229,17 @@ def capture_one_episode(
     for t in tqdm(range(max_timesteps)):
         t0 = time.time()
         action = get_action(env.robots)
+        
+
+       
+        # print(f"左：{env.robots['follower_left'].core.robot_get_motor_registers('group', 'arm', 'Operating_Mode')}")
+
+        # print(f"右：{env.robots['follower_right'].core.robot_get_motor_registers('group', 'arm', 'Operating_Mode')}")
+        
+        # print(f"爪子：{env.robots['follower_right'].gripper.get_gripper_effort()}")
+        # print(f"胳膊：{env.robots['follower_right'].arm.get_joint_efforts()}")
+
+        
         t1 = time.time()
         ts = env.step(action)
         t2 = time.time()
@@ -235,7 +248,7 @@ def capture_one_episode(
         actual_dt_history.append([t0, t1, t2])
         time.sleep(max(0, DT - (time.time() - t0)))
     print(f"Avg fps: {max_timesteps / (time.time() - start_time)}")
-
+    
     # End teleoperation and handle torque/gravity settings
     for name, robot in {name: bot for name, bot in env.robots.items() if "leader" in name}.items():
         if gravity_compensation:
@@ -531,7 +544,7 @@ def main(args: Dict[str, any]) -> None:
         if is_healthy:
             break
 
-
+print(__name__,111)
 if __name__ == "__main__":
     # Argument parser to manage command-line inputs
     parser = argparse.ArgumentParser(

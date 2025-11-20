@@ -115,18 +115,26 @@ python3 record_episodes.py \
       [--episode_idx <episode_idx>] \
       [-b, --enable_base_torque] \
       [-g, --gravity_compensation]
-      
-python3 record_episodes.py --task_name aloha_stationary --robot aloha_stationary
+
+
+cd /root/interbotix_ws/src/aloha/scripts/
+python3 record_episodes_copy.py --task_name aloha_stationary --robot aloha_stationary
+
 ```
 
 
-- Visualize episodes 
+- Visualize episodes  #
 ```bash
 docker ps # get the container id
 docker exec -it <container_id> /bin/bash # enter the container
 cd /root/interbotix_ws/src/aloha/scripts/
-python3 visualize_episodes.py --dataset_dir ../aloha_data/aloha_stationary/ --episode_idx 83 -r aloha_stationary
+python3 visualize_episodes.py --dataset_dir ../aloha_data/aloha_stationary/ --episode_idx 0 -r aloha_stationary
 ```
+python3 visualize_episodes_new.py \
+  --dataset_dir ../aloha_data/aloha_stationary/ \
+  --episode_idx 0 -r aloha_stationary \
+  --mode tiled --segment-minutes 10
+
 
 - Replay episodes
 ```bash
@@ -145,4 +153,25 @@ python3 replay_episodes.py --dataset_dir ../aloha_data/aloha_stationary/ --episo
 
 
 
-83
+83.删除：rm ../aloha_data/aloha_stationary/4.round_bottom/episode_0.hdf5
+
+
+24  python3 record_episodes_copy.py --task_name aloha_stationary --robot aloha_stationary
+   25  python3 replay_episodes.py --dataset_dir ../aloha_data/aloha_stationary/7.large_full/ --episode_idx 0 -r aloha_stationary
+   26  python3 visualize_episodes_new.py   --dataset_dir ../aloha_data/aloha_stationary/7.large_full/   --episode_idx 0 -r aloha_stationary   --mode tiled --segment-minutes 10
+
+
+   for i in {9,10,22..40}; do
+  python3 visualize_episodes.py \
+    --dataset_dir ../aloha_data/aloha_stationary/1.twist_one+looking/ \
+    --episode_idx $i \
+    -r aloha_stationary
+done
+
+for i in {9,10,22..40}; do
+  python3 visualize_episodes.py \
+    --dataset_dir ../aloha_data/aloha_stationary/1.twist_one+looking/ \
+    --episode_idx $i \
+    -r aloha_stationary
+done
+python3 replay_episodes.py --dataset_dir ../aloha_data/aloha_stationary/1.twist_one+looking/ --episode_idx $i -r aloha_stationary

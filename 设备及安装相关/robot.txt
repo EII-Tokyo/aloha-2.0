@@ -1,0 +1,3 @@
+docker默认只能运行一个程序，日志仅限在这个程序中
+roslaunch是机器人服务（server），可以控制机器人的动作，是ros的clint
+websocket

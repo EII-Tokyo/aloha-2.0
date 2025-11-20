@@ -1,0 +1,22 @@
+aws
+    2  aws configure
+    3  aws s3 ls
+    4  aws s3 ls s3://openpi-checkpoint
+    5  aws s3 ls s3://openpi-checkpoint/twist/
+    6  aws s3 ls s3://openpi-checkpoint/twist/19999/
+    7  aws s3 --help
+    8  aws s3 --h
+    9  aws s3 -h
+   10  aws s3
+   11  aws s3 help
+   12  aws s3 cp s3://openpi-checkpoint/twist/19999/params/ ./openpi-rtc/
+   13  aws s3 cp s3://openpi-checkpoint/twist/19999/params/ ./openpi-rtc/ --recursive
+   14  aws s3 cp s3://openpi-checkpoint/twist/19999/assets/ ./openpi-rtc/ --recursive
+   15  aws s3 cp s3://openpi-checkpoint/twist/19999/_CHECKPOINT_METADATA ./openpi-rtc/ --recursive
+   16  history
+
+
+docker build . -t openpi_server -f scripts/docker/serve_policy.Dockerfile
+
+
+docker run --rm -it --network=host -v .:/app --gpus=all openpi_server /bin/bash

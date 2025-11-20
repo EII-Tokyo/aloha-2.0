@@ -1,0 +1,249 @@
+Docker 有两个核心动作：build（把配方 Dockerfile 做成“镜像 image”）和 run（用镜像启动“容器 container”）。
+    Dockerfile：一份“配方”（文本文件），写着要装哪些软件、复制哪些代码、执行哪些命令。
+    image（镜像）：按配方做好的只读快照，像“系统+软件”的成品。
+    container（容器）：镜像运行起来的实例，像一台小电脑，你能进去敲命令。
+    build：把 Dockerfile 变成镜像（做菜成品）。
+    run：用镜像启动容器（端上桌使用）。
+
+第 1 句：在宿主机启动一个“干净的基础容器”
+docker run --rm -it --network=host --privileged -v /dev:/dev -v "$HOME/interbotix_ws":/root/interbotix_ws -v "$(pwd)":/root/interbotix_ws/src/aloha osrf/ros:humble-desktop-full
+    docker：Docker 的命令行程序。
+    run：运行一个容器（从镜像启动一个实例）。
+    --rm：容器退出就自动删除（避免垃圾堆积）。
+    -it：交互模式；-i（interactive）+ -t（为你分配终端）。
+    --network=host：让容器直接用宿主机网络（ROS 通信更省事）。
+    --privileged：授予容器特权，方便访问 USB/串口/相机等设备。
+    -v A:B：把宿主机路径 A 挂载进容器的 B（volume = 卷挂载）。
+        -v /dev:/dev：把宿主机的设备目录给容器（硬件直通）。
+        -v "$HOME/interbotix_ws":/root/interbotix_ws：把你的工作区放到容器里，同步编译产物（持久化）。
+        -v "$(pwd)":/root/interbotix_ws/src/aloha：把当前目录（你的 ALOHA 源码）挂到容器里的 src/aloha。
+            展开后其实等价于：-v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha
+            $(pwd)：print working directory，当前目录的绝对路径。
+                pwd 是一个 Linux 命令，全拼 print working directory。
+                print = 打印
+                working directory = 当前工作目录
+                合起来就是：打印出当前所在目录的绝对路径
+                在 shell 里，$( ... ) 表示执行括号里的命令，把结果替换进来。
+                所以 $(pwd) = 把当前目录的路径替换进来。
+    osrf/ros:humble-desktop-full：镜像名（别人提供的基础镜像，Ubuntu 22.04 + ROS 2 Humble）。
+        osrf全称：Open Source Robotics Foundation（开源机器人基金会）
+        ros就是 Robot Operating System 的缩写，机器人操作系统。
+        humble：指 ROS 2 的一个版本代号，完整名是 ROS 2 Humble Hawksbill（基于 Ubuntu 22.04）。
+        desktop：说明镜像包含桌面版组件（图形界面支持），比 “base” 更全。
+        full：说明是最完整的打包，几乎所有 ROS2 桌面工具都包括。
+
+第 2 句：在容器里更新系统并安装基础工具
+apt update && apt install -y curl git python3-pip python3-rosdep python3-colcon-common-extensions
+    apt：Ubuntu 的包管理工具（Advanced Package Tool）。
+        update：更新包索引（让 apt 知道最新的软件列表）。
+        &&：前一条命令成功时才执行后一条。
+        install：安装软件。
+        -y：自动回答 “yes”，不需要你手动确认。
+
+    curl：命令行下载工具。
+        git：版本管理工具，用来克隆代码。
+        python3-pip：Python 包管理器。
+        python3-rosdep：ROS 的依赖管理工具。
+        python3-colcon-common-extensions：ROS2 工作区构建工具的常用扩展。
+
+第 3 步：在容器里安装 Interbotix 的底层依赖。
+cd /root
+curl -fsSL https://raw.githubusercontent.com/Interbotix/interbotix_ros_manipulators/main/interbotix_ros_xsarms/install/amd64/xsarm_amd64_install.sh -o xsarm_amd64_install.sh
+    curl = 下载工具
+        -f = fail，失败时退出
+        -s = silent，静默模式
+        -S = show error，出错时显示错误
+        -L = location，自动跟随重定向
+        -o xsarm_amd64_install.sh = 把结果保存成这个文件名
+        -o = output（输出）
+chmod +x xsarm_amd64_install.sh
+    chmod = change mode（修改权限）
+    +x = 加上执行权限（executable）
+./xsarm_amd64_install.sh -d humble -n
+    ./ = 在当前目录执行这个文件
+    -d humble = 指定 ROS 版本（distribution = humble）
+    -n = non-interactive（非交互模式，全自动执行）
+
+第 4 步：确认 ALOHA 源码挂载成功。
+ls -lah /root/interbotix_ws/src/aloha
+    ls = list，列出目录内容。
+    -l = long format，以详细列表方式显示（权限、大小、时间）。
+    -a = all，显示所有文件（包括隐藏文件，以 . 开头的）。
+    -h = human readable，把文件大小转成人类好读的单位（KB、MB）。
+
+第 5 步：用 rosdep 安装依赖
+cd /root/interbotix_ws  cd = change directory（切换目录）。
+rosdep init || true
+    rosdep：ROS (Robot Operating System) dependencies（依赖）管理工具。
+    init = initialize（初始化）：写入默认“依赖源列表”。
+    ||：OR（逻辑或）运算符；
+    true：返回“成功”的命令。
+    含义：尝试初始化 rosdep。如果已初始化导致报“already exists”错误，就用 || true 把错误“吞掉”，继续往下走。
+        常见提示：
+        default sources list file already exists → 说明以前初始化过，没问题，继续下一步。
+rosdep update
+    update：更新。让 rosdep 从网络拉取最新的依赖数据库（不同系统、发行版对应哪些系统包）。
+rosdep install --from-paths src --ignore-src -r -y || true
+    install：安装（根据依赖数据库去安装 系统级 依赖，比如 apt 包）。
+    --from-paths src：从这些“路径”里读取包的 package.xml 依赖；
+    src：当前工作区的源码目录（source 的缩写）；告诉 rosdep 去扫描这里的包需要什么依赖。
+    --ignore-src：忽略源码自身；只安装系统包（比如 libxxx-dev），不去管源码包本身。
+    -r：resume / run despite errors（继续执行，即使部分包解析失败也不要整个过程中断）——俗称“继续安装出错也别停”。
+    -y：yes to all（对安装确认都自动回答“是”）。
+    || true：同上，避免个别失败让整个脚本退出。
+    ➡️ 含义：根据 src/ 下所有 ROS 包声明的依赖，自动安装能通过系统包管理器解决的依赖，并在个别失败时继续。
+  重要说明（源码依赖）
+    如果输出里出现：Cannot locate rosdep definition for [some_package]
+    这表示 some_package 是“源码依赖”，rosdep 不能用 apt 自动装，需要你自己 git clone 到 src/。
+    例如：
+        cd /root/interbotix_ws/src
+        git clone https://github.com/Interbotix/interbotix_ros_slate.git
+        cd /root/interbotix_ws
+        rosdep update
+        rosdep install --from-paths src --ignore-src -r -y
+        （把 interbotix_ros_slate 替换成日志里提示缺的实际包名。）
+rosdep install --from-paths src --ignore-src -r -y || true
+rosdep install --from-paths src --ignore-src -r -y --skip-keys="ament_python" || true
+    rosdep：ROS (Robot Operating System) dependencies（依赖）管理器。
+        作用：读包的 package.xml，把依赖名（rosdep key）映射到当前 OS 的真实软件包（Ubuntu 就是 apt 包），然后帮你安装。
+    install：子命令 = “安装依赖”。
+    --from-paths src
+    from paths = 从这些路径收集包的依赖信息。
+    src 是路径（通常指工作区根里的 src/）。
+        你也可以给多个路径：--from-paths src other_dir。
+    --ignore-src
+        ignore source（忽略源码）。
+        只装系统包，不去处理已经在 src/ 里的源码包本身（否则会提示“已存在源码，跳过安装”之类的混淆）。
+    -r（continue-on-error）
+        常见理解：即使某些依赖解析/安装失败，也尽量继续往下做（resume）。
+        实战含义：不会因为一个包装不上就把整次安装卡死。
+    -y（assume yes）
+        自动对安装确认回答 “yes”，无需人工交互（脚本/容器里必备）。
+    --skip-keys="ament_python"
+        skip keys = 跳过这些 rosdep 键。
+        ament_python：很多包在 package.xml 的 buildtool_depend 里引用它，但它更多是 构建工具组件名，在 Humble 环境里通常已经随 ROS 安装好或不需要单独 apt 映射。
+        结果：rosdep 不会尝试为 ament_python 找系统包、也不会因为找不到而报错。
+    || true（shell 语法）
+        OR：左边命令失败（返回非 0），就执行右边的 true。
+        目的：让整行命令的最终返回码为 0，避免在 Docker 构建或脚本里“因个别依赖问题导致整个流程中断”。
+
+
+第 6 步：清理残留并编译（build 工作区）
+rm -rf build install log
+    rm = remove（删除文件/目录）。
+    -r = recursive（递归删除；可以删除目录及其子内容）。
+    -f = force（强制；不提示确认，即使不存在也不报错）。
+    build install log：这三个是 ROS 2 工作区的构建产物目录：
+    build/：中间构建文件（由 CMake/colcon 生成）。
+    install/：安装后的可运行产物（包的可执行/资源/环境脚本）。
+    log/：构建与运行日志。
+    👉 含义：把上一次编译留下的东西全部清干净。
+source /opt/ros/humble/setup.bash
+    source：在当前 shell里执行脚本内容（设置环境变量等），而不是开启新的进程。
+    /opt/ros/humble/setup.bash：ROS 2 Humble 的环境脚本（设置 PATH、AMENT 环境、CMAKE_PREFIX_PATH 等）。
+colcon build --symlink-install --event-handlers console_cohesion+ --cmake-args -DCMAKE_BUILD_TYPE=Release
+    colcon：ROS 2 的标准构建工具，名称源自 collective construction（集合式构建）。
+    build：构建子命令。
+    常用参数：
+        --symlink-install：安装时使用符号链接（symbolic link）而非拷贝文件。symbolic link install（符号链接安装）。
+        好处：改源码后无需重新安装就能被运行时环境感知，开发迭代更快。
+        --event-handlers console_cohesion+：让控制台输出更“连贯”（cohesion），便于阅读多包并行编译的日志。
+            handlers：处理程序
+            console_cohesion+：启用“控制台聚合”样式，让多包并行编译的日志更连贯、好读（加号 + 表示开启这个 handler）。
+            
+        --cmake-args：把后面的参数原样转给 CMake（底层构建系统），colcon 的底层是 CMake/ament）。
+        -D：Define（定义 CMake 变量）。
+        CMAKE_BUILD_TYPE=Release：设置构建类型为 Release（相对 Debug，优化更好、运行更快）。
+    👉 含义：用 colcon 编译整个工作区，采用对开发友好的符号链接安装，输出更清晰，并以 Release 优化构建。
+
+第 7 步：加载工作区环境，并验证能找到 ALOHA 包。
+source /opt/ros/humble/setup.bash
+source /root/interbotix_ws/install/setup.bash
+    source：👉 把某个脚本文件里的命令在“当前 shell”里执行。
+    如果直接运行某个脚本，它会在一个子进程里运行，里面设置的环境变量（比如 PATH）只在那个子进程里生效，等子进程结束就没了。
+    如果用了source，是在当前 shell执行，所以修改的环境变量会保留下来。
+        编译 = 把源码翻译成可执行程序（比如 colcon build）。
+        source = 让终端知道去哪里找这些程序（设置环境）。
+ros2 pkg list | grep -i aloha
+    ros2 = ROS 2 的命令行工具。
+    pkg = package（包）。
+    list = 列出所有已知包。
+    | = 管道，把前面输出交给后面处理。
+    grep = global regular expression print（文本搜索工具）。
+    -i = ignore case（忽略大小写）。
+    aloha = 搜索关键字。
+ls /root/interbotix_ws/src/aloha/launch
+
+补充：1.安装两个 ROS 二进制包（apt）
+apt install -y ros-humble-apriltag-ros ros-humble-usb-cam || echo "Some packages may not be available, continuing..."
+    apt：Ubuntu 的包管理工具（Advanced Package Tool）。用来安装/卸载系统包。
+    install：子命令：安装。
+    -y：assume-Yes，安装时自动回答 “yes”，无需人工交互（构建镜像时必须要用）。
+    ros-humble-apriltag-ros：这是一个 ROS 2 二进制包 的 APT 名字，命名规范一般是：ros-<distro>-<package>
+        其中
+        humble = 发行版代号（ROS 2 Humble Hawksbill，Ubuntu 22.04）
+        apriltag-ros = 包名（AprilTag 的 ROS 封装/节点），用于 AprilTag 视觉标记 的检测与发布。
+    ros-humble-usb-cam
+        同理，USB 摄像头的 ROS 驱动/节点（常用于简单相机采集）。
+    ||（OR）
+        shell 的“或”运算：只有当前面命令失败（返回非 0）时才会执行右边的命令。
+    echo "Some packages may not be available, continuing..."
+        如果 apt install 失败（例如源里没有某个包、网络抖动），就打印这句提示；echo 通常返回 0，因此整条 RUN 最终也会返回 0，从而不会让镜像构建失败。
+
+# Fix the FK update setting
+RUN sed -i 's/iterative_update_fk = True/iterative_update_fk = False/' /root/interbotix_ws/src/interbotix_ros_toolboxes/interbotix_xs_toolbox/interbotix_xs_modules/interbotix_xs_modules/xs_robot/arm.py || true
+    sed：stream editor，流编辑器；常用于文本替换。
+    -i：in-place（就地修改）。直接在原文件里改，而不是输出到终端。
+    替换表达式：'s/iterative_update_fk = True/iterative_update_fk = False/'
+        开头的 s = substitute（替换）。
+        /旧文本/新文本/：把匹配到的“旧文本”替换为“新文本”。
+        这里把：iterative_update_fk = True 改为：iterative_update_fk = False
+        注意：sed 的 s/// 默认是“每行的第一个匹配”；如果一行里有多个匹配，想全改要加 g（global）：s/old/new/g。本例通常目标只出现一次，省略 g 也没问题。
+        使用 单引号 '...' 可以避免 shell 展开（更安全）。
+    目标文件路径：/root/interbotix_ws/src/interbotix_ros_toolboxes/.../xs_robot/arm.py
+        指向 Interbotix 工具箱里的一个 Python 源文件。
+    iterative_update_fk 这个变量名从语义看是 “是否以迭代方式更新前向运动学”。把它从 True 改为 False，通常意味着“关闭迭代式 FK 更新”（多为性能或稳定性的权衡）。
+    || true：如果 sed 执行失败（例如：该文件路径不存在；旧文本不在文件里导致返回非 0；），就用 true 吞掉错误，不让整个构建失败。
+
+补充2：
+1. bash 是什么： 
+    全称：Bourne Again SHell
+        Bourne：早期 Unix 的一个 shell 程序叫 sh（Bourne Shell，作者 Stephen Bourne）。
+        Again：意为“再一次”，因为它是 sh 的改进和替代。
+        SHell：外壳，指命令解释器。
+    定义：bash 是 Linux/Unix 系统中最常见的一种 命令行解释器，也是一种 脚本语言。
+2. 什么是 Shell：
+    shell（外壳）就是用户和操作系统内核之间的接口。
+    它的功能：
+        读取你输入的命令（比如 ls、cd），
+        解释执行，
+        把结果显示出来。
+    👉 内核像是“发动机”，而 shell 就是“驾驶舱里的控制界面”。
+3. bash 在系统里的角色
+    在 Ubuntu、Debian、CentOS 等 Linux 发行版中，默认 shell 就是 bash。
+    你打开终端时，通常跑的就是 bash。
+        Dockerfile 最后常写：
+            CMD ["bash"]
+        意思是：启动容器时，默认进入 bash 这个交互式 shell。
+
+Docker 镜像的完整名字==》[registry]/[namespace]/[repository]:[tag]
+    registry：镜像仓库地址
+        比如 docker.io（默认的 Docker Hub），或者你这里的 localhost:5000（本机的私有仓库）。
+    namespace：命名空间，通常是用户名或组织名。
+        在官方镜像里，这一部分可能省略（比如 ubuntu 实际是 library/ubuntu）。
+    repository：仓库名，也就是项目名，比如 aloha。
+    tag：标签，通常表示版本号，比如 latest、v1.0、eii。
+
+# 在容器内修改
+sed -i '422s/default_value="false"/default_value="true"/' /root/interbotix_ws/install/aloha/share/aloha/launch/aloha_bringup.launch.py
+
+# 验证修改
+cat /root/interbotix_ws/install/aloha/share/aloha/launch/aloha_bringup.launch.py | grep -n "default_value"
+
+docker常用命令
+    docker pull ubuntu:22.04 从仓库（默认 Docker Hub）拉取镜像。
+    docker images
+    docker rmi ubuntu:22.04 删除本地某个镜像
+    docker build -t myapp:1.0 . 用当前目录的 Dockerfile 构建镜像，并命名为 myapp:1.0。
+    docker tag A B  给A镜像起个新名字B
+    docker push localhost:5000/myapp:1.0  把镜像推送到仓库

@@ -12,22 +12,22 @@ tasks:
   # Task: Aloha Mobile Dummy
   # ----------------------------------------------------------------------------
   aloha_mobile_dummy:
-    # Path to the dataset storage directory
+    # Path to the dataset storage directory 
     dataset_dir: "~/interbotix_ws/src/aloha/aloha_data/aloha_mobile_dummy"  
     # Length of each episode in timesteps
     episode_len: 300                               
 
   # ----------------------------------------------------------------------------
-  # Task: Aloha Stationary Dummy
+  # Task: Aloha Stationary Dummy 
   # ----------------------------------------------------------------------------
   aloha_stationary:
-    # Path to the dataset storage directory
-    dataset_dir: "~/interbotix_ws/src/aloha/aloha_data/aloha_stationary"  
+    # Path to the dataset storage directory 
+    dataset_dir: "~/interbotix_ws/src/aloha/aloha_data/aloha_stationary/2015.11.18_twist_two"  
     # Length of each episode in timesteps
-    episode_len: 500                                
+    episode_len: 60000                               
 
   # ----------------------------------------------------------------------------
-  # Task: Aloha Solo Dummy
+  # Task: Aloha Solo Dummy 
   # ----------------------------------------------------------------------------
   aloha_solo_dummy:
     # Path to the dataset storage directory

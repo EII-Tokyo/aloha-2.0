@@ -1,0 +1,195 @@
+1. ls -ld /bin
+
+    ls | 英文：list |作用：列出目录或文件的信息。
+    -l | 英文：long format（长格式）。| 作用：显示详细信息（权限、链接数、拥有者、大小、修改时间、路径）。
+        不加 -l：只显示名字; 加了 -l：显示一行详细属性
+    -d | 英文：directory【目录】 |默认 ls 如果遇到目录，会显示目录里的内容；
+        加上 -d，表示只显示目录本身的信息，不列出它的内容。
+
+    /bin 在现代系统是 符号链接，指向 /usr/bin。
+    ls -l /bin → 会显示 /bin 这个符号链接本身。
+    ls -l /bin/ → 会显示它指向的目录里的内容（即 /usr/bin 的命令）。
+    ls -ld /bin → 会显示链接本身的详细信息（不进入目录）。
+
+2. lrwxrwxrwx 1 root root 7 Jul 10 10:00 /bin -> usr/bin
+    dr-xr-xr-x 2 root root 4096  8月  6 03:17 /cdrom
+  2.1. lrwxrwxrwx  这是 文件类型 + 权限 一共 10 个字符。
+    第 1 个字符：文件类型
+        - 普通文件
+        d 目录（directory）
+        l 符号链接（link）
+    👉 这里是 l，说明 /bin 只是个“快捷方式”，指向 /usr/bin。
+
+    后面 9 个字符：权限，分为三组：
+        rwx → 拥有者（owner）的权限：读（r）、写（w）、执行（x）execute
+        rwx → 组用户（group）的权限
+        rwx → 其他人（others）的权限
+    👉 这里都是 rwx，说明任何人都能读、写、进入这个链接（通常对目录/链接并不敏感）。
+
+一、安装docker容器
+卸载所有冲突的软件包（逐个卸载这些可能与 Docker 冲突的旧包/替代包。）：
+ for pkg in docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc; do sudo apt-get remove $pkg; done
+  for
+    英文含义：for（用于“对……中的每个元素”）。
+    Shell 关键字，开始一个 遍历循环。
+  pkg
+    变量名，常见缩写自 package（软件包）。用来暂存当前循环到的那个包名。
+  in
+    英文含义：在……之中。
+    Shell 关键字，表示“pkg 将依次取 in 后面的列表 中的每个值”。
+  docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc； 这是 待处理的值列表（用空格分隔）。每一项都会依次赋给 pkg。下面单独解释每个包名👇
+  ;（分号）
+    在同一行里分隔命令/语句，相当于换行。
+  do
+    Shell 关键字，表示“循环体开始”。
+  sudo
+    缩写自 superuser do（以超级用户身份执行）。
+    让后面的命令临时获得管理员权限（卸载软件需要权限）。
+  apt-get
+    Advanced Package Tool（高级包管理工具）家族中的命令行工具。Advanced 先进的 高级的
+    apt-get 偏向脚本/稳定用途；apt 更偏交互友好。两者都能卸载安装包。
+    这句是：用高级包工具获取并操作软件包。
+  remove
+    apt-get 的子命令：卸载 包（但保留大多配置文件）。
+  
+    | 旧写法（`apt-get` / `apt-cache`） | 新写法（`apt`）     |功能        | 
+    | `apt-get update`                | `apt update`      | 更新包索引     |
+    |`apt-get upgrade`                | `apt upgrade`     | 升级已安装包    | 
+    |`apt-get install vim`            | `apt install vim` | 安装新包      | 
+    |`apt-get remove vim`             | `apt remove vim`  | 删除包（保留配置） | 
+    |`apt-get purge vim`              | `apt purge vim`   | 删除包（含配置）  | 
+    |`apt-get autoremove`             | `apt autoremove`  | 自动删除无用依赖  | 
+    |`apt-cache show vim`             | `apt show vim`    | 查看包信息     | 
+    |`apt-cache search vim`           | `apt search vim`  | 搜索包       | 
+
+  $pkg： pkg是“package”（软件包）的缩写
+    $pkg：表示取出变量 pkg 里存储的值（变量展开）。
+    写成 ${pkg} 也行，这在跟其他字符相邻时更安全。
+  ;（分号）
+    再次分隔命令，方便把 done 放在同一行。
+  done
+    Shell 关键字，表示“循环体结束”。
+
+# 1. 更新系统
+sudo apt-get update
+sudo apt-get install ca-certificates curl gnupg
+
+# 2. 添加 Docker 官方 GPG key
+sudo install -m 0755 -d /etc/apt/keyrings
+    sudo“
+        superuser do：以 root/管理员 权限执行后面的命令。因为要在 /etc（系统配置区）里建目录，必须提权。
+    install（注意：不是 apt install！）
+        这里的 install 是 GNU coreutils 的文件安装/属性设置工具：
+            能像 cp 一样复制文件；
+            能像 chmod 一样设权限（-m）；
+                chmod 缩写：change mode（更改模式/权限）。
+                    作用：修改文件/目录的权限位（r 读 / w 写 / x 执行）。
+                -m（在 install 里的选项）全称：mode（权限模式）。
+                    作用：在复制/创建时，直接把权限设成指定值，比如 -m 0755。
+                mode/权限
+                    数字写法：0755 → rwxr-xr-x（所有者 rwx，组 r-x，其他 r-x）。
+                  例子：
+                    chmod 0755 file = 只改权限。
+                    install -m 0755 file /usr/local/bin/ = 拷过去同时设权限。
+            能像 mkdir -p 一样建目录（-d）。
+                mkdir
+                    缩写/来源：make directory（创建目录）。
+                -p（在 mkdir 中）
+                    含义：parents（父目录）。必要时连同上级目录一起创建；已存在也不报错。
+                -d（在 install 中）
+                    含义：directory。告诉 install：我要建目录（而不是复制文件）。
+                    效果：类似 mkdir -p，会把需要的父目录也建好。
+                  例子：
+                    mkdir -p /etc/apt/keyrings
+                    install -d /etc/apt/keyrings（类似效果；搭配 -m 可一把把权限也设好）
+        这条命令里它只负责建目录并设置权限。
+            GNU
+                缩写：GNU’s Not Unix（递归缩写，意思是“GNU 不是 Unix”）。
+                含义：一个自由软件计划/生态（Linux 上很多基础工具来自 GNU）。
+            coreutils
+                由 core（核心） + utilities（工具集） 构成。
+                含义：GNU 的核心命令集合，比如 ls / cp / mv / rm / chmod / mkdir / install ... 都在这里。
+                所以“GNU coreutils 的 install”意思就是：这个 install 命令属于 GNU 的核心工具包。
+    -m 0755
+        mode：把新建对象的权限设为 0755（八进制）。
+        0（最高位）= “特殊位”全关（无 setuid/setgid/sticky）。
+        7（所有者）= 4+2+1 = rwx（读写执行）。
+        5（所属组）= 4+1 = r-x（读、进入）。
+        5（其他人）= r-x。
+            目录上的 x 表示“可进入/可搜索”，不是“执行程序”。
+            等价的符号写法：u=rwx,go=rx。
+        小提示：指定了 -m，就精确按这个权限设置，不受当前 umask 影响。
+    -d
+        directory：把后面给出的路径当作目录来创建；
+        行为类似 mkdir -p——会把必要的父目录一并建好（若已存在则跳过）。
+        /etc/apt/keyrings
+            /：根目录。
+            etc：历史上 et cetera，在 Unix 中约定为“系统级配置文件”。
+            apt：Advanced Package Tool 的配置目录。
+            keyrings：钥匙串，指一组GPG 公钥的存放处。APT 用这些公钥验证软件仓库的签名，确保软件源可信且包未被篡改。
+          之所以目录权限设为 0755（所有人可读/可进、只有 root 可写），是为了让系统上任何需要读取公钥的进程都能访问，但禁止普通用户写入，保证安全。
+
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+
+# 3. 添加 Docker 官方软件源
+echo \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+  $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
+  sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# 4. 安装 Docker Engine
+sudo apt-get update
+sudo apt-get install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+# 5. 验证 Docker 是否安装成功
+sudo docker run hello-world
+
+# 6. 将当前用户加入docker组
+sudo usermod -aG docker $USER
+
+# 7. 刷新权限
+newgrp docker
+
+二、容器环境准备（安装NVIDIA Container Toolkit）
+# 安装
+sudo apt-get install -y nvidia-container-toolkit
+
+# 配置 Docker 运行时
+sudo nvidia-ctk runtime configure --runtime=docker
+
+# 重启 Docker
+sudo systemctl restart docker
+
+# 验证
+docker run --rm --gpus all nvidia/cuda:13.0.0-base-ubuntu24.04 nvidia-smi
+
+
+
+三、usb设备名
+1.查看所有设备名:
+ls /dev
+1. 查看 USB 串口设备（最常用，U2D2 就是这个）
+ls /dev/ttyUSB*
+2. 查看所有串口设备（包括板载串口）
+ls /dev/ttyS*
+
+udevadm info --query=property --name=/dev/ttyUSB0 | grep ID_SERIAL_SHORT | cut -d '=' -f2
+
+udevadm info --query=all --name=/dev/ttyUSB0 | grep ID_SERIAL_SHORT | cut -d '=' -f2
+
+udevadm info --name=/dev/ttyUSB0 --attribute-walk | grep ATTRS{serial} | head -n 1 | cut -d '"' -f2
+udevadm: Linux系统中的udev设备管理器命令行工具
+info: 显示设备信息
+--name=/dev/ttyUSB0: 指定要查询的设备名称（这里是USB串口设备0）
+--attribute-walk: 递归显示设备的所有属性，包括父设备的属性
+    walk:“走；遍历；沿着路径走一遍”。在这里表示沿着设备拓扑自下而上逐层“走一遍”（当前设备 → 父设备 → 祖先设备……），把每一层可用于 udev 规则匹配的属性都列出来。
+    遍历设备链，展示每层可用属性。
+|: 管道符，将前一个命令的输出作为后一个命令的输入
+grep ATTRS{serial}: 过滤出包含 ATTRS{serial} 的行
+head -n 1: 只显示第一行
+tail -n 1：只显示最后一行
+cut -d '"': 以双引号作为分隔符
+-f2: 取第二个字段
+
+SUBSYSTEM=="tty", ATTRS{serial}=="FTAAML38", ENV{ID_MM_DEVICE_IGNORE}="1", ATTR{device/latency_timer}="1", SYMLINK+="ttyDXL_leader_left"

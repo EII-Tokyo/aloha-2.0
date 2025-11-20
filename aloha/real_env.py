@@ -42,6 +42,7 @@ class RealEnv:
         setup_base: bool = False,
         torque_base: bool = False,
         config: dict = None,
+        current_limits: list = [300, 550],
     ):
         """
         Initialize the Real Robot Environment.
@@ -55,6 +56,8 @@ class RealEnv:
 
         :raises ValueError: Raised if setup_base is set to False but the robot base is expected to be mobile.
         """
+        self.current_limits = current_limits
+
         self.is_mobile = config.get('base', False)
 
         self.dt = 1 / config.get('fps', 30)
@@ -126,8 +129,8 @@ class RealEnv:
         self.base.base.set_motor_torque(torque_enable)
 
     def setup_robots(self):
-        setup_follower_bot(self.follower_bot_left)
-        setup_follower_bot(self.follower_bot_right)
+        setup_follower_bot(self.follower_bot_left, self.current_limits[0])
+        setup_follower_bot(self.follower_bot_right, self.current_limits[1])
 
     def get_qpos(self):
         # Initialize a list to hold the arm and gripper positions
@@ -259,6 +262,7 @@ class RealEnv:
         obs['qvel'] = self.get_qvel()
         obs['effort'] = self.get_effort()
         obs['images'] = self.get_images()
+            
         if self.is_mobile:
             obs['base_vel'] = self.get_base_vel()
         return obs
@@ -313,6 +317,7 @@ class RealEnv:
             observation=obs,
         )
 
+print(__name__,2222)
 
 def get_action(robots: dict[str, InterbotixManipulatorXS]):
     leader_bots = {name: robot for name,
@@ -329,11 +334,13 @@ def get_action(robots: dict[str, InterbotixManipulatorXS]):
     for robot in leader_bots.values():
         # Arm actions
         action[index:index+num_arm_joints] = robot.arm.get_joint_positions()
+        
         # Gripper action
         action[index+num_arm_joints] = LEADER_GRIPPER_JOINT_NORMALIZE_FN(
-            robot.gripper.get_gripper_position())
-        index += total_joints_per_robot
+                    robot.gripper.get_gripper_position())
 
+
+        index += total_joints_per_robot
     return action
 
 
@@ -343,6 +350,7 @@ def make_real_env(
     setup_base: bool = False,
     torque_base: bool = False,
     config: dict = None,
+    current_limits: list = [300, 550],
 ):
     if node is None:
         node = get_interbotix_global_node()
@@ -354,6 +362,7 @@ def make_real_env(
         setup_base=setup_base,
         torque_base=torque_base,
         config=config,
+        current_limits=current_limits,
     )
     return env
 

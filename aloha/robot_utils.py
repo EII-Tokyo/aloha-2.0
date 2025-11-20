@@ -183,7 +183,9 @@ def move_grippers(
         time.sleep(dt)
 
 
-def setup_follower_bot(bot: InterbotixManipulatorXS):
+def setup_follower_bot(bot: InterbotixManipulatorXS, current_limit=300):
+    bot.dxl.robot_torque_enable("single", "gripper", False)
+    bot.dxl.robot_set_motor_registers('single', 'gripper', 'Current_Limit', current_limit)
     bot.core.robot_reboot_motors('single', 'gripper', True)
     bot.core.robot_set_operating_modes('group', 'arm', 'position')
     bot.core.robot_set_operating_modes(
