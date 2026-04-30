@@ -20,25 +20,9 @@ Notes:
 """
 
 import argparse
+import dm_env
 from aloha.real_env import get_action, make_real_env
-import aloha.real_env
-print(f"aloha.real_env 文件位置: {aloha.real_env.__file__}")
-from aloha.robot_utils import (
-    disable_gravity_compensation,
-    enable_gravity_compensation,
-    FOLLOWER_GRIPPER_JOINT_CLOSE,
-    FOLLOWER_GRIPPER_JOINT_OPEN,
-    get_arm_gripper_positions,
-    ImageRecorder,
-    LEADER_GRIPPER_CLOSE_THRESH,
-    LEADER_GRIPPER_JOINT_MID,
-    load_yaml_file,
-    move_arms,
-    move_grippers,
-    START_ARM_POSE,
-    torque_off,
-    torque_on,
-)
+from aloha import robot_utils as _robot_utils
 import cv2
 import h5py
 from interbotix_common_modules.common_robot.robot import (
@@ -47,9 +31,11 @@ from interbotix_common_modules.common_robot.robot import (
     robot_startup,
 )
 from interbotix_xs_modules.xs_robot.arm import InterbotixManipulatorXS
+import json
 import numpy as np
 import os
 from pathlib import Path
+import random
 import rclpy
 import time
 from typing import Dict, List
@@ -64,13 +50,84 @@ import termios
 import tty
 import subprocess
 
+disable_gravity_compensation = _robot_utils.disable_gravity_compensation
+enable_gravity_compensation = _robot_utils.enable_gravity_compensation
+FOLLOWER_GRIPPER_JOINT_CLOSE = _robot_utils.FOLLOWER_GRIPPER_JOINT_CLOSE
+FOLLOWER_GRIPPER_JOINT_OPEN = _robot_utils.FOLLOWER_GRIPPER_JOINT_OPEN
+FOLLOWER_GRIPPER_JOINT_UNNORMALIZE_FN = _robot_utils.FOLLOWER_GRIPPER_JOINT_UNNORMALIZE_FN
+get_arm_gripper_positions = _robot_utils.get_arm_gripper_positions
+ImageRecorder = _robot_utils.ImageRecorder
+LEADER_GRIPPER_CLOSE_THRESH = _robot_utils.LEADER_GRIPPER_CLOSE_THRESH
+LEADER_GRIPPER_JOINT_CLOSE = _robot_utils.LEADER_GRIPPER_JOINT_CLOSE
+LEADER_GRIPPER_JOINT_OPEN = _robot_utils.LEADER_GRIPPER_JOINT_OPEN
+LEADER_GRIPPER_JOINT_NORMALIZE_FN = _robot_utils.LEADER_GRIPPER_JOINT_NORMALIZE_FN
+LEADER_GRIPPER_JOINT_MID = _robot_utils.LEADER_GRIPPER_JOINT_MID
+load_yaml_file = _robot_utils.load_yaml_file
+move_arms = _robot_utils.move_arms
+move_grippers = _robot_utils.move_grippers
+START_ARM_POSE = _robot_utils.START_ARM_POSE
+torque_off = _robot_utils.torque_off
+torque_on = _robot_utils.torque_on
+
+
+def set_follower_arm_operating_mode(bot: InterbotixManipulatorXS) -> None:
+    func = getattr(_robot_utils, "set_follower_arm_operating_mode", None)
+    if func is not None:
+        func(bot)
+        return
+    bot.core.robot_set_operating_modes("group", "arm", "position")
+
 # ★ 退出事件
 STOP_NO_SAVE_EVENT = threading.Event()   # 不保存
 STOP_AND_SAVE_EVENT = threading.Event()  # 保存
 SKIP_SLEEP_EVENT = threading.Event()     # ★ 跳过 sleep（'s' 或 'r' 设置）
+RETURN_TO_START_EVENT = threading.Event()  # ★ 录制中按 b 键：回到初始位置并保存
+RECORDING_STARTED_EVENT = threading.Event()  # ★ 第一次按 b 键：开始真正写入 episode 数据
 
 # ★ 记录 robot_base（为了 sleep.py 传参）
 _GLOBAL_ROBOT_BASE = None
+
+# ★ Ctrl+C 时的特殊保存路径
+_CTRL_C_SAVE_DIR = None
+
+# ★ 按 b 后始终回到初始位置；此开关只控制是否把回程过程写入 episode，默认写入
+_SAVE_RETURN_TO_START_DATA_ON_B = True
+
+# ★ 开始采集触发方式：
+#   - gripper: 默认。opening_ceremony 中两只 leader 夹爪同时闭合后开始采集。
+#   - b: 保持按 b 开始采集、再次按 b 结束并回到初始位置。
+_START_RECORDING_TRIGGER = "gripper"
+ARM_JOINT_NAMES = [
+    "waist",
+    "shoulder",
+    "elbow",
+    "forearm_roll",
+    "wrist_angle",
+    "wrist_rotate",
+]
+# 常量定义
+DEFAULT_START_ARM_POSE = [
+    [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239],
+    [0.0, -0.96, 1.16, 0.0, -0.0, 0.0, 0.02239, -0.02239]
+]
+RANDOM_START_POSITIONS_PATH = Path(__file__).resolve().parent.parent / "config" / "sampled_start_positions_1000_structured.json"
+_ENABLE_RANDOM_START_POSITIONS = False
+_RANDOM_START_POSITION_CACHE = None
+
+
+def _sampled_qpos_gripper_to_follower_joint(value: float) -> float:
+    """Convert a normalized sampled qpos gripper value to a follower joint target."""
+    normalized_value = min(1.0, max(0.0, float(value)))
+    return float(FOLLOWER_GRIPPER_JOINT_UNNORMALIZE_FN(normalized_value))
+IMAGE_RETRY_COUNT = 3
+IMAGE_RETRY_DELAY = 0.1
+JPEG_QUALITY = 100
+FOLLOWER_GRIPPER_CURRENT_LIMITS = {
+    "follower_right": 1000,
+    "follower_left": 1000,
+}
+FOLLOWER_GRIPPER_SHUTDOWN = 20
+MIN_FPS_THRESHOLD = 30
 
 
 def _run_sleep_pose():
@@ -91,10 +148,125 @@ def _run_sleep_pose():
         print(f"[sleep] 执行 sleep 失败：{ee}")
 
 
+def _load_random_start_positions() -> List[Dict[str, object]]:
+    """加载随机初始位姿；失败时回退到默认位姿。"""
+    global _RANDOM_START_POSITION_CACHE
+
+    if _RANDOM_START_POSITION_CACHE is not None:
+        return _RANDOM_START_POSITION_CACHE
+
+    fallback_pose = [{
+        "left_arm": [float(v) for v in DEFAULT_START_ARM_POSE[0][:6]],
+        "right_arm": [float(v) for v in DEFAULT_START_ARM_POSE[1][:6]],
+        "left_gripper": float(LEADER_GRIPPER_JOINT_MID),
+        "right_gripper": float(LEADER_GRIPPER_JOINT_MID),
+    }]
+
+    if not RANDOM_START_POSITIONS_PATH.exists():
+        print(f"[start-pose] 随机初始位姿文件不存在，回退默认位姿: {RANDOM_START_POSITIONS_PATH}")
+        _RANDOM_START_POSITION_CACHE = fallback_pose
+        return _RANDOM_START_POSITION_CACHE
+
+    try:
+        payload = json.loads(RANDOM_START_POSITIONS_PATH.read_text())
+        positions = payload.get("positions", [])
+        loaded_positions: List[Dict[str, object]] = []
+        for item in positions:
+            left_arm = item.get("left_arm")
+            right_arm = item.get("right_arm")
+            left_gripper = item.get("left_gripper")
+            right_gripper = item.get("right_gripper")
+            if not isinstance(left_arm, list) or len(left_arm) != 6:
+                continue
+            if not isinstance(right_arm, list) or len(right_arm) != 6:
+                continue
+            if left_gripper is None or right_gripper is None:
+                continue
+            loaded_positions.append({
+                "left_arm": [float(v) for v in left_arm],
+                "right_arm": [float(v) for v in right_arm],
+                "left_gripper": float(left_gripper),
+                "right_gripper": float(right_gripper),
+            })
+
+        if not loaded_positions:
+            raise ValueError("no valid sampled start positions")
+
+        print(f"[start-pose] 已加载 {len(loaded_positions)} 个随机初始位姿: {RANDOM_START_POSITIONS_PATH}")
+        _RANDOM_START_POSITION_CACHE = loaded_positions
+        return _RANDOM_START_POSITION_CACHE
+    except Exception as exc:
+        print(f"[start-pose] 加载随机初始位姿失败，回退默认位姿: {exc}")
+        _RANDOM_START_POSITION_CACHE = fallback_pose
+        return _RANDOM_START_POSITION_CACHE
+
+
+def _choose_episode_start_arm_pose() -> Dict[str, object]:
+    """为当前 episode 选择一组固定的起始位姿。"""
+    left_gripper = random.random()
+    right_gripper = random.random()
+    if not _ENABLE_RANDOM_START_POSITIONS:
+        print(
+            "[start-pose] 已禁用随机初始臂位姿，使用默认臂位姿；"
+            f"随机夹爪: left={left_gripper:.3f}, right={right_gripper:.3f}"
+        )
+        return {
+            "left_arm": [float(v) for v in DEFAULT_START_ARM_POSE[0][:6]],
+            "right_arm": [float(v) for v in DEFAULT_START_ARM_POSE[1][:6]],
+            "left_gripper": left_gripper,
+            "right_gripper": right_gripper,
+        }
+
+    sampled_positions = _load_random_start_positions()
+    selected_pose = dict(random.choice(sampled_positions))
+    print(
+        "[start-pose] 当前 episode 选择起始位姿: "
+        f"left={selected_pose['left_arm']} gripper={left_gripper:.3f}, "
+        f"right={selected_pose['right_arm']} gripper={right_gripper:.3f}"
+    )
+    return {
+        "left_arm": [float(v) for v in selected_pose["left_arm"]],
+        "right_arm": [float(v) for v in selected_pose["right_arm"]],
+        "left_gripper": left_gripper,
+        "right_gripper": right_gripper,
+    }
+
+
 def _signal_handler(sig, frame):
-    """Ctrl+C：不保存+执行 sleep。"""
-    print("\n[Ctrl+C] 捕获到 SIGINT，准备回到 sleep 位并退出（不保存）...")
-    STOP_NO_SAVE_EVENT.set()
+    """Ctrl+C：保存到指定目录+执行 sleep。"""
+    global _CTRL_C_SAVE_DIR
+    # 使用相对于脚本位置的路径，确保在 Docker 容器和宿主机上都能正确工作
+    script_dir = Path(__file__).resolve().parent.parent  # aloha-2.0 目录
+    save_path = script_dir / "aloha_data" / "rong" / "twist_direction"
+    save_path = str(save_path)
+    _CTRL_C_SAVE_DIR = save_path
+    
+    # ★ 确保目录存在，如果不存在则创建
+    try:
+        print(f"\n[Ctrl+C] 捕获到 SIGINT，准备创建目录: {save_path}")
+        # 创建目录（包括所有父目录）
+        os.makedirs(save_path, exist_ok=True, mode=0o755)
+        # 验证目录是否真的创建成功
+        if os.path.isdir(save_path):
+            print(f"[Ctrl+C] ✓ 目录创建成功: {save_path}")
+            # 检查写入权限
+            test_file = os.path.join(save_path, ".test_write")
+            try:
+                with open(test_file, 'w') as f:
+                    f.write("test")
+                os.remove(test_file)
+                print(f"[Ctrl+C] ✓ 目录写入权限正常")
+            except Exception as e:
+                print(f"[Ctrl+C] ⚠ 警告：目录写入权限可能有问题: {e}")
+        else:
+            print(f"[Ctrl+C] ✗ 错误：目录创建后验证失败: {save_path}")
+    except Exception as e:
+        print(f"\n[Ctrl+C] ✗ 错误：无法创建保存目录 {save_path}: {e}")
+        print(f"[Ctrl+C] 错误类型: {type(e).__name__}")
+        import traceback
+        print(f"[Ctrl+C] 堆栈跟踪:\n{traceback.format_exc()}")
+    
+    STOP_AND_SAVE_EVENT.set()  # 改为保存
     # 不设置 SKIP_SLEEP_EVENT，保持默认会 sleep
 
 
@@ -103,7 +275,13 @@ def _keyboard_listener():
     - 'm' 保存并 sleep
     - 's' 不保存、不 sleep
     - 'r' 保存、不 sleep
+    - in --start-trigger b mode, first 'b' starts recording
+    - while recording, 'b' returns to start and saves; whether the return segment is saved is controlled by args
     """
+    if not sys.stdin.isatty():
+        print("[keyboard] stdin is not a TTY; keyboard hotkeys disabled for this run.")
+        return
+
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
     try:
@@ -122,10 +300,21 @@ def _keyboard_listener():
                 SKIP_SLEEP_EVENT.set()
                 STOP_NO_SAVE_EVENT.set()
                 break
-            elif ch == 'r':
-                print("\n[r] 立即停止：保存且不回 sleep 位...")
-                SKIP_SLEEP_EVENT.set()
-                STOP_AND_SAVE_EVENT.set()
+            elif ch == 'b':
+                if not RECORDING_STARTED_EVENT.is_set():
+                    if _START_RECORDING_TRIGGER == "b":
+                        print("\n[b] 开始采集 episode 数据。再次按 b 将结束采集并回到初始位置...")
+                        RECORDING_STARTED_EVENT.set()
+                    else:
+                        print("\n[b] 当前为双夹爪闭合开始采集模式；采集开始后按 b 才会结束并回到初始位置。")
+                    continue
+                if _SAVE_RETURN_TO_START_DATA_ON_B:
+                    print("\n[b] 回到初始位置并保存数据（包含回到初始位置的过程）...")
+                else:
+                    print("\n[b] 回到初始位置并保存数据（不保存回到初始位置的过程）...")
+                RETURN_TO_START_EVENT.set()  # 按 b 始终回到初始位置
+                STOP_AND_SAVE_EVENT.set()  # 标记需要保存
+                SKIP_SLEEP_EVENT.set()  # 不执行 sleep
                 break
     except Exception as e:
         print(f"[keyboard] 监听异常：{e}")
@@ -133,7 +322,203 @@ def _keyboard_listener():
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 
-def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compensation: bool, dt: float) -> None:
+def _return_to_start_position(
+    env, 
+    robots: Dict[str, InterbotixManipulatorXS], 
+    dt: float,
+    config: Dict,
+    start_arm_pose: Dict[str, object] = None,
+) -> tuple:
+    """
+    让机器人回到初始位置，并记录整个过程的数据。
+    ★ 修改：只移动 leader 到初始位置，follower 通过 env.step 跟随 leader 运动。
+    这样实现 leader 带领 follower 回到初始位置。
+    
+    返回:
+        return_to_start_timesteps: 回到初始位置过程中的 timesteps 列表
+        return_to_start_actions: 回到初始位置过程中的 actions 列表
+    """
+    leader_bots = {name: bot for name, bot in robots.items() if "leader" in name}
+    follower_bots = {name: bot for name, bot in robots.items() if "follower" in name}
+    
+    pairs = []
+    leader_suffixes = {name.split('_', 1)[1]: bot for name, bot in leader_bots.items()}
+    follower_suffixes = {name.split('_', 1)[1]: bot for name, bot in follower_bots.items()}
+    
+    for suffix, leader_bot in leader_suffixes.items():
+        if suffix in follower_suffixes:
+            follower_bot = follower_suffixes.pop(suffix)
+            pairs.append((suffix, leader_bot, follower_bot))
+    
+    # 准备回到初始位置
+    print("[回到初始位置] 准备机器人...")
+    # ★ 只准备 leader，让 leader 可以移动到初始位置
+    for name, robot in leader_bots.items():
+        try:
+            robot.core.robot_set_operating_modes("group", "arm", "position")
+            robot.core.robot_set_operating_modes("single", "gripper", "position")
+            torque_on(robot)
+        except Exception as e:
+            print(f"[回到初始位置] leader {name} 准备失败: {e}")
+    
+    # ★ follower 保持跟随阶段的 arm 模式，通过 env.step 跟随 leader。
+    # continuous joints 当前也使用 position；这里不重复切模式，避免模式切换瞬间带来下沉。
+    for name, bot in follower_bots.items():
+        try:
+            set_follower_arm_operating_mode(bot)
+            bot.core.robot_set_operating_modes("single", "gripper", "current_based_position")
+            torque_on(bot)
+        except Exception as e:
+            print(f"[回到初始位置] follower {name} 准备失败: {e}")
+    
+    # 记录回到初始位置的数据
+    return_to_start_timesteps = []
+    return_to_start_actions = []
+    
+    # 结束采集时固定回到默认初始臂位姿，不跟随本条 episode 的随机起始位姿。
+    selected_start_pose = {
+        "left_arm": DEFAULT_START_ARM_POSE[0][:6],
+        "right_arm": DEFAULT_START_ARM_POSE[1][:6],
+    }
+    print(
+        "[回到初始位置] 目标臂位姿: "
+        f"left={selected_start_pose['left_arm']}, right={selected_start_pose['right_arm']}"
+    )
+    
+    print("[回到初始位置] 开始移动：leader 先移动，follower 跟随...")
+    moving_time = 1.0  # 手臂移动时间
+    gripper_moving_time = 0.3  # 夹爪移动时间
+    
+    # ★ 在单独的线程中只移动 leader 到初始位置
+    import threading
+    
+    move_complete = threading.Event()
+    move_error = [None]
+    random_gripper_normalized_by_suffix = {}
+    
+    def move_leader_thread():
+        try:
+            # ★ 只移动 leader 到初始位置
+            leader_bot_list = []
+            leader_target_poses = []
+            
+            for suffix, leader_bot, follower_bot in pairs:
+                if suffix not in {"left", "right"}:
+                    raise ValueError(f"Unsupported leader-follower suffix '{suffix}'. Expected 'left' or 'right'.")
+                start_arm_qpos = selected_start_pose[f"{suffix}_arm"][:6]
+                leader_bot_list.append(leader_bot)
+                leader_target_poses.append(start_arm_qpos)
+
+            print(f"[回到初始位置] 移动 {len(leader_bot_list)} 个 leader 到初始位置（{moving_time}秒）...")
+            move_arms(
+                bot_list=leader_bot_list,
+                target_pose_list=leader_target_poses,
+                moving_time=moving_time,
+                dt=dt,
+            )
+            # ★ 手臂回到初始位置后，leader 夹爪先张开，再移动到完全随机状态；
+            # follower 会在主线程 env.step 中跟随。这里不复用 episode 开始时的随机夹爪状态。
+            print(f"[回到初始位置] 张开 {len(leader_bots)} 个 leader 夹爪...")
+            move_grippers(
+                list(leader_bots.values()),
+                [LEADER_GRIPPER_JOINT_OPEN] * len(leader_bots),
+                moving_time=gripper_moving_time,
+                dt=dt,
+            )
+            leader_random_bots = []
+            leader_random_targets = []
+            for name, leader_bot in leader_bots.items():
+                suffix = name.split('_', 1)[1]
+                normalized = random.random()
+                random_gripper_normalized_by_suffix[suffix] = normalized
+                target = (
+                    LEADER_GRIPPER_JOINT_CLOSE
+                    + normalized * (LEADER_GRIPPER_JOINT_OPEN - LEADER_GRIPPER_JOINT_CLOSE)
+                )
+                leader_random_bots.append(leader_bot)
+                leader_random_targets.append(target)
+
+            print(f"[回到初始位置] 移动到随机夹爪状态: {leader_random_targets}")
+            move_grippers(
+                leader_random_bots,
+                leader_random_targets,
+                moving_time=gripper_moving_time,
+                dt=dt,
+            )
+            move_complete.set()
+        except Exception as e:
+            move_error[0] = e
+            move_complete.set()
+    
+    # 启动移动线程
+    move_thread = threading.Thread(target=move_leader_thread, daemon=True)
+    move_thread.start()
+    
+    # ★ 在主循环中：读取 leader 位置，让 follower 跟随
+    num_steps = int((moving_time + gripper_moving_time * 2) / dt)  # 总步数（包括张开和随机夹爪移动）
+    for step in range(num_steps):
+        if move_complete.is_set():
+            break
+        
+        t0 = time.time()
+        # ★ 获取当前 action（leader 的位置）
+        action = get_action(robots)
+        # ★ 关键：使用 env.step 让 follower 跟随 leader
+        ts = env.step(action, get_obs=True)
+        
+        return_to_start_timesteps.append(ts)
+        return_to_start_actions.append(action)
+        
+        time.sleep(max(0, dt - (time.time() - t0)))
+    
+    # 等待移动完成
+    move_thread.join(timeout=moving_time + gripper_moving_time * 2 + 1.0)
+    if move_error[0]:
+        print(f"[回到初始位置] 移动过程中出现错误: {move_error[0]}")
+
+    # ★ move_complete 置位后主循环可能立刻退出，补发几帧最终随机状态，确保 follower 收到随机夹爪命令。
+    settle_steps = max(3, int(0.3 / dt))
+    for _ in range(settle_steps):
+        t0 = time.time()
+        action = get_action(robots)
+        ts = env.step(action, get_obs=True)
+        return_to_start_timesteps.append(ts)
+        return_to_start_actions.append(action)
+        time.sleep(max(0, dt - (time.time() - t0)))
+
+    # ★ 最后再直接设置 follower 到同一个随机夹爪状态，避免后续保持在未完全到位的位置。
+    try:
+        follower_gripper_bots = []
+        follower_gripper_targets = []
+        for name, bot in follower_bots.items():
+            try:
+                bot.core.robot_set_operating_modes("single", "gripper", "position")
+            except Exception as e:
+                print(f"[回到初始位置] follower {name} gripper->position 失败: {e}")
+            suffix = name.split('_', 1)[1]
+            normalized = random_gripper_normalized_by_suffix.get(suffix, 0.5)
+            follower_gripper_bots.append(bot)
+            follower_gripper_targets.append(float(FOLLOWER_GRIPPER_JOINT_UNNORMALIZE_FN(normalized)))
+        move_grippers(
+            follower_gripper_bots,
+            follower_gripper_targets,
+            moving_time=0.5,
+            dt=dt,
+        )
+        print(f"[回到初始位置] follower 夹爪已最终移动到随机状态: {follower_gripper_targets}")
+    except Exception as e:
+        print(f"[回到初始位置] follower 夹爪最终随机状态设置失败: {e}")
+    
+    print(f"[回到初始位置] 完成，共记录 {len(return_to_start_timesteps)} 个时间步")
+    return return_to_start_timesteps, return_to_start_actions
+
+
+def opening_ceremony(
+    robots: Dict[str, InterbotixManipulatorXS],
+    gravity_compensation: bool,
+    dt: float,
+    start_arm_pose: Dict[str, object] = None,
+) -> None:
     """Move all leader-follower pairs of robots to a starting pose for demonstration."""
     leader_bots = {name: bot for name, bot in robots.items() if "leader" in name}
     follower_bots = {name: bot for name, bot in robots.items() if "follower" in name}
@@ -145,7 +530,7 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
     for suffix, leader_bot in leader_suffixes.items():
         if suffix in follower_suffixes:
             follower_bot = follower_suffixes.pop(suffix)
-            pairs.append((leader_bot, follower_bot))
+            pairs.append((suffix, leader_bot, follower_bot))
         else:
             raise ValueError(
                 f"Unmatched leader suffix '{suffix}' found. Every leader should have a corresponding follower with the same suffix."
@@ -160,31 +545,28 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
     if not pairs:
         raise ValueError("No valid leader-follower pairs found in the robot dictionary.")
 
-    # follower 的 gripper 电流限额（保留你的逻辑）
-    # torque_off(follower_bots['follower_right'])
-    follower_bots['follower_right'].core.robot_torque_enable("single", "gripper", False)
-    follower_bots['follower_right'].core.robot_set_motor_registers('single', 'gripper', 'Current_Limit', 300)
-    # torque_off(follower_bots['follower_left'])
-    follower_bots['follower_left'].core.robot_torque_enable("single", "gripper", False)
-    follower_bots['follower_left'].core.robot_set_motor_registers('single', 'gripper', 'Current_Limit', 300)
+    for follower_name, current_limit in FOLLOWER_GRIPPER_CURRENT_LIMITS.items():
+        if follower_name in follower_bots:
+            try:
+                follower_bots[follower_name].core.robot_torque_enable("single", "gripper", False)
+                
+                follower_bots[follower_name].core.robot_set_motor_registers('single', 'gripper', 'Current_Limit', current_limit)
+                follower_bots[follower_name].core.robot_set_motor_registers('single', 'gripper', 'Shutdown', FOLLOWER_GRIPPER_SHUTDOWN)
+            except Exception as e:
+                print(f"[opening_ceremony] 设置 {follower_name} gripper 电流限额失败: {e}")
 
-    print("pairs:", pairs)
-    for i, (leader_bot, follower_bot) in enumerate(pairs):
-        print(f"Pair {i+1}: {leader_bot.core.robot_name} -> {follower_bot.core.robot_name}")
+    print(f"[opening_ceremony] 找到 {len(pairs)} 对 leader-follower")
+    for i, (suffix, leader_bot, follower_bot) in enumerate(pairs):
+        print(f"  Pair {i+1} ({suffix}): {leader_bot.core.robot_name} -> {follower_bot.core.robot_name}")
 
-    n = 0
-    for leader_bot, follower_bot in pairs:
-        n += 1
-        print("n:", n)
-        print("leader_bot:", leader_bot.core.robot_name)
-        print("follower_bot:", follower_bot.core.robot_name)
+    for suffix, leader_bot, follower_bot in pairs:
 
-        # follower 工作模式 
-        # follower_bot.core.robot_torque_enable("single", "gripper", False)
-        # follower_bot.core.robot_set_motor_registers("single", "gripper", "Current_Limit", 800)
+        # follower 工作模式
         follower_bot.core.robot_reboot_motors("single", "gripper", True)
-        follower_bot.core.robot_set_operating_modes("group", "arm", "position")
+        set_follower_arm_operating_mode(follower_bot)
         follower_bot.core.robot_set_operating_modes("single", "gripper", "current_based_position")
+        # follower_bot.core.robot_set_motor_registers('single', 'gripper', 'Position_P_Gain', 800)
+        # follower_bot.core.robot_set_motor_registers('single', 'gripper', 'Position_I_Gain', 5000)
         
 
         # leader 工作模式
@@ -195,26 +577,42 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
         torque_on(follower_bot)
         torque_on(leader_bot)
 
-        # 起始位（保留你的两组启动姿态）
-        START_ARM_POSE = [
-            [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239],
-            [0.0, -0.96, 1.16, 0.0, -0.0, 0.0, 0.02239, -0.02239]
-        ]
-        start_arm_qpos = START_ARM_POSE[n-1][:6]
-        print("start_arm_qpos:", start_arm_qpos)
+        # 起始位
+        selected_start_pose = start_arm_pose or {
+            "left_arm": DEFAULT_START_ARM_POSE[0][:6],
+            "right_arm": DEFAULT_START_ARM_POSE[1][:6],
+            "left_gripper": LEADER_GRIPPER_JOINT_MID,
+            "right_gripper": LEADER_GRIPPER_JOINT_MID,
+        }
+        if suffix not in {"left", "right"}:
+            raise ValueError(f"Unsupported leader-follower suffix '{suffix}'. Expected 'left' or 'right'.")
+        arm_key = f"{suffix}_arm"
+        follower_gripper_key = f"{suffix}_gripper"
+        start_arm_qpos = selected_start_pose[arm_key][:6]
+        start_gripper_normalized = float(selected_start_pose[follower_gripper_key])
+        leader_gripper_qpos = (
+            LEADER_GRIPPER_JOINT_CLOSE
+            + start_gripper_normalized * (LEADER_GRIPPER_JOINT_OPEN - LEADER_GRIPPER_JOINT_CLOSE)
+        )
+        follower_gripper_qpos = _sampled_qpos_gripper_to_follower_joint(
+            start_gripper_normalized
+        )
 
         # 两个臂同时搬到起始位
         move_arms(
             bot_list=[leader_bot, follower_bot],
             target_pose_list=[start_arm_qpos] * 2,
-            moving_time=4.0,
+            moving_time=1.0,
             dt=dt,
         )
 
-        # 夹爪半闭
+        print(
+            f"[opening_ceremony] {suffix} 随机初始夹爪 normalized={start_gripper_normalized:.3f}, "
+            f"leader={leader_gripper_qpos:.5f}, follower={follower_gripper_qpos:.5f}"
+        )
         move_grippers(
             [leader_bot, follower_bot],
-            [LEADER_GRIPPER_JOINT_MID, FOLLOWER_GRIPPER_JOINT_CLOSE],
+            [leader_gripper_qpos, follower_gripper_qpos],
             moving_time=0.5,
             dt=dt,
         )
@@ -223,7 +621,10 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
     for leader_bot in leader_bots.values():
         leader_bot.core.robot_torque_enable("single", "gripper", False)
 
-    print("Close the grippers to start")
+    if _START_RECORDING_TRIGGER == "gripper":
+        print("Close both leader grippers to enable following and start recording")
+    else:
+        print("Close both leader grippers to enable follower following, then press b to start recording")
     pressed = False
     while rclpy.ok() and not pressed:
         pressed = all(
@@ -245,6 +646,86 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
     print("Started!")
 
 
+def _validate_and_fix_image(image, ros_name: str, yaml_name: str, frame_idx: int, env, retry_count: int = 3, retry_delay: float = 0.1) -> np.ndarray:
+    """
+    验证图像有效性，如果无效则尝试修复（重试获取）。
+    
+    Args:
+        image: 要验证的图像
+        ros_name: ROS namespace 名称
+        yaml_name: YAML 配置中的名称
+        frame_idx: 帧索引
+        env: 环境对象，用于重新获取图像
+        retry_count: 重试次数
+        retry_delay: 重试间隔（秒）
+    
+    Returns:
+        有效的图像数组
+    
+    Raises:
+        RuntimeError: 如果图像无效且重试失败
+    """
+    # 验证图像
+    if image is None:
+        error_type = "None"
+    elif isinstance(image, np.ndarray):
+        if image.size == 0:
+            error_type = "空数组 (size=0)"
+        elif len(image.shape) != 3:
+            error_type = f"形状异常 (shape={image.shape}, 期望3维)"
+        else:
+            # 图像有效
+            return image
+    else:
+        error_type = f"类型无效 (type={type(image)})"
+    
+    # 图像无效，尝试修复
+    print(f"[图像修复] 相机 {ros_name} (存储名称: {yaml_name}) 在第 {frame_idx} 帧图像无效 ({error_type})，尝试修复...")
+    
+    for retry in range(retry_count):
+        print(f"[图像修复] 重试 {retry + 1}/{retry_count}...")
+        time.sleep(retry_delay)  # 等待相机更新
+        
+        # 重新获取图像
+        try:
+            new_images = env.get_images()
+            new_image = new_images.get(ros_name)
+            
+            # 验证新图像
+            if new_image is None:
+                continue
+            elif isinstance(new_image, np.ndarray):
+                if new_image.size == 0 or len(new_image.shape) != 3:
+                    continue
+                else:
+                    print(f"[图像修复] ✓ 修复成功！相机 {ros_name} 在第 {frame_idx} 帧图像已恢复")
+                    return new_image
+        except Exception as e:
+            print(f"[图像修复] 重试 {retry + 1} 时出现异常: {e}")
+            continue
+    
+    # 所有重试都失败
+    error_msg = f"[错误] 相机 {ros_name} (存储名称: {yaml_name}) 在第 {frame_idx} 帧图像无效 ({error_type})，已重试 {retry_count} 次仍失败，停止采集"
+    print(error_msg)
+    raise RuntimeError(error_msg)
+
+
+def _open_mp4_writer(video_path: str, fps: float, frame_size: tuple[int, int]) -> cv2.VideoWriter:
+    """创建 MP4 写入器，优先尝试 avc1，失败时回退到 mp4v。"""
+    codecs_to_try = ["avc1", "mp4v"]
+    for codec in codecs_to_try:
+        writer = cv2.VideoWriter(
+            video_path,
+            cv2.VideoWriter_fourcc(*codec),
+            float(max(1, int(round(fps)))),
+            frame_size,
+        )
+        if writer.isOpened():
+            return writer
+        writer.release()
+    raise RuntimeError(f"无法创建 MP4 视频写入器: {video_path}")
+
+
 def capture_one_episode(
     max_timesteps: int,
     dataset_dir: str,
@@ -252,7 +733,7 @@ def capture_one_episode(
     overwrite: bool,
     torque_base: bool = False,
     gravity_compensation: bool = False,
-    config: Dict = None
+    config: Dict = None,
 ) -> str:
     """
     采集一条 episode。返回值：
@@ -264,6 +745,44 @@ def capture_one_episode(
     DT = 1 / config.get("fps", 50)
 
     node = create_interbotix_global_node("aloha")
+    
+    # ====== 生成保存用的相机名称（将 camera_ 改为 cam_） ======
+    # YAML 中的 name 保持不变（用于 ROS namespace），但保存到 HDF5 时自动转换
+    # 例如：camera_high -> cam_high, camera_wrist_right -> cam_wrist_right
+    # def convert_camera_name_for_save(ros_name: str) -> str:
+    #     """将 ROS namespace 名称转换为保存用的名称：camera_xxx -> cam_xxx"""
+    #     if ros_name.startswith("camera_"):
+    #         return "cam_" + ros_name[7:]  # 去掉 "camera_" 前缀（7个字符），加上 "cam_" 前缀
+    #     # 如果已经是 cam_ 开头或其他格式，保持原样
+    #     return ros_name
+    
+    # # 为每个相机生成保存用的名称
+    # for camera in config.get("cameras", {}).get("camera_instances", []):
+    #     ros_name = camera["name"]  # ROS namespace（YAML 中的原始名称，如 camera_high）
+    #     save_name = convert_camera_name_for_save(ros_name)  # 保存到 HDF5 用的名称（如 cam_high）
+    #     camera["yaml_name"] = save_name  # 保存转换后的名称
+    #     if ros_name != save_name:
+    #         print(f"[相机名称转换] {ros_name} (ROS namespace) -> {save_name} (保存到 HDF5)")
+    #     else:
+    #         print(f"[相机名称] {ros_name} (ROS namespace，无需转换)")
+    
+    # # ====== 打印相机配置信息 ======
+    # camera_names_ros = [camera["name"] for camera in config.get("cameras", {}).get("camera_instances", [])]
+    # camera_names_yaml = [camera.get("yaml_name", camera["name"]) for camera in config.get("cameras", {}).get("camera_instances", [])]
+    # color_image_topic_name = config.get("cameras", {}).get("common_parameters", {}).get("color_image_topic_name", None)
+    # print(f"[相机配置] 配置信息:")
+    # print(f"  - ROS namespace（用于订阅，来自 YAML name）: {camera_names_ros}")
+    # print(f"  - 保存名称（用于 HDF5，自动转换）: {camera_names_yaml}")
+    # print(f"  - Topic 格式: {color_image_topic_name}")
+    # if color_image_topic_name:
+    #     print(f"  - 实际订阅的 topics:")
+    #     for cam_name in camera_names_ros:
+    #         topic = color_image_topic_name.format(cam_name)
+    #         if not topic.startswith('/'):
+    #             topic = '/' + topic
+    #         print(f"    * {cam_name} -> {topic}")
+    
+    # ====== 创建环境（使用修正后的配置） ======
     env = make_real_env(
         node=node,
         setup_robots=False,
@@ -272,28 +791,143 @@ def capture_one_episode(
         config=config,
     )
     robot_startup(node)
-
+    
     try:
         # ====== 数据文件路径准备 ======
+        # ★ 声明全局变量（在函数开始处统一声明）
+        global _CTRL_C_SAVE_DIR
+        
+        # ★ 如果 Ctrl+C 触发，使用特殊保存路径（优先级最高）
+        if _CTRL_C_SAVE_DIR is not None:
+            dataset_dir = _CTRL_C_SAVE_DIR
+            print(f"[路径准备] Ctrl+C 已触发，使用特殊保存路径: {dataset_dir}")
+            # ★ 确保目录存在，如果不存在则创建
+            try:
+                os.makedirs(dataset_dir, exist_ok=True, mode=0o755)
+                # 验证目录是否创建成功
+                if os.path.isdir(dataset_dir):
+                    print(f"[路径准备] ✓ 目录已确认存在: {dataset_dir}")
+                else:
+                    print(f"[路径准备] ✗ 警告：目录创建后验证失败: {dataset_dir}")
+            except Exception as e:
+                print(f"[路径准备] ✗ 警告：无法创建保存目录 {dataset_dir}: {e}")
+                print(f"[路径准备] 错误类型: {type(e).__name__}")
+                import traceback
+                print(f"[路径准备] 堆栈跟踪:\n{traceback.format_exc()}")
+                # 如果创建失败，会在下面的检查中再次尝试
+            
+            # ★ Ctrl+C 触发时，在该目录下自动生成索引
+            auto_episode_idx = get_auto_index(dataset_dir)
+            dataset_name = f"episode_{auto_episode_idx}"
+            overwrite = True  # Ctrl+C 保存时自动覆盖检查，使用自动生成的索引
+            print(f"[路径准备] Ctrl+C 保存：自动生成索引 {auto_episode_idx}，目录名: {dataset_name}")
+        
+        # ★ 确保目录存在（无论是否使用 Ctrl+C 路径）
         if not os.path.isdir(dataset_dir):
-            os.makedirs(dataset_dir)
-        dataset_path = os.path.join(dataset_dir, dataset_name)
-        if os.path.isfile(dataset_path) and not overwrite:
-            print(f"Dataset already exists at {dataset_path}\nHint: Set overwrite to True.")
+            try:
+                os.makedirs(dataset_dir, exist_ok=True, mode=0o755)
+                print(f"[路径准备] ✓ 创建数据目录: {dataset_dir}")
+            except Exception as e:
+                print(f"[路径准备] ✗ 错误：无法创建数据目录 {dataset_dir}: {e}")
+                return "ABORT_NO_SAVE"
+
+        episode_dir = os.path.join(dataset_dir, dataset_name)
+        dataset_path = os.path.join(episode_dir, "episode.hdf5")
+        print(f"[路径准备] 最终数据目录: {episode_dir}")
+        print(f"[路径准备] 最终 HDF5 路径: {dataset_path}")
+        if (os.path.isdir(episode_dir) or os.path.isfile(dataset_path)) and not overwrite:
+            print(f"Dataset already exists at {episode_dir}\nHint: Set overwrite to True.")
             return "ABORT_NO_SAVE"
 
         # ====== 开场流程 ======
-        opening_ceremony(env.robots, gravity_compensation=gravity_compensation, dt=DT)
+        episode_start_arm_pose = _choose_episode_start_arm_pose()
+        opening_ceremony(
+            env.robots,
+            gravity_compensation=gravity_compensation,
+            dt=DT,
+            start_arm_pose=episode_start_arm_pose,
+        )
+
+        # ====== 获取相机名称（使用 YAML 中的原始名称，不是 ROS namespace） ======
+        # 注意：ImageRecorder 使用的是 ROS namespace，但我们需要使用 YAML 中的原始名称来保存数据
+        # camera_names = []  # YAML 中的原始名称，用于保存到 HDF5
+        # ros_to_yaml_name_map = {}  # ROS namespace -> YAML name 的映射
+        # for camera in config.get("cameras", {}).get("camera_instances", []):
+        #     # 优先使用 yaml_name（如果存在），否则使用 name
+        #     yaml_name = camera.get("yaml_name", camera["name"])
+        #     ros_name = camera["name"]  # 此时 name 已经是 ROS namespace（如果应用了映射）
+        #     camera_names.append(yaml_name)
+        #     ros_to_yaml_name_map[ros_name] = yaml_name
+        
+        # print(f"[相机名称映射] YAML 名称（用于保存到 HDF5）: {camera_names}")
+        # print(f"[相机名称映射] ROS namespace -> YAML 名称映射: {ros_to_yaml_name_map}")
 
         # ====== 采集循环 ======
         ts = env.reset(fake=True)
+        
+        # ★ 验证所有相机是否就绪（在采集开始前）
+        print("\n[相机验证] 检查所有相机是否就绪...")
+        test_images = env.get_images()
+        camera_config = config.get("cameras", {}).get("camera_instances", [])
+        camera_names_yaml = [camera["name"] for camera in camera_config]
+        
+        missing_cameras = []
+        none_cameras = []
+        for cam_name in camera_names_yaml:
+            if cam_name not in test_images:
+                missing_cameras.append(cam_name)
+            elif test_images[cam_name] is None:
+                none_cameras.append(cam_name)
+        
+        if missing_cameras:
+            print(f"[错误] 以下相机在 observation 中不存在: {missing_cameras}")
+            raise RuntimeError(f"相机配置错误: {missing_cameras} 在 observation 中不存在")
+        
+        if none_cameras:
+            print(f"[警告] 以下相机图像为 None（可能未启动或订阅失败）: {none_cameras}")
+            print(f"[警告] 等待 2 秒后重试...")
+            time.sleep(2.0)
+            test_images_retry = env.get_images()
+            still_none = [cam for cam in none_cameras if test_images_retry.get(cam) is None]
+            if still_none:
+                print(f"[错误] 以下相机仍然无法获取图像: {still_none}")
+                print(f"[错误] 请检查相机是否已启动，ROS topic 是否正确")
+                raise RuntimeError(f"相机未就绪: {still_none}")
+            else:
+                print(f"[相机验证] ✓ 所有相机已恢复")
+        else:
+            print(f"[相机验证] ✓ 所有相机就绪（共 {len(camera_names_yaml)} 个）")
+        
+        if _START_RECORDING_TRIGGER == "gripper":
+            print("[采集] 双 leader 夹爪已闭合，默认模式：立即开始采集 episode 数据。")
+            print("[采集] 再按 b 将结束采集，并按参数决定是否记录回到初始位置的数据。")
+            RECORDING_STARTED_EVENT.set()
+        else:
+            print("[采集] 准备完成。follower 已进入跟随状态，但尚未写入 episode 数据。")
+            print("[采集] 请调整 leader 到采集起点，然后按 b 开始采集；再次按 b 结束采集。")
+            while not RECORDING_STARTED_EVENT.is_set():
+                if STOP_NO_SAVE_EVENT.is_set() or STOP_AND_SAVE_EVENT.is_set():
+                    print("\n[采集] 开始前接收到停止请求，退出。")
+                    return "ABORT_SAVE" if STOP_AND_SAVE_EVENT.is_set() else "ABORT_NO_SAVE"
+                t0 = time.time()
+                action = get_action(env.robots)
+                env.step(action, get_obs=False)
+                time.sleep(max(0, DT - (time.time() - t0)))
+
+        ts = env.get_observation()
+        ts = dm_env.TimeStep(
+            step_type=dm_env.StepType.FIRST,
+            reward=env.get_reward(),
+            discount=None,
+            observation=ts,
+        )
         timesteps = [ts]
         actions = []
         actual_dt_history = []
         start_time = time.time()
-
+        
         for t in tqdm(range(max_timesteps)):
-            if STOP_NO_SAVE_EVENT.is_set() or STOP_AND_SAVE_EVENT.is_set():
+            if STOP_NO_SAVE_EVENT.is_set() or (STOP_AND_SAVE_EVENT.is_set() and not RETURN_TO_START_EVENT.is_set()):
                 print("\n[采集] 接收到停止请求，提前结束采集循环。")
                 break
             t0 = time.time()
@@ -305,11 +939,34 @@ def capture_one_episode(
             actions.append(action)
             actual_dt_history.append([t0, t1, t2])
             time.sleep(max(0, DT - (time.time() - t0)))
+            
+            # ★ 如果按了 b 键，需要回到初始位置；是否记录回程数据由参数控制
+            if RETURN_TO_START_EVENT.is_set():
+                if _SAVE_RETURN_TO_START_DATA_ON_B:
+                    print("\n[b键] 开始回到初始位置，并记录过程数据...")
+                else:
+                    print("\n[b键] 开始回到初始位置，回程过程不写入 episode...")
+                print(f"[b键] 当前已记录 {len(actions)} 个操纵数据时间步")
+                collected_action_count = len(actions)
+                return_to_start_timesteps, return_to_start_actions = _return_to_start_position(
+                    env,
+                    env.robots,
+                    DT,
+                    config,
+                    start_arm_pose=episode_start_arm_pose,
+                )
+                if _SAVE_RETURN_TO_START_DATA_ON_B:
+                    # 将回到初始位置的数据追加到现有数据中
+                    timesteps.extend(return_to_start_timesteps)
+                    actions.extend(return_to_start_actions)
+                    print(f"[b键] 回到初始位置完成，额外记录了 {len(return_to_start_timesteps)} 个时间步")
+                    print(f"[b键] 总计数据: {len(actions)} 个时间步（{collected_action_count} 个操纵 + {len(return_to_start_timesteps)} 个回到初始位置）")
+                else:
+                    print(f"[b键] 回到初始位置完成，丢弃回程 {len(return_to_start_timesteps)} 个时间步")
+                    print(f"[b键] 保存数据: {len(actions)} 个时间步（仅采集部分）")
+                break
 
-            #print(f'current limit:{env.robots["follower_right"].core.robot_get_motor_registers("single", "gripper", "Current_Limit")}')
         print(f"Avg fps: { (len(actions)) / max(1e-6, (time.time() - start_time)) }")
-        
-
         # ====== 采集停止后的安全处理（关键修复：确保 leader 能执行 sleep） ======
         leaders = {name: bot for name, bot in env.robots.items() if "leader" in name}
         print("[pre-sleep] leaders detected:", list(leaders.keys()) or "<NONE>")
@@ -333,34 +990,67 @@ def capture_one_episode(
             except Exception as e:
                 print(f"[leader:{name}] pre-sleep prepare error: {e}")
 
-        # follower：确保 gripper 是 position 模式并打开
+        # follower：普通停止时打开；按 b 回到初始位置后保持最终随机夹爪状态。
         follower_bots = {name: bot for name, bot in env.robots.items() if "follower" in name}
-        for name, bot in follower_bots.items():
+        if RETURN_TO_START_EVENT.is_set():
+            print("[follower] 按 b 回到初始位置后，保持 follower 最终随机夹爪状态。")
+        else:
+            for name, bot in follower_bots.items():
+                try:
+                    bot.core.robot_set_operating_modes("single", "gripper", "position")
+                except Exception as e:
+                    print(f"[follower:{name}] set gripper->position failed: {e}")
             try:
-                bot.core.robot_set_operating_modes("single", "gripper", "position")
+                move_grippers(
+                    list(follower_bots.values()),
+                    [FOLLOWER_GRIPPER_JOINT_OPEN] * len(follower_bots),
+                    moving_time=0.5,
+                    dt=DT,
+                )
             except Exception as e:
-                print(f"[follower:{name}] set gripper->position failed: {e}")
-        try:
-            move_grippers(
-                list(follower_bots.values()),
-                [FOLLOWER_GRIPPER_JOINT_OPEN] * len(follower_bots),
-                moving_time=0.5,
-                dt=DT,
-            )
-        except Exception as e:
-            print(f"[follower] move_grippers(open) failed: {e}")
+                print(f"[follower] move_grippers(open) failed: {e}")
 
         # ====== 保存策略 ======
-        if STOP_NO_SAVE_EVENT.is_set():
+        # ★ 注意：Ctrl+C 现在会设置 STOP_AND_SAVE_EVENT，所以这里只检查 STOP_NO_SAVE_EVENT
+        if STOP_NO_SAVE_EVENT.is_set() and not STOP_AND_SAVE_EVENT.is_set():
             print("\n[退出] 不保存数据。")
             return "ABORT_NO_SAVE"
 
+        # ★ 关键：如果 Ctrl+C 在采集过程中触发，必须在保存前更新保存路径并重新计算索引
+        if _CTRL_C_SAVE_DIR is not None:
+            dataset_dir = _CTRL_C_SAVE_DIR
+            # ★ 重新计算自动索引（确保使用最新的索引）
+            auto_episode_idx = get_auto_index(dataset_dir)
+            dataset_name = f"episode_{auto_episode_idx}"
+            episode_dir = os.path.join(dataset_dir, dataset_name)
+            dataset_path = os.path.join(episode_dir, "episode.hdf5")
+            # ★ 确保目录存在，如果不存在则创建
+            try:
+                os.makedirs(dataset_dir, exist_ok=True, mode=0o755)
+                # 验证目录是否创建成功
+                if os.path.isdir(dataset_dir):
+                    print(f"\n[Ctrl+C保存] ✓ 使用特殊保存路径: {dataset_dir}")
+                    print(f"[Ctrl+C保存] ✓ 目录已确认存在: {dataset_dir}")
+                    print(f"[Ctrl+C保存] ✓ 自动生成索引: {auto_episode_idx}")
+                    print(f"[Ctrl+C保存] ✓ 保存目录路径: {episode_dir}")
+                    print(f"[Ctrl+C保存] ✓ 保存文件路径: {dataset_path}")
+                else:
+                    print(f"[Ctrl+C保存] ✗ 错误：目录创建后验证失败: {dataset_dir}")
+                    raise OSError(f"目录 {dataset_dir} 不存在且无法创建")
+            except Exception as e:
+                print(f"[错误] ✗ 无法创建 Ctrl+C 保存目录 {dataset_dir}: {e}")
+                print(f"[错误] 错误类型: {type(e).__name__}")
+                import traceback
+                print(f"[错误] 堆栈跟踪:\n{traceback.format_exc()}")
+                # 如果创建失败，使用原定路径（不更新 dataset_dir 和 dataset_path）
+                print(f"[警告] ⚠ 将使用原定保存路径: {dataset_dir}")
+
         freq_mean = print_dt_diagnosis(actual_dt_history) if actual_dt_history else 0.0
-        if not STOP_AND_SAVE_EVENT.is_set() and freq_mean < 30 and len(actions) >= 10:
+        if not STOP_AND_SAVE_EVENT.is_set() and freq_mean < MIN_FPS_THRESHOLD and len(actions) >= 10:
             print(f"\n\nfreq_mean is {freq_mean}, lower than 30, re-collecting...\n\n")
             return "ABORT_NO_SAVE"
 
-        # ====== 组装数据字典 ======
+        # ====== 组装数据字典并同步写视频 ======
         data_dict = {
             "/observations/qpos": [],
             "/observations/qvel": [],
@@ -370,75 +1060,152 @@ def capture_one_episode(
         if IS_MOBILE:
             data_dict["/base_action"] = []
 
-        camera_names = [camera["name"] for camera in config.get("cameras", {}).get("camera_instances", [])]
-        if camera_names:
-            for cam_name in camera_names:
-                data_dict[f"/observations/images/{cam_name}"] = []
+        # ★ 从 YAML 配置中动态读取相机名称，并建立映射关系
+        camera_config = config.get("cameras", {}).get("camera_instances", [])
+        camera_names_yaml = [camera["name"] for camera in camera_config]
 
-        print("start to collect data (pack into data_dict)")
-        while actions:
-            action = actions.pop(0)
-            ts = timesteps.pop(0)
-            data_dict["/observations/qpos"].append(ts.observation["qpos"])
-            data_dict["/observations/qvel"].append(ts.observation["qvel"])
-            data_dict["/observations/effort"].append(ts.observation["effort"])
-            data_dict["/action"].append(action)
-            if IS_MOBILE:
-                data_dict["/base_action"].append(ts.observation.get("base_vel", [0.0, 0.0]))
-            for cam_name in camera_names:
-                data_dict[f"/observations/images/{cam_name}"].append(ts.observation["images"][cam_name])
+        def convert_camera_name_for_save(ros_name: str) -> str:
+            """将 ROS namespace 名称转换为保存用的名称：camera_xxx -> cam_xxx"""
+            if ros_name.startswith("camera_"):
+                if ros_name == "camera_high":
+                    return "cam_high"
+                elif ros_name == "camera_low":
+                    return "cam_low"
+                elif ros_name == "camera_wrist_right":
+                    return "cam_right_wrist"
+                elif ros_name == "camera_wrist_left":
+                    return "cam_left_wrist"
+            return ros_name
 
-        # ====== 压缩与 padding（按实际长度保存） ======
-        COMPRESS = True
-        compressed_len = None
-        padded_size = None
-        if COMPRESS and camera_names:
-            t0 = time.time()
-            encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 50]
-            compressed_len = []
-            for cam_name in camera_names:
-                image_list = data_dict[f"/observations/images/{cam_name}"]
-                compressed_list = []
-                compressed_len.append([])
-                for image in image_list:
-                    result, encoded_image = cv2.imencode(".jpg", image, encode_param)
-                    compressed_list.append(encoded_image)
-                    compressed_len[-1].append(len(encoded_image))
-                data_dict[f"/observations/images/{cam_name}"] = compressed_list
-            print(f"compression: {time.time() - t0:.2f}s")
+        camera_map = {}
+        for yaml_name in camera_names_yaml:
+            camera_map[yaml_name] = convert_camera_name_for_save(yaml_name)
 
-            t0 = time.time()
-            compressed_len = np.array(compressed_len) if compressed_len else None
-            padded_size = compressed_len.max() if compressed_len is not None and compressed_len.size else 0
-            for cam_name in camera_names:
-                padded_images = []
-                for compressed_image in data_dict[f"/observations/images/{cam_name}"]:
-                    padded_img = np.zeros(padded_size, dtype="uint8")
-                    padded_img[:len(compressed_image)] = compressed_image
-                    padded_images.append(padded_img)
-                data_dict[f"/observations/images/{cam_name}"] = padded_images
-            print(f"padding: {time.time() - t0:.2f}s")
+        if not camera_map:
+            print("[警告] 未找到任何相机配置！")
+        else:
+            print(f"\n[相机配置] 找到 {len(camera_map)} 个相机:")
+            for yaml_name, save_name in camera_map.items():
+                print(f"  - {yaml_name} (YAML) -> {save_name} (保存文件名)")
+
+        os.makedirs(episode_dir, exist_ok=True, mode=0o755)
+        mp4_paths = {}
+        mp4_writers = {}
+        mp4_shapes = {}
+        video_fps = float(config.get("fps", 50))
+
+        try:
+            data_count = 0
+            total_frames = len(actions)
+            for idx in range(total_frames):
+                action = actions[idx]
+                ts = timesteps[idx]
+
+                frame_bundle = {}
+                for cam_key, save_name in camera_map.items():
+                    image = ts.observation["images"].get(cam_key)
+
+                    if image is None:
+                        print(f"[警告] 相机 {cam_key} 在第 {data_count} 帧图像为 None，尝试修复...")
+                        image = _validate_and_fix_image(
+                            image, cam_key, save_name,
+                            data_count, env,
+                            retry_count=IMAGE_RETRY_COUNT,
+                            retry_delay=IMAGE_RETRY_DELAY
+                        )
+                    elif isinstance(image, np.ndarray) and (image.size == 0 or len(image.shape) != 3):
+                        print(f"[警告] 相机 {cam_key} 在第 {data_count} 帧图像形状异常 (shape={image.shape})，尝试修复...")
+                        image = _validate_and_fix_image(
+                            image, cam_key, save_name,
+                            data_count, env,
+                            retry_count=IMAGE_RETRY_COUNT,
+                            retry_delay=IMAGE_RETRY_DELAY
+                        )
+
+                    if not isinstance(image, np.ndarray) or image.size == 0 or len(image.shape) != 3:
+                        raise RuntimeError(f"相机 {cam_key} 第 {data_count} 帧图像无效，无法保存")
+
+                    frame_bundle[cam_key] = image
+
+                # 所有相机当前帧都准备好后，再同时写状态和视频，确保 idx 对齐。
+                data_dict["/observations/qpos"].append(ts.observation["qpos"])
+                data_dict["/observations/qvel"].append(ts.observation["qvel"])
+                data_dict["/observations/effort"].append(ts.observation["effort"])
+                data_dict["/action"].append(action)
+                if IS_MOBILE:
+                    data_dict["/base_action"].append(ts.observation.get("base_vel", [0.0, 0.0]))
+
+                for cam_key, save_name in camera_map.items():
+                    image = frame_bundle[cam_key]
+                    image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+                    height, width = image_bgr.shape[:2]
+                    shape_hw = (height, width)
+                    frame_size = (width, height)
+
+                    if save_name not in mp4_writers:
+                        mp4_path = os.path.join(episode_dir, f"{save_name}.mp4")
+                        mp4_paths[save_name] = mp4_path
+                        mp4_shapes[save_name] = shape_hw
+                        mp4_writers[save_name] = _open_mp4_writer(mp4_path, video_fps, frame_size)
+                        print(f"[视频写入] {save_name}: {mp4_path} ({width}x{height} @ {video_fps:.0f}fps)")
+                    elif mp4_shapes[save_name] != shape_hw:
+                        raise RuntimeError(
+                            f"相机 {cam_key} 分辨率变化，原始 {mp4_shapes[save_name]}，当前 {shape_hw}"
+                        )
+
+                    mp4_writers[save_name].write(image_bgr)
+
+                data_count += 1
+                if data_count % 100 == 0:
+                    print(f"[数据组装] 已处理 {data_count}/{total_frames} 个数据点...")
+        finally:
+            for writer in mp4_writers.values():
+                writer.release()
+
+        print(f"[数据组装] ✓ 数据组装完成，共 {len(data_dict['/action'])} 个数据点")
 
         # ★ 关键：按实际采样长度 T 保存
         T = len(data_dict["/action"])
         total_size = 7 * len(follower_bots)
 
+        # ★ 保存前再次确认路径（防止 Ctrl+C 触发后路径未更新）
+        if _CTRL_C_SAVE_DIR is not None:
+            dataset_dir = _CTRL_C_SAVE_DIR
+            # ★ 再次确认使用自动生成的索引
+            auto_episode_idx = get_auto_index(dataset_dir)
+            dataset_name = f"episode_{auto_episode_idx}"
+            episode_dir = os.path.join(dataset_dir, dataset_name)
+            dataset_path = os.path.join(episode_dir, "episode.hdf5")
+            # 最后一次确保目录存在
+            os.makedirs(dataset_dir, exist_ok=True, mode=0o755)
+            print(f"[保存前检查] 最终保存目录: {episode_dir}")
+            print(f"[保存前检查] 最终保存路径: {dataset_path}")
+            print(f"[保存前检查] 自动生成索引: {auto_episode_idx}")
+            print(f"[保存前检查] 目录存在: {os.path.isdir(dataset_dir)}")
+
         t0 = time.time()
-        with h5py.File(dataset_path + ".hdf5", "w", rdcc_nbytes=1024**2 * 2) as root:
+        print(f"\n{'='*80}")
+        print(f"[保存] 开始保存数据到目录: {episode_dir}")
+        print(f"[保存] 数据统计:")
+        print(f"  - 总时间步数: {T}")
+        print(f"  - 总动作数: {len(data_dict['/action'])}")
+        print(f"  - 保存目录: {dataset_dir}")
+        print(f"  - episode目录: {episode_dir}")
+        print(f"  - HDF5路径: {dataset_path}")
+        print(f"  - 存储用的相机名称（YAML 原始名称）: {camera_map}")
+        print(f"{'='*80}\n")
+        with h5py.File(dataset_path, "w", rdcc_nbytes=1024**2 * 2) as root:
             root.attrs["sim"] = False
-            root.attrs["compress"] = COMPRESS
+            root.attrs["compress"] = False
+            root.attrs["image_storage"] = "mp4"
+            root.attrs["video_fps"] = video_fps
+            root.attrs["video_frame_count"] = T
             obs = root.create_group("observations")
-            if camera_names:
-                image_group = obs.create_group("images")
-                for cam_name in camera_names:
-                    if COMPRESS:
-                        shape = (T, padded_size if padded_size else 0)
-                        dtype = "uint8"
-                        chunks = (1, shape[1]) if shape[1] else None
-                        _ = image_group.create_dataset(cam_name, shape, dtype=dtype, chunks=chunks)
-                    else:
-                        shape = (T, 480, 640, 3)
-                        _ = image_group.create_dataset(cam_name, shape, dtype="uint8", chunks=(1, 480, 640, 3))
+            if camera_map:
+                video_group = obs.create_group("videos")
+                str_dtype = h5py.string_dtype(encoding="utf-8")
+                for cam_name, mp4_path in mp4_paths.items():
+                    video_group.create_dataset(cam_name, data=os.path.basename(mp4_path), dtype=str_dtype)
 
             _ = obs.create_dataset("qpos", (T, total_size))
             _ = obs.create_dataset("qvel", (T, total_size))
@@ -451,11 +1218,18 @@ def capture_one_episode(
             for name, array in data_dict.items():
                 root[name][...] = array
 
-            if COMPRESS and camera_names and compressed_len is not None:
-                _ = root.create_dataset("compress_len", (len(camera_names), T))
-                root["/compress_len"][...] = compressed_len[:, :T] if compressed_len.ndim == 2 else compressed_len
-
-        print(f"Saving: {time.time() - t0:.1f} secs")
+        save_time = time.time() - t0
+        print(f"[保存] ✓ 保存完成: {save_time:.1f} 秒")
+        print(f"[保存] ✓ episode目录: {episode_dir}")
+        print(f"[保存] ✓ HDF5文件位置: {dataset_path}")
+        if os.path.isfile(dataset_path):
+            file_size = os.path.getsize(dataset_path) / (1024 * 1024)
+            print(f"[保存] ✓ HDF5 文件已确认存在，大小: {file_size:.2f} MB")
+            for cam_name, mp4_path in mp4_paths.items():
+                exists = os.path.isfile(mp4_path)
+                print(f"[保存] {'✓' if exists else '✗'} {cam_name}: {mp4_path}")
+        else:
+            print(f"[保存] ✗ 警告：文件保存后验证失败: {dataset_path}")
 
         return "ABORT_SAVE" if STOP_AND_SAVE_EVENT.is_set() else "OK"
 
@@ -465,7 +1239,13 @@ def capture_one_episode(
             if not SKIP_SLEEP_EVENT.is_set():
                 # ★兜底：如果前面遗漏，最后再确保一次 leader/follower 都在 position 模式并上扭矩
                 try:
-                    all_robots = env.robots if 'env' in locals() and hasattr(env, 'robots') else {}
+                    # 安全地获取机器人对象
+                    all_robots = {}
+                    try:
+                        if 'env' in locals() and env is not None and hasattr(env, 'robots'):
+                            all_robots = env.robots
+                    except (NameError, AttributeError):
+                        pass
                     for name, bot in all_robots.items():
                         try:
                             bot.core.robot_set_operating_modes("group", "arm", "position")
@@ -491,14 +1271,26 @@ def capture_one_episode(
         except Exception as e:
             print(f"[sleep] 回到 sleep 位时出现异常：{e}")
         finally:
-            robot_shutdown()
+            # ★ 安全地关闭 ROS2：如果 sleep.py 已经关闭了上下文，捕获异常
+            try:
+                robot_shutdown()
+            except Exception as e:
+                error_msg = str(e)
+                # sleep.py 可能已经关闭了 ROS2 上下文，这是正常的
+                if "already called" in error_msg or "not valid" in error_msg or "rcl_shutdown" in error_msg:
+                    print("[shutdown] ROS2 上下文已由 sleep.py 关闭，跳过重复关闭（这是正常的）")
+                else:
+                    # 其他错误仍然打印，但不影响程序退出
+                    print(f"[shutdown] 关闭时出现异常（已忽略）: {e}")
 
 
 def check_episode_index(dataset_dir: str, episode_idx: int, data_suffix: str = "hdf5") -> bool:
-    episode_file = os.path.join(dataset_dir, f"episode_{episode_idx}.{data_suffix}")
-    if os.path.isfile(episode_file):
+    episode_dir = os.path.join(dataset_dir, f"episode_{episode_idx}")
+    legacy_episode_file = os.path.join(dataset_dir, f"episode_{episode_idx}.{data_suffix}")
+    if os.path.isdir(episode_dir) or os.path.isfile(legacy_episode_file):
+        existing_path = episode_dir if os.path.isdir(episode_dir) else legacy_episode_file
         user_input = input(
-            f"Episode file '{episode_file}' already exists. Do you want to overwrite it? (y/n): "
+            f"Episode path '{existing_path}' already exists. Do you want to overwrite it? (y/n): "
         ).strip().lower()
         if user_input == "y":
             print(f"Overwriting episode {episode_idx}.")
@@ -514,8 +1306,10 @@ def get_auto_index(dataset_dir: str, dataset_name_prefix: str = "", data_suffix:
     if not os.path.isdir(dataset_dir):
         os.makedirs(dataset_dir)
     for i in range(max_idx + 1):
-        episode_file = os.path.join(dataset_dir, f"{dataset_name_prefix}episode_{i}.{data_suffix}")
-        if not os.path.isfile(episode_file):
+        episode_name = f"{dataset_name_prefix}episode_{i}"
+        episode_dir = os.path.join(dataset_dir, episode_name)
+        legacy_episode_file = os.path.join(dataset_dir, f"{episode_name}.{data_suffix}")
+        if not os.path.isdir(episode_dir) and not os.path.isfile(legacy_episode_file):
             return i
     raise Exception(f"Error getting auto index, or more than {max_idx} episodes.")
 
@@ -542,10 +1336,21 @@ def debug() -> None:
 def main(args: Dict[str, any]) -> None:
     """Main 入口：支持 Ctrl+C、m、s、r 的优雅退出。"""
     global _GLOBAL_ROBOT_BASE
+    global _ENABLE_RANDOM_START_POSITIONS
+    global _SAVE_RETURN_TO_START_DATA_ON_B
+    global _START_RECORDING_TRIGGER
     torque_base = args.get("enable_base_torque", False)
     gravity_compensation = args.get("gravity_compensation", False)
     robot_base = args.get("robot", "")
     _GLOBAL_ROBOT_BASE = robot_base
+    _ENABLE_RANDOM_START_POSITIONS = bool(args.get("enable_random_start_positions", False))
+    _SAVE_RETURN_TO_START_DATA_ON_B = bool(args.get("save_return_to_start_data_on_b", True))
+    _START_RECORDING_TRIGGER = args.get("start_trigger", "gripper")
+    RECORDING_STARTED_EVENT.clear()
+    RETURN_TO_START_EVENT.clear()
+    STOP_NO_SAVE_EVENT.clear()
+    STOP_AND_SAVE_EVENT.clear()
+    SKIP_SLEEP_EVENT.clear()
 
     base_path = Path(__file__).resolve().parent.parent / "config"
 
@@ -567,6 +1372,12 @@ def main(args: Dict[str, any]) -> None:
 
     dataset_name = f"episode_{episode_idx}"
     print(f"{dataset_name}\n")
+    print("[运行参数]")
+    print(f"  - start_trigger={_START_RECORDING_TRIGGER}")
+    print(f"  - random_start_positions={_ENABLE_RANDOM_START_POSITIONS}")
+    print(f"  - save_return_to_start_data_on_b={_SAVE_RETURN_TO_START_DATA_ON_B}")
+    print(f"  - dataset_dir={dataset_dir}")
+    print(f"  - episode_idx={episode_idx}")
 
     # ★ 注册 Ctrl+C 信号
     signal.signal(signal.SIGINT, _signal_handler)
@@ -601,5 +1412,37 @@ if __name__ == "__main__":
     parser.add_argument("-b", "--enable_base_torque", action="store_true", help=("Enable base torque for mobile robots during recording. Allows joystick control or other manual methods."))
     parser.add_argument("-g", "--gravity_compensation", action="store_true", help="Enable gravity compensation for leader robots at the start of teleoperation.")
     parser.add_argument("-r", "--robot", action="store", type=str, help="Robot setup configuration (e.g., aloha_solo, aloha_stationary, aloha_mobile).", required=True)
+    parser.add_argument(
+        "--start-trigger",
+        choices=("gripper", "b"),
+        default="gripper",
+        help=(
+            "How to start writing episode data. "
+            "'gripper' starts after both leader grippers are closed in opening_ceremony (default); "
+            "'b' keeps the old first-b-to-start behavior while follower follows before recording."
+        ),
+    )
+    parser.add_argument(
+        "--random-start-positions",
+        action="store_true",
+        dest="enable_random_start_positions",
+        help="Enable sampled random start poses from config/sampled_start_positions_1000_structured.json.",
+    )
+    parser.add_argument(
+        "--disable-random-start-positions",
+        action="store_false",
+        dest="enable_random_start_positions",
+        help="Use the original fixed start pose. This is the default.",
+    )
+    parser.add_argument(
+        "--no-save-return-to-start-on-b",
+        action="store_false",
+        dest="save_return_to_start_data_on_b",
+        help="When pressing b, return to the start pose but only save collected data, not the return-to-start segment.",
+    )
+    parser.set_defaults(
+        enable_random_start_positions=False,
+        save_return_to_start_data_on_b=True,
+    )
 
     main(vars(parser.parse_args()))

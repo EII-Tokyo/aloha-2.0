@@ -1,11 +1,12 @@
 import collections
 import importlib
-
 import time
 
 
 from aloha.robot_utils import (
+    CONTINUOUS_JOINT_INDICES,
     ImageRecorder,
+    JointPositionUnwrapper,
     move_arms,
     move_grippers,
     setup_follower_bot,
@@ -31,6 +32,36 @@ from interbotix_xs_modules.xs_robot.arm import InterbotixManipulatorXS
 from interbotix_xs_msgs.msg import JointSingleCommand
 import matplotlib.pyplot as plt
 import numpy as np
+
+
+_ACTION_UNWRAPPER = JointPositionUnwrapper()
+_LAST_VALID_LEADER_ACTIONS: dict[str, tuple[np.ndarray, float]] = {}
+
+
+def _is_invalid_leader_sample(
+    arm_positions: np.ndarray,
+    raw_gripper: float,
+    *,
+    num_arm_joints: int,
+) -> bool:
+    if arm_positions.shape[0] != num_arm_joints:
+        return True
+    if not np.all(np.isfinite(arm_positions)):
+        return True
+    if not np.isfinite(raw_gripper):
+        return True
+
+    # We observed intermittent driver read failures that surface as an entire leader state
+    # snapping to -pi. A real demonstration can hit -pi on a single continuous joint, but not
+    # on all arm joints and the gripper simultaneously.
+    if np.all(np.isclose(arm_positions, -np.pi, atol=0.05)) and np.isclose(raw_gripper, -np.pi, atol=0.05):
+        return True
+
+    # Gripper joint should stay near the calibrated leader range.
+    if raw_gripper < -0.5 or raw_gripper > 1.5:
+        return True
+
+    return False
 
 
 class RealEnv:
@@ -297,8 +328,11 @@ class RealEnv:
         # Iterate through each follower bot and set joint positions
         for name, robot in follower_robots.items():
             bot_action = action[index:index + state_len]
+            arm_positions = self._clip_arm_action(
+                robot.arm, bot_action[:-1]
+            )
             robot.arm.set_joint_positions(
-                bot_action[:-1], blocking=False)  # Set arm positions
+                arm_positions, blocking=False)  # Set arm positions
             self.set_gripper_pose(name, bot_action[-1])  # Set gripper position
             index += state_len
 
@@ -317,9 +351,39 @@ class RealEnv:
             observation=obs,
         )
 
-print(__name__,2222)
+    def _clip_arm_action(self, arm, positions):
+        # Clip only limited joints. Continuous joints run in position mode.
+        pos = np.asarray(positions, dtype=float).copy()
+        curr = np.asarray(arm.joint_commands, dtype=float)
+        ll = np.asarray(arm.group_info.joint_lower_limits, dtype=float)
+        ul = np.asarray(arm.group_info.joint_upper_limits, dtype=float)
 
-def get_action(robots: dict[str, InterbotixManipulatorXS]):
+        # Replace NaN with current positions
+        nan_mask = np.isnan(pos)
+        if np.any(nan_mask):
+            pos[nan_mask] = curr[nan_mask]
+
+        clip_mask = np.ones(pos.shape, dtype=bool)
+        for idx in CONTINUOUS_JOINT_INDICES:
+            if 0 <= idx < len(clip_mask):
+                clip_mask[idx] = False
+
+        pos[clip_mask] = np.minimum(
+            np.maximum(pos[clip_mask], ll[clip_mask]),
+            ul[clip_mask],
+        )
+
+        return pos.tolist()
+
+
+
+def get_action_with_status(
+    robots: dict[str, InterbotixManipulatorXS],
+    joint_unwrapper: JointPositionUnwrapper | None = None,
+):
+    if joint_unwrapper is None:
+        joint_unwrapper = _ACTION_UNWRAPPER
+
     leader_bots = {name: robot for name,
                    robot in robots.items() if 'leader' in name}
 
@@ -329,18 +393,47 @@ def get_action(robots: dict[str, InterbotixManipulatorXS]):
 
     # Initialize the action array for all leader bots
     action = np.zeros(len(leader_bots) * total_joints_per_robot)
+    all_valid = True
 
     index = 0
-    for robot in leader_bots.values():
-        # Arm actions
-        action[index:index+num_arm_joints] = robot.arm.get_joint_positions()
-        
-        # Gripper action
-        action[index+num_arm_joints] = LEADER_GRIPPER_JOINT_NORMALIZE_FN(
-                    robot.gripper.get_gripper_position())
+    for name, robot in leader_bots.items():
+        arm_positions = np.asarray(robot.arm.get_joint_positions(), dtype=float)
+        raw_gripper = float(robot.gripper.get_gripper_position())
+
+        sample_invalid = _is_invalid_leader_sample(
+            arm_positions,
+            raw_gripper,
+            num_arm_joints=num_arm_joints,
+        )
+        if sample_invalid:
+            all_valid = False
+            last_valid = _LAST_VALID_LEADER_ACTIONS.get(name)
+            if last_valid is not None:
+                arm_positions, raw_gripper = last_valid
+            else:
+                raw_gripper = min(
+                    max(raw_gripper, -0.0552),
+                    0.8298,
+                )
+        else:
+            _LAST_VALID_LEADER_ACTIONS[name] = (arm_positions.copy(), raw_gripper)
+
+        if joint_unwrapper is not None:
+            arm_positions = joint_unwrapper.unwrap(name, arm_positions)
+        action[index:index+num_arm_joints] = arm_positions
+
+        action[index+num_arm_joints] = LEADER_GRIPPER_JOINT_NORMALIZE_FN(raw_gripper)
 
 
         index += total_joints_per_robot
+    return action, all_valid
+
+
+def get_action(
+    robots: dict[str, InterbotixManipulatorXS],
+    joint_unwrapper: JointPositionUnwrapper | None = None,
+):
+    action, _ = get_action_with_status(robots, joint_unwrapper=joint_unwrapper)
     return action
 
 

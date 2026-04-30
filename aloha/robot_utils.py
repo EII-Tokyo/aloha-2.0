@@ -100,6 +100,37 @@ def get_arm_joint_positions(bot: InterbotixManipulatorXS):
     return bot.arm.get_joint_positions()
 
 
+class JointPositionUnwrapper:
+    """Keep selected joints continuous across +/-pi wraparound."""
+
+    def __init__(self, joint_indices: Sequence[int] = (3, 5)):
+        self.joint_indices = tuple(joint_indices)
+        self._last_raw = {}
+        self._last_unwrapped = {}
+
+    def unwrap(self, key: str, positions: Sequence[float]) -> np.ndarray:
+        raw = np.asarray(positions, dtype=float)
+        last_raw = self._last_raw.get(key)
+        last_unwrapped = self._last_unwrapped.get(key)
+        if last_raw is None or last_unwrapped is None:
+            self._last_raw[key] = raw.copy()
+            self._last_unwrapped[key] = raw.copy()
+            return raw.copy()
+
+        unwrapped = raw.copy()
+        for idx in self.joint_indices:
+            delta = raw[idx] - last_raw[idx]
+            if delta > np.pi:
+                delta -= 2 * np.pi
+            elif delta < -np.pi:
+                delta += 2 * np.pi
+            unwrapped[idx] = last_unwrapped[idx] + delta
+
+        self._last_raw[key] = raw.copy()
+        self._last_unwrapped[key] = unwrapped.copy()
+        return unwrapped
+
+
 def get_arm_gripper_positions(bot: InterbotixManipulatorXS):
     joint_position = bot.gripper.get_gripper_position()
     return joint_position
@@ -187,7 +218,7 @@ def setup_follower_bot(bot: InterbotixManipulatorXS, current_limit=300):
     bot.dxl.robot_torque_enable("single", "gripper", False)
     bot.dxl.robot_set_motor_registers('single', 'gripper', 'Current_Limit', current_limit)
     bot.core.robot_reboot_motors('single', 'gripper', True)
-    bot.core.robot_set_operating_modes('group', 'arm', 'position')
+    set_follower_arm_operating_mode(bot)
     bot.core.robot_set_operating_modes(
         'single', 'gripper', 'current_based_position')
     torque_on(bot)
@@ -291,10 +322,20 @@ def load_yaml_file(config_type: str = "robot", name: str = "aloha_stationary", b
 
 JOINT_NAMES = ['waist', 'shoulder', 'elbow',
                'forearm_roll', 'wrist_angle', 'wrist_rotate']
+CONTINUOUS_JOINT_NAMES = ('forearm_roll', 'wrist_rotate')
+CONTINUOUS_JOINT_INDICES = tuple(
+    JOINT_NAMES.index(name) for name in CONTINUOUS_JOINT_NAMES
+)
+FOLLOWER_ARM_OPERATING_MODE = 'position'
 START_ARM_POSE = [
     0.0, -0.96, 1.16, 0.0, -0.3, 0.0, 0.02239, -0.02239,
     0.0, -0.96, 1.16, 0.0, -0.3, 0.0, 0.02239, -0.02239,
 ]
+
+
+def set_follower_arm_operating_mode(bot: InterbotixManipulatorXS) -> None:
+    """Use position mode for follower arms."""
+    bot.core.robot_set_operating_modes('group', 'arm', FOLLOWER_ARM_OPERATING_MODE)
 
 LEADER_GRIPPER_CLOSE_THRESH = 0.0
 
@@ -309,7 +350,7 @@ FOLLOWER_GRIPPER_POSITION_CLOSE = 0.0440
 LEADER_GRIPPER_JOINT_OPEN = 0.8298
 LEADER_GRIPPER_JOINT_CLOSE = -0.0552
 
-FOLLOWER_GRIPPER_JOINT_OPEN = 1.6214
+FOLLOWER_GRIPPER_JOINT_OPEN = 1.7014
 FOLLOWER_GRIPPER_JOINT_CLOSE = 0.6197
 
 
