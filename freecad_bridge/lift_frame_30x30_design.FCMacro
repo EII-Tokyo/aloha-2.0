@@ -1,0 +1,141 @@
+import FreeCAD as App
+import Part
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+
+DOC_NAME = "TRACER_30x30_Lift_Frame"
+
+
+def clear_doc(doc):
+    for obj in list(doc.Objects):
+        doc.removeObject(obj.Name)
+
+
+def add_shape(doc, name, shape, color):
+    obj = doc.addObject("Part::Feature", name)
+    obj.Shape = shape
+    try:
+        obj.ViewObject.ShapeColor = color
+    except Exception:
+        pass
+    return obj
+
+
+def box_centered(length, width, height, x, y, z):
+    shape = Part.makeBox(length, width, height)
+    shape.translate(App.Vector(x - length / 2.0, y - width / 2.0, z))
+    return shape
+
+
+def cyl_z(radius, height, x, y, z):
+    shape = Part.makeCylinder(radius, height)
+    shape.translate(App.Vector(x, y, z))
+    return shape
+
+
+def slot_x(length, radius, height, x, y, z):
+    body = box_centered(length, radius * 2, height, x, y, z)
+    return body.fuse(cyl_z(radius, height, x - length / 2.0, y, z)).fuse(
+        cyl_z(radius, height, x + length / 2.0, y, z)
+    )
+
+
+if DOC_NAME in App.listDocuments():
+    doc = App.getDocument(DOC_NAME)
+    clear_doc(doc)
+else:
+    doc = App.newDocument(DOC_NAME)
+
+doc.Label = DOC_NAME
+
+# Reference TRACER top rails from current model.
+tracer_rail_center_y = 115
+tracer_rail_length = 530
+tracer_rail_width = 40
+tracer_rail_height = 15
+tracer_rail_z = 154
+
+for y in (-tracer_rail_center_y, tracer_rail_center_y):
+    rail = box_centered(
+        tracer_rail_length,
+        tracer_rail_width,
+        tracer_rail_height,
+        0,
+        y,
+        tracer_rail_z,
+    )
+    add_shape(doc, "TRACER_reference_T_slot_rail_530x40x15", rail, (0.22, 0.22, 0.22))
+
+# 30x30 transfer frame.
+# X is vehicle length direction; Y is vehicle width direction.
+profile = 30
+frame_outer_x = 500
+frame_outer_y = 360
+frame_z = 169
+
+# Longitudinal side rails.
+for y in (-frame_outer_y / 2.0 + profile / 2.0, frame_outer_y / 2.0 - profile / 2.0):
+    beam = box_centered(frame_outer_x, profile, profile, 0, y, frame_z)
+    add_shape(doc, "30x30_longitudinal_side_beam", beam, (0.35, 0.36, 0.34))
+
+# Front/rear cross beams.
+for x in (-frame_outer_x / 2.0 + profile / 2.0, frame_outer_x / 2.0 - profile / 2.0):
+    beam = box_centered(profile, frame_outer_y, profile, x, 0, frame_z)
+    add_shape(doc, "30x30_front_rear_cross_beam", beam, (0.35, 0.36, 0.34))
+
+# Two inner cross beams aligned over TRACER rails to transfer load down directly.
+for x in (-110, 110):
+    beam = box_centered(profile, frame_outer_y, profile, x, 0, frame_z)
+    add_shape(doc, "30x30_inner_cross_beam_over_TRACER_rails", beam, (0.32, 0.33, 0.31))
+
+# Connection plate for two lifting desk legs.
+plate_length = 430
+plate_width = 300
+plate_thickness = 8
+plate_z = frame_z + profile
+plate = box_centered(plate_length, plate_width, plate_thickness, 0, 0, plate_z)
+
+# Slots to fasten plate to the 30x30 frame. M6 clearance slots.
+for x in (-180, -80, 80, 180):
+    for y in (-145, 145):
+        plate = plate.cut(slot_x(24, 3.3, plate_thickness + 2, x, y, plate_z - 1))
+
+# Lift table leg mounting footprints, represented as hole groups and translucent blocks.
+leg_center_x = 150
+leg_spacing = leg_center_x * 2
+leg_mount_x = (-leg_center_x, leg_center_x)
+leg_mount_y = 0
+
+for x in leg_mount_x:
+    # Typical rectangular foot plate hole pattern placeholder: 80 x 120 mm, M8 clearance.
+    for hx in (-40, 40):
+        for hy in (-60, 60):
+            plate = plate.cut(cyl_z(4.5, plate_thickness + 2, x + hx, leg_mount_y + hy, plate_z - 1))
+
+add_shape(doc, "8mm_lift_leg_connection_plate", plate, (0.64, 0.64, 0.60))
+
+# Visual lift leg placeholders.
+for x in leg_mount_x:
+    foot = box_centered(110, 150, 8, x, leg_mount_y, plate_z + plate_thickness)
+    leg = box_centered(70, 70, 360, x, leg_mount_y, plate_z + plate_thickness + 8)
+    add_shape(doc, "lift_leg_footprint_reference", foot, (0.18, 0.18, 0.18))
+    add_shape(doc, "lift_table_leg_placeholder", leg, (0.12, 0.12, 0.12))
+
+# Small labels / dimensions.
+label = doc.addObject("App::Annotation", "Frame_Label")
+label.LabelText = (
+    "30x30 transfer frame: 500 x 360 mm; 8 mm plate on top; "
+    "two lift legs at X=+/-150 mm; TRACER rails at Y=+/-115 mm"
+)
+label.Position = App.Vector(-260, -240, 620)
+
+doc.recompute()
+
+if Gui:
+    Gui.ActiveDocument = Gui.getDocument(doc.Name)
+    Gui.activeDocument().activeView().viewAxometric()
+    Gui.SendMsgToActiveView("ViewFit")

@@ -83,7 +83,7 @@ If realsense-viewer is not already installed on your machine, follow these steps
 
 - Start docker and bring up the robot
 ```bash
-docker run --rm -it --memory=16g --network=host -v /dev:/dev -v .:/root/interbotix_ws/src/aloha --privileged lyl472324464/robot:aloha-2.0
+docker run --rm -it --memory=48g --network=host -v /dev:/dev -v .:/root/interbotix_ws/src/aloha --privileged lyl472324464/robot:aloha-2.0
 ros2 launch aloha aloha_bringup.launch.py robot:=aloha_stationary # launch hardware drivers and control software
 ```
 
@@ -111,16 +111,93 @@ docker exec -it <container_id> /bin/bash # enter the container
 cd /root/interbotix_ws/src/aloha/scripts/
 python3 record_episodes.py \
       --task_name aloha_stationary \
-      --robot aloha_stationary \
-      [--episode_idx <episode_idx>] \
-      [-b, --enable_base_torque] \
-      [-g, --gravity_compensation]
+      --robot aloha_stationary
 
 
 cd /root/interbotix_ws/src/aloha/scripts/
-python3 record_episodes_copy.py --task_name aloha_stationary --robot aloha_stationary
+python3 record_episodes_copy.py \
+      --task_name aloha_stationary \
+      --robot aloha_stationary
 
 ```
+
+`record_episodes_copy.py` 默认流程：
+- 启动后双臂移动到固定初始臂位姿，夹爪随机张合。
+- 闭合两侧 leader 夹爪后，follower 开始跟随，同时立即开始采集数据。
+- 采集中按 `b` 结束采集，并由 leader 带 follower 回到初始位置。
+- 回到初始位置时，夹爪先张开，再移动到随机张合状态。
+- 默认会把“回到初始位置”这段过程数据也保存进数据集。
+- 默认启用第 4/6 关节连续角度处理：leader 侧会展开 `forearm_roll` 和
+  `wrist_rotate` 的跨圈角度，follower 侧会把这两个关节切到 Dynamixel
+  `ext_position` 模式，用于避免超过一圈后的位置跳变/失控。
+- 如需关闭第 4/6 关节连续角度处理，运行时加 `--no-continuous-roll-joints`。
+- HDF5 会在属性中记录 `continuous_roll_joints` 以及连续关节名称，便于追踪数据来源。
+
+常用可复制命令：
+```bash
+# 1. 默认采集：
+#    启动后双臂移动到固定初始臂位姿，夹爪随机张合。
+#    闭合两侧 leader 夹爪后，follower 开始跟随并立即开始采集。
+#    采集中按 b 结束采集；leader 带 follower 回到初始位置。
+#    回到初始位置时夹爪先张开，再移动到随机张合状态。
+#    回程过程默认会保存进数据集。
+cd /root/interbotix_ws/src/aloha/scripts/
+python3 record_episodes_copy.py --task_name aloha_stationary --robot aloha_stationary
+
+# 2. 随机初始臂位姿采集：
+#    启动后双臂移动到采样的随机初始臂位姿，夹爪随机张合。
+#    闭合两侧 leader 夹爪后，follower 开始跟随并立即开始采集。
+#    采集中按 b 结束采集；leader 带 follower 回到默认初始臂位姿。
+#    回到初始位置时夹爪先张开，再移动到随机张合状态。
+#    回程过程默认会保存进数据集。
+cd /root/interbotix_ws/src/aloha/scripts/
+python3 record_episodes_copy.py --task_name aloha_stationary --robot aloha_stationary --random-start-positions
+
+# 3. 按 b 开始采集：
+#    启动后双臂移动到固定初始臂位姿，夹爪随机张合。
+#    闭合两侧 leader 夹爪后，follower 开始跟随，但此时不写入数据。
+#    调整 leader 到想要的采集起点后，第一次按 b 开始采集。
+#    第二次按 b 结束采集；leader 带 follower 回到初始位置。
+#    回到初始位置时夹爪先张开，再移动到随机张合状态。
+#    回程过程默认会保存进数据集。
+cd /root/interbotix_ws/src/aloha/scripts/
+python3 record_episodes_copy.py --task_name aloha_stationary --robot aloha_stationary --start-trigger b
+
+# 4. 不保存回程过程：
+#    启动后双臂移动到固定初始臂位姿，夹爪随机张合。
+#    闭合两侧 leader 夹爪后，follower 开始跟随并立即开始采集。
+#    采集中按 b 结束采集；leader 仍然会带 follower 回到初始位置。
+#    回到初始位置时夹爪先张开，再移动到随机张合状态。
+#    只保存正式操作段，不保存回到初始位置的过程数据。
+cd /root/interbotix_ws/src/aloha/scripts/
+python3 record_episodes_copy.py --task_name aloha_stationary --robot aloha_stationary --no-save-return-to-start-on-b
+
+# 5. 组合用法：随机初始臂位姿 + 按 b 开始采集 + 不保存回程过程：
+#    启动后双臂移动到采样的随机初始臂位姿，夹爪随机张合。
+#    闭合两侧 leader 夹爪后，follower 开始跟随，但此时不写入数据。
+#    调整 leader 到想要的采集起点后，第一次按 b 开始采集。
+#    第二次按 b 结束采集；leader 带 follower 回到默认初始臂位姿。
+#    回到初始位置时夹爪先张开，再移动到随机张合状态。
+#    只保存正式操作段，不保存回到初始位置的过程数据。
+cd /root/interbotix_ws/src/aloha/scripts/
+python3 record_episodes_copy.py --task_name aloha_stationary --robot aloha_stationary --random-start-positions --start-trigger b --no-save-return-to-start-on-b
+
+
+cd /root/interbotix_ws/src/aloha/scripts/
+python3 record_episodes_copy.py --task_name aloha_stationary --robot aloha_stationary --start-trigger b
+```
+codex: ```bash
+codex --sandbox danger-full-access --ask-for-approval never
+参数说明：
+- `--random-start-positions`：使用 `config/sampled_start_positions_1000_structured.json` 中采样的随机初始臂位姿。不加该参数时使用固定初始臂位姿。
+- `--start-trigger gripper`：默认值。闭合两侧 leader 夹爪后立即开始采集。
+- `--start-trigger b`：闭合两侧 leader 夹爪后 follower 先跟随，但不写入数据；第一次按 `b` 开始采集，第二次按 `b` 结束采集。
+- `--no-save-return-to-start-on-b`：按 `b` 结束后仍然回到初始位置，但不保存回程过程，只保存正式操作段。
+- `--continuous-roll-joints`：启用第 4/6 关节连续角度处理。当前为默认开启，一般无需手动添加。
+- `--no-continuous-roll-joints`：关闭第 4/6 关节连续角度处理，回到普通 position 模式。
+- `--episode_idx <N>`：指定保存的 episode 编号；不加时自动选择下一个可用编号。
+- `-b` 或 `--enable_base_torque`：移动底盘场景使用，开启 base torque。
+- `-g` 或 `--gravity_compensation`：启动时开启 leader 重力补偿。
 
 
 - Visualize episodes  #
@@ -161,9 +238,9 @@ python3 replay_episodes.py --dataset_dir ../aloha_data/aloha_stationary/ --episo
    26  python3 visualize_episodes_new.py   --dataset_dir ../aloha_data/aloha_stationary/7.large_full/   --episode_idx 0 -r aloha_stationary   --mode tiled --segment-minutes 10
 
 
-   for i in {9,10,22..40}; do
+   for i in {0,1,2..47}; do
   python3 visualize_episodes.py \
-    --dataset_dir ../aloha_data/aloha_stationary/1.twist_one+looking/ \
+    --dataset_dir ../aloha_data/aloha_stationary/2015.11.26_twist_two/ \
     --episode_idx $i \
     -r aloha_stationary
 done

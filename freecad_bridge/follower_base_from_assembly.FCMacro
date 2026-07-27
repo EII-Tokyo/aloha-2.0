@@ -1,0 +1,76 @@
+import FreeCAD as App
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+try:
+    import Import
+except Exception:
+    Import = None
+
+
+FOLLOWER_STEP = "/home/eii/aloha-2.0/freecad_bridge/assets/rebot_b601_dm/reBot_B601_DM_v1.1_20260425.step"
+DOC_NAME = "Follower_reBot_B601_DM_Base_From_Assembly"
+
+KEEP_KEYWORDS = [
+    "base",
+    "yaw",
+    "shim",
+    "reinforcement",
+]
+
+
+def text(obj):
+    return (obj.Name + " " + obj.Label).lower().replace("-", "_").replace(" ", "_")
+
+
+def should_keep(obj):
+    value = text(obj)
+    return any(keyword in value for keyword in KEEP_KEYWORDS)
+
+
+if DOC_NAME in App.listDocuments():
+    doc = App.getDocument(DOC_NAME)
+    for obj in list(doc.Objects):
+        doc.removeObject(obj.Name)
+else:
+    doc = App.newDocument(DOC_NAME)
+
+doc.Label = DOC_NAME
+
+if Import is None:
+    label = doc.addObject("App::Annotation", "Import_Error")
+    label.LabelText = "STEP import module unavailable"
+    label.Position = App.Vector(-120, -120, 180)
+else:
+    Import.insert(FOLLOWER_STEP, doc.Name)
+    doc.recompute()
+
+    kept = 0
+    removed = 0
+    for obj in list(doc.Objects):
+        if obj.TypeId.startswith("App::"):
+            continue
+        if should_keep(obj):
+            kept += 1
+            try:
+                obj.ViewObject.Visibility = True
+                obj.ViewObject.ShapeColor = (0.42, 0.42, 0.40)
+            except Exception:
+                pass
+        else:
+            doc.removeObject(obj.Name)
+            removed += 1
+
+    label = doc.addObject("App::Annotation", "Model_Label")
+    label.LabelText = "Follower base from official assembly: kept %d base objects, removed %d non-base objects" % (kept, removed)
+    label.Position = App.Vector(-180, -180, 220)
+
+doc.recompute()
+
+if Gui:
+    Gui.ActiveDocument = Gui.getDocument(doc.Name)
+    Gui.activeDocument().activeView().viewAxometric()
+    Gui.SendMsgToActiveView("ViewFit")

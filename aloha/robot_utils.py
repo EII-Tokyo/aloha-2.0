@@ -188,7 +188,7 @@ def move_grippers(
     target_pose_list: Sequence[float],
     moving_time: float,
     dt: float,
-) -> None: 
+) -> None:
     """
     Moves the grippers of a list of robotic arms to target positions over a specified duration.
 
@@ -327,16 +327,35 @@ CONTINUOUS_JOINT_INDICES = tuple(
     JOINT_NAMES.index(name) for name in CONTINUOUS_JOINT_NAMES
 )
 FOLLOWER_ARM_OPERATING_MODE = 'position'
+FOLLOWER_CONTINUOUS_JOINT_OPERATING_MODE = 'ext_position'
 START_ARM_POSE = [
     0.0, -0.96, 1.16, 0.0, -0.3, 0.0, 0.02239, -0.02239,
     0.0, -0.96, 1.16, 0.0, -0.3, 0.0, 0.02239, -0.02239,
 ]
 
 
-def set_follower_arm_operating_mode(bot: InterbotixManipulatorXS) -> None:
-    """Use position mode for follower arms."""
+def set_follower_arm_operating_mode(
+    bot: InterbotixManipulatorXS,
+    continuous_roll_joints: bool = False,
+) -> None:
+    """Set follower arm modes, optionally enabling multi-turn roll joints."""
     bot.core.robot_set_operating_modes('group', 'arm', FOLLOWER_ARM_OPERATING_MODE)
-
+    if continuous_roll_joints:
+        for joint_name in CONTINUOUS_JOINT_NAMES:
+            bot.core.robot_torque_enable('single', joint_name, False)
+            bot.core.robot_set_operating_modes(
+                'single',
+                joint_name,
+                FOLLOWER_CONTINUOUS_JOINT_OPERATING_MODE,
+            )
+            try:
+                mode = bot.core.robot_get_motor_registers('single', joint_name, 'Operating_Mode')
+                print(
+                    f"[follower-mode] {bot.core.robot_name}.{joint_name} "
+                    f"Operating_Mode={mode} ({FOLLOWER_CONTINUOUS_JOINT_OPERATING_MODE})"
+                )
+            except Exception as e:
+                print(f"[follower-mode] {bot.core.robot_name}.{joint_name} verify failed: {e}")
 LEADER_GRIPPER_CLOSE_THRESH = 0.0
 
 # Left finger position limits (qpos[7]), right_finger = -1 * left_finger

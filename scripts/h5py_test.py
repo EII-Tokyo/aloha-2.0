@@ -1,44 +1,48 @@
+from hmac import new
 import h5py
-import numpy as np
-import os
-import glob
 
-file_list = glob.glob('../aloha_data/aloha_stationary/1.twist_many+looking/*.hdf5')
+file_list = '../aloha_data/cut_data/2025.11.14_twist_two/episode_1.hdf5'
+save_dir = ''
 
-input_path = '../aloha_data/feature.hdf5'
-save_dir = '../aloha_data/cut_data'
+with h5py.File(file_list, 'r') as f_in:
+    ds = f_in['action']
+    cut_data = ds[:-120]
+    print(cut_data.shape)
+
+    for i in f_in.keys():
+        print(i,type(f_in[i]))
+
+    obs = f_in['observations']
+    print(obs.keys())
+
+    for k in obs.keys():
+        print(k,type(obs[k]))
+    img = obs['images']
+    print(img.keys())
+
+    for j in img.keys():
+        print(j,type(img[j]))
+        print(f'shape:{img[j].shape}')
 
 
-def make_save_path(input_path, save_dir, suffix='', prefix = 'new_', ext=''):
-    dir_name = os.path.basename(input_path)
-    dir_path = os.path.dirname(input_path)
-    name, old_ext = os.path.splitext(dir_name)
-    ext = ext if ext else old_ext
-    new_name = prefix + name + suffix + ext
-    save_path = os.path.join(save_dir, new_name)
-    return save_path
+# 裁减dataset
+def cut_dataset(ds):
+    if ds.shape[0] > 120:
+        cut_data = ds[:-120]
+    else:
+        cut_data = ds[:]
+    return cut_data
 
+def copy_cut_dataset(out_file, name, ds):
+    new_data = cut_dataset(ds)
+    out_file.create_dataset(name, data=new_data)
 
-def cut_h5py(file_path):
-    cut_dict = {}
-    with h5py.File(file_path, 'r') as fin:
-        def recurse_group(group, prefix = ''):
-            for key in group:
-                if isinstance(group[key], h5py.Group):
-                    full_path = f"{prefix}/{key}" if prefix else key
-                    recurse_group(group[key])
-                elif isinstance(group[key], h5py.Dataset):
-                    data = group[key]
-                    full_path = f"{prefix}/{key}" if prefix else key
-                    if data.shape[0] > 50:
-                        new_data = data[:-50]
-                    else: new_data = data
-                    cut_dict[full_path] = new_data
-    return cut_dict
-
-for input_path in file_list:
-    new_path = make_save_path(input_path, save_dir, suffix='', prefix = 'new_', ext='')
-    cut_dict = cut_h5py(input_path)
-    with h5py.File(new_path, 'w') as fout:
-        for path, data in cut_dict.items():
-            fout.create_dataset(path,data=data)
+print("准备写文件 output.hdf5 ...")
+with h5py.File(file_list, 'r') as f_in, h5py.File('output.hdf5', 'w') as f_out:
+    print("已经打开 output.hdf5")
+    for key in f_in.keys():
+        if isinstance(f_in[key], h5py.Dataset):
+            copy_cut_dataset(f_out, key, f_in[key])
+        else:
+            new
+print("写文件结束！")

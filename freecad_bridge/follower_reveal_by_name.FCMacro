@@ -1,0 +1,206 @@
+import os
+
+import FreeCAD as App
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+try:
+    import Import
+except Exception:
+    Import = None
+
+try:
+    from PySide2 import QtCore
+except Exception:
+    try:
+        from PySide6 import QtCore
+    except Exception:
+        from PySide import QtCore
+
+
+FOLLOWER_STEP = "/home/eii/aloha-2.0/freecad_bridge/assets/rebot_b601_dm/reBot_B601_DM_v1.1_20260425.step"
+DOC_NAME = "Follower_reBot_B601_DM_Reveal_By_Name"
+STATE_NAME = "_rebot_follower_reveal_by_name"
+INTERVAL_MS = 1400
+
+
+# Ordered from structure outward, based on BOM names/images rather than file numbers.
+ORDER = [
+    ("base plate", ["base_plate", "base plate"]),
+    ("base link", ["base_link", "base link"]),
+    ("base reinforcement", ["base_reinforcement", "reinforcement"]),
+    ("base motor shim", ["base_motor_shim", "motor_shim", "shim"]),
+    ("yaw limit / joint 1 shaft", ["arm_yaw_limit", "yaw_limit"]),
+    ("joint spacers and flanges", ["motor_front_spacer", "motor_back_spacer", "flange"]),
+    ("main upper arm link 1", ["03_link1", "03-link1", "link1"]),
+    ("upper arm side links", ["03_link2", "03-link2", "link2"]),
+    ("upper arm fillers", ["upper_arm_fuller", "upper_arm_filler", "down_trim", "down_filling"]),
+    ("upper arm cover and limit", ["upper_arm_cover", "upper_arm_limit"]),
+    ("elbow lower-upper connectors", ["lower_upper_link"]),
+    ("lower arm link 3", ["03_link3", "03-link3", "link3_l", "link3_r"]),
+    ("lower arm fillers", ["lower_arm_filler", "up_trim", "up_filling"]),
+    ("lower arm cover and limit", ["lower_arm_cover", "lower_arm_limit"]),
+    ("lower-to-wrist connectors", ["lower_wrist_link"]),
+    ("wrist bracket", ["wrist_bracket"]),
+    ("wrist link 5", ["03_link5", "03-link5", "link5"]),
+    ("motor cover", ["motor_cover"]),
+    ("cable restraints", ["cable restraint", "cable_restraint", "joint5_cable", "joint6_7_cable"]),
+    ("gripper connectors", ["gripper_connector"]),
+    ("gear connector", ["gear_connector"]),
+    ("rack and rail bracket", ["rack", "rail-bracket", "rail_bracket"]),
+    ("slider bracket and extensions", ["slider_bracket", "slider_extension"]),
+    ("fingers", ["finger"]),
+    ("arm handle", ["arm_handle", "handle"]),
+    ("remaining visible parts", []),
+]
+
+
+def log(message):
+    App.Console.PrintMessage("[FollowerReveal] " + str(message) + "\n")
+
+
+def get_doc():
+    if DOC_NAME in App.listDocuments():
+        doc = App.getDocument(DOC_NAME)
+        for obj in list(doc.Objects):
+            doc.removeObject(obj.Name)
+    else:
+        doc = App.newDocument(DOC_NAME)
+    doc.Label = DOC_NAME
+    return doc
+
+
+def object_text(obj):
+    return (obj.Name + " " + obj.Label).lower().replace("-", "_").replace(" ", "_")
+
+
+def displayable_objects(doc):
+    result = []
+    for obj in doc.Objects:
+        if not hasattr(obj, "ViewObject"):
+            continue
+        if obj.TypeId.startswith("App::"):
+            continue
+        result.append(obj)
+    return result
+
+
+def add_status_label(doc):
+    label = doc.addObject("App::Annotation", "Assembly_Status")
+    label.LabelText = "Follower reveal by part name"
+    label.Position = App.Vector(-260, -260, 500)
+    return label
+
+
+def group_objects(objects):
+    groups = []
+    used = set()
+    for group_name, keywords in ORDER:
+        group = []
+        if keywords:
+            normalized_keywords = [kw.lower().replace("-", "_").replace(" ", "_") for kw in keywords]
+            for obj in objects:
+                if obj.Name in used:
+                    continue
+                text = object_text(obj)
+                if any(kw in text for kw in normalized_keywords):
+                    group.append(obj)
+                    used.add(obj.Name)
+        else:
+            for obj in objects:
+                if obj.Name not in used:
+                    group.append(obj)
+                    used.add(obj.Name)
+        if group:
+            groups.append((group_name, group))
+    return groups
+
+
+def reveal_next():
+    state = getattr(App, STATE_NAME, None)
+    if not state:
+        return
+
+    index = state["index"]
+    groups = state["groups"]
+    label = state["label"]
+
+    if index >= len(groups):
+        state["timer"].stop()
+        label.LabelText = "Follower reveal complete"
+        log("complete")
+        return
+
+    group_name, objects = groups[index]
+    for obj in objects:
+        try:
+            obj.ViewObject.Visibility = True
+        except Exception:
+            pass
+
+    label.LabelText = "Step %d/%d: %s (%d parts)" % (
+        index + 1,
+        len(groups),
+        group_name,
+        len(objects),
+    )
+    log(label.LabelText)
+    state["index"] = index + 1
+
+    if Gui:
+        try:
+            Gui.ActiveDocument = Gui.getDocument(state["doc"].Name)
+            Gui.SendMsgToActiveView("ViewFit")
+        except Exception:
+            pass
+
+
+def start():
+    old_state = getattr(App, STATE_NAME, None)
+    if old_state and old_state.get("timer"):
+        old_state["timer"].stop()
+
+    doc = get_doc()
+    label = add_status_label(doc)
+    if Import is None:
+        label.LabelText = "STEP import module unavailable"
+        return
+
+    log("importing official assembled STEP; positions are preserved")
+    Import.insert(FOLLOWER_STEP, doc.Name)
+    doc.recompute()
+
+    objects = displayable_objects(doc)
+    for obj in objects:
+        try:
+            obj.ViewObject.Visibility = False
+        except Exception:
+            pass
+
+    groups = group_objects(objects)
+    label.LabelText = "Imported %d parts, %d reveal steps" % (len(objects), len(groups))
+
+    timer = QtCore.QTimer()
+    timer.timeout.connect(reveal_next)
+    state = {
+        "doc": doc,
+        "label": label,
+        "groups": groups,
+        "index": 0,
+        "timer": timer,
+    }
+    setattr(App, STATE_NAME, state)
+
+    if Gui:
+        Gui.ActiveDocument = Gui.getDocument(doc.Name)
+        Gui.activeDocument().activeView().viewAxometric()
+        Gui.SendMsgToActiveView("ViewFit")
+
+    reveal_next()
+    timer.start(INTERVAL_MS)
+
+
+start()

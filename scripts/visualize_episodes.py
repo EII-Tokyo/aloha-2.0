@@ -51,7 +51,8 @@ def load_hdf5(dataset_dir, dataset_name, is_mobile):
             for frame_id, padded_compressed_image in enumerate(padded_compressed_image_list):
                 # image_len = int(compress_len[cam_id, frame_id])
                 compressed_image = padded_compressed_image
-                image = cv2.imdecode(compressed_image, 1)
+                image_bgr = cv2.imdecode(compressed_image, cv2.IMREAD_COLOR)
+                image = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
                 image_list.append(image)
             image_dict[cam_name] = image_list
 

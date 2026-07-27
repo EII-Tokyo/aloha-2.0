@@ -1,0 +1,105 @@
+import FreeCAD as App
+import Part
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+
+DOC_NAME = "TRACER_reBot_Adapter_Plate"
+
+
+def clear_doc(doc):
+    for obj in list(doc.Objects):
+        doc.removeObject(obj.Name)
+
+
+def add_shape(doc, name, shape, color):
+    obj = doc.addObject("Part::Feature", name)
+    obj.Shape = shape
+    try:
+        obj.ViewObject.ShapeColor = color
+    except Exception:
+        pass
+    return obj
+
+
+def box_centered(length, width, height, x, y, z):
+    shape = Part.makeBox(length, width, height)
+    shape.translate(App.Vector(x - length / 2.0, y - width / 2.0, z))
+    return shape
+
+
+def cyl_z(radius, height, x, y, z):
+    shape = Part.makeCylinder(radius, height)
+    shape.translate(App.Vector(x, y, z))
+    return shape
+
+
+def slot_x(length, radius, height, x, y, z):
+    box = box_centered(length, radius * 2, height, x, y, z)
+    left = cyl_z(radius, height, x - length / 2.0, y, z)
+    right = cyl_z(radius, height, x + length / 2.0, y, z)
+    return box.fuse(left).fuse(right)
+
+
+if DOC_NAME in App.listDocuments():
+    doc = App.getDocument(DOC_NAME)
+    clear_doc(doc)
+else:
+    doc = App.newDocument(DOC_NAME)
+
+doc.Label = DOC_NAME
+
+# Existing TRACER rail dimensions from the current base model.
+rail_center_y = 115
+rail_length = 530
+rail_width = 40
+rail_height = 15
+rail_z = 154
+
+# Adapter plate design.
+plate_length = 300
+plate_width = 300
+plate_thickness = 8
+plate_z = 169
+
+plate = box_centered(plate_length, plate_width, plate_thickness, 0, 0, plate_z)
+
+# Four M6 clearance holes for T-slot nuts on the two rails.
+# Hole diameter 6.6 mm. X spacing leaves room for adjustment along the rail.
+for x in (-95, 95):
+    for y in (-rail_center_y, rail_center_y):
+        plate = plate.cut(cyl_z(3.3, plate_thickness + 2, x, y, plate_z - 1))
+
+# Four adjustable slots for the reBot base. These are intentionally generic
+# until the exact base hole pattern is confirmed.
+# Slot width 6.6 mm, slot length 34 mm.
+for x in (-60, 60):
+    for y in (-60, 60):
+        plate = plate.cut(slot_x(34, 3.3, plate_thickness + 2, x, y, plate_z - 1))
+
+# Center relief / visual center mark, shallow through hole for cable pass or alignment.
+plate = plate.cut(cyl_z(15, plate_thickness + 2, 0, 0, plate_z - 1))
+
+add_shape(doc, "Adapter_plate_300x300x8", plate, (0.62, 0.62, 0.58))
+
+# Visual references: the two top T-slot rails.
+for y in (-rail_center_y, rail_center_y):
+    rail = box_centered(rail_length, rail_width, rail_height, 0, y, rail_z)
+    add_shape(doc, "TRACER_top_T_slot_rail_reference", rail, (0.25, 0.25, 0.25))
+
+label = doc.addObject("App::Annotation", "Adapter_Plate_Label")
+label.LabelText = (
+    "Adapter plate draft: 300 x 300 x 8 mm; rail holes M6 at Y=+/-115; "
+    "reBot base holes are adjustable slots"
+)
+label.Position = App.Vector(-170, -190, 220)
+
+doc.recompute()
+
+if Gui:
+    Gui.ActiveDocument = Gui.getDocument(doc.Name)
+    Gui.activeDocument().activeView().viewAxometric()
+    Gui.SendMsgToActiveView("ViewFit")

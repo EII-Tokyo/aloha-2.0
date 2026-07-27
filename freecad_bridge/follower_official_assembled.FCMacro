@@ -1,0 +1,42 @@
+import FreeCAD as App
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+try:
+    import Import
+except Exception:
+    Import = None
+
+
+FOLLOWER_STEP = "/home/eii/aloha-2.0/freecad_bridge/assets/rebot_b601_dm/reBot_B601_DM_v1.1_20260425.step"
+DOC_NAME = "Follower_reBot_B601_DM_Official_Assembled"
+
+
+if DOC_NAME in App.listDocuments():
+    doc = App.getDocument(DOC_NAME)
+    for obj in list(doc.Objects):
+        doc.removeObject(obj.Name)
+else:
+    doc = App.newDocument(DOC_NAME)
+
+doc.Label = DOC_NAME
+
+if Import is None:
+    label = doc.addObject("App::Annotation", "Import_Error")
+    label.LabelText = "STEP import module unavailable"
+    label.Position = App.Vector(-220, -220, 420)
+else:
+    Import.insert(FOLLOWER_STEP, doc.Name)
+    label = doc.addObject("App::Annotation", "Model_Label")
+    label.LabelText = "Follower: reBot B601 DM official assembled STEP, original part positions preserved"
+    label.Position = App.Vector(-260, -260, 500)
+
+doc.recompute()
+
+if Gui:
+    Gui.ActiveDocument = Gui.getDocument(doc.Name)
+    Gui.activeDocument().activeView().viewAxometric()
+    Gui.SendMsgToActiveView("ViewFit")

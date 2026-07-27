@@ -1,0 +1,10 @@
+import FreeCAD as App
+
+state = getattr(App, "_rebot_follower_reveal_by_name", None)
+if state and state.get("timer"):
+    state["timer"].stop()
+
+if "Follower_reBot_B601_DM_Reveal_By_Name" in App.listDocuments():
+    App.closeDocument("Follower_reBot_B601_DM_Reveal_By_Name")
+
+App.Console.PrintMessage("[FollowerReveal] reset\n")

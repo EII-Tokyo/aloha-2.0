@@ -16,6 +16,7 @@ from aloha.robot_utils import (
     load_yaml_file,
     move_arms,
     move_grippers,
+    set_follower_arm_operating_mode,
     START_ARM_POSE,
     torque_off,
     torque_on,
@@ -82,7 +83,7 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
         'single', 'gripper', 'Current_Limit', 300)
     torque_off(follower_bots['follower_left'])
     follower_bots['follower_left'].core.robot_set_motor_registers(
-        'single', 'gripper', 'Current_Limit', 550)
+        'single', 'gripper', 'Current_Limit', 300)
 
     # Initialize each pair by setting their operating modes and moving to start positions
     print("pairs:", pairs)
@@ -96,7 +97,7 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
         print("follower_bot:", follower_bot.core.robot_name)
         # Reboot and configure follower's gripper motor
         follower_bot.core.robot_reboot_motors("single", "gripper", True)
-        follower_bot.core.robot_set_operating_modes("group", "arm", "position")
+        set_follower_arm_operating_mode(follower_bot)
         follower_bot.core.robot_set_operating_modes(
             "single", "gripper", "current_based_position")
         follower_bot.core.robot_set_motor_registers(
@@ -111,12 +112,12 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
         torque_on(follower_bot)
         torque_on(leader_bot)
 
-        # Move both leader and follower robots to the starting arm position 
+        # Move both leader and follower robots to the starting arm position
         START_ARM_POSE = [
-            [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239], 
+            [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239],
             # [0.0, -0.96, 1.16, 0.0, -0.0, 0.0, 0.02239, -0.02239]
-            # [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239]
-        
+            [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239]
+
         ]
         #
         #    [0.0, -0.96, 1.16, 0.0, -0.0, 0.0, 0.02239, -0.02239]
@@ -128,20 +129,20 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
         # start_arm_qpos = START_ARM_POSE[(n-1)*8:(n-1)*8+6]
         # print(f"start_arm_qpos{n}:", start_arm_qpos)
         move_arms(
-            bot_list=[leader_bot, follower_bot], 
+            bot_list=[leader_bot, follower_bot],
             target_pose_list=[start_arm_qpos] * 2,
             moving_time=4.0,
             dt=dt,
-            
+
         )
-        
-        # Move both leader and follower grippers to the starting position 
+
+        # Move both leader and follower grippers to the starting position
         move_grippers(
             [leader_bot, follower_bot],
             [LEADER_GRIPPER_JOINT_MID, FOLLOWER_GRIPPER_JOINT_CLOSE],
             moving_time=0.5,
             dt=dt,
-        ) # 
+        ) #
 
     # Prepare to start data collection by disabling leader gripper torque and waiting for input
     for leader_bot in leader_bots.values():
@@ -229,34 +230,34 @@ def capture_one_episode(
     for t in tqdm(range(max_timesteps)):
         t0 = time.time()
         action = get_action(env.robots)
-        
 
-       
+
+
         # print(f"左：{env.robots['follower_left'].core.robot_get_motor_registers('group', 'arm', 'Operating_Mode')}")
 
         # print(f"右：{env.robots['follower_right'].core.robot_get_motor_registers('group', 'arm', 'Operating_Mode')}")
-        
+
         # print(f"爪子：{env.robots['follower_right'].gripper.get_gripper_effort()}")
         # print(f"胳膊：{env.robots['follower_right'].arm.get_joint_efforts()}")
 
-        
-        t1 = time.time()
-        ts = env.step(action)
-        t2 = time.time()
-        timesteps.append(ts)
-        actions.append(action)
-        actual_dt_history.append([t0, t1, t2])
-        time.sleep(max(0, DT - (time.time() - t0)))
-    print(f"Avg fps: {max_timesteps / (time.time() - start_time)}")
-    
-    # End teleoperation and handle torque/gravity settings
+
+        t1 = time.time() # 获取动作执行时间
+        ts = env.step(action) # 执行动作并获取新状态
+        t2 = time.time() # 获取环境步长时间
+        timesteps.append(ts) # 添加时间步数据
+        actions.append(action) # 添加动作数据
+        actual_dt_history.append([t0, t1, t2]) # 记录时间历史
+        time.sleep(max(0, DT - (time.time() - t0))) # 保持控制频率
+    print(f"Avg fps: {max_timesteps / (time.time() - start_time)}") # 打印平均频率
+
+    # End teleoperation and handle torque/gravity settings 结束遥操作并处理扭矩/重力设置
     for name, robot in {name: bot for name, bot in env.robots.items() if "leader" in name}.items():
         if gravity_compensation:
-            disable_gravity_compensation(robot)
+            disable_gravity_compensation(robot) # 禁用重力补偿
         else:
-            torque_on(robot)
+            torque_on(robot) # 开启扭矩 扭矩开启
 
-    # Open grippers on follower robots
+    # Open grippers on follower robots 打开从动机器人的夹爪
     follower_bots = {name: bot for name,
                      bot in env.robots.items() if "follower" in name}
     for name, bot in follower_bots.items():
@@ -289,7 +290,7 @@ def capture_one_episode(
     # Collect camera names from config and initialize image storage in data_dict
     camera_names = [camera["name"] for camera in config.get(
         "cameras", {}).get("camera_instances", [])]
-    
+
     if camera_names:
         for cam_name in camera_names:
             data_dict[f"/observations/images/{cam_name}"] = []
@@ -315,15 +316,16 @@ def capture_one_episode(
     COMPRESS = True
     if COMPRESS and camera_names:
         t0 = time.time()
-        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 50]
+        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 100]
         compressed_len = []
         for cam_name in camera_names:
             image_list = data_dict[f"/observations/images/{cam_name}"]
             compressed_list = []
             compressed_len.append([])
             for image in image_list:
+                image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
                 result, encoded_image = cv2.imencode(
-                    ".jpg", image, encode_param)
+                    ".jpg", image_bgr, encode_param)
                 compressed_list.append(encoded_image)
                 compressed_len[-1].append(len(encoded_image))
             data_dict[f"/observations/images/{cam_name}"] = compressed_list
@@ -384,13 +386,13 @@ def capture_one_episode(
 
 def check_episode_index(dataset_dir: str, episode_idx: int, data_suffix: str = "hdf5") -> bool:
     """
-    Checks if a file with the specified episode index exists, and prompts the user for overwrite 
+    Checks if a file with the specified episode index exists, and prompts the user for overwrite
     permission if the file is present.
 
     :param dataset_dir: Directory where episodes are stored.
     :param episode_idx: The episode index provided by the user.
     :param data_suffix: File extension for dataset files, defaults to 'hdf5'.
-    :return: True if the file can be written (either does not exist or user agrees to overwrite); 
+    :return: True if the file can be written (either does not exist or user agrees to overwrite);
              False if the user decides not to overwrite an existing file.
     """
     # Construct the full file path for the episode
@@ -415,7 +417,7 @@ def check_episode_index(dataset_dir: str, episode_idx: int, data_suffix: str = "
 
 def get_auto_index(dataset_dir: str, dataset_name_prefix: str = "", data_suffix: str = "hdf5") -> int:
     """
-    Determines the next available episode index in a dataset directory. Creates the directory if it 
+    Determines the next available episode index in a dataset directory. Creates the directory if it
     does not exist. Searches for the first unused index from 0 to `max_idx`.
 
     :param dataset_dir: Directory where dataset episodes are stored.
@@ -444,10 +446,10 @@ def get_auto_index(dataset_dir: str, dataset_name_prefix: str = "", data_suffix:
 
 def print_dt_diagnosis(actual_dt_history: List[List[float]]) -> float:
     """
-    Diagnoses and prints timing statistics for each step in the episode, such as the frequency of 
+    Diagnoses and prints timing statistics for each step in the episode, such as the frequency of
     action execution and environment steps.
 
-    :param actual_dt_history: A list of timestamp records for each timestep. Each inner list 
+    :param actual_dt_history: A list of timestamp records for each timestep. Each inner list
                               contains three floats representing:
                                 - Start time of getting action
                                 - End time of getting action/start of step environment

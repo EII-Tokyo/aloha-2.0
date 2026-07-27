@@ -1,0 +1,134 @@
+import os
+import traceback
+
+import FreeCAD as App
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+try:
+    from PySide2 import QtCore
+except Exception:
+    try:
+        from PySide6 import QtCore
+    except Exception:
+        from PySide import QtCore
+
+
+COMMAND_FILE = "/home/eii/aloha-2.0/freecad_bridge/command.py"
+INTERVAL_MS = 1000
+STATE_NAME = "_codex_live_bridge_state"
+
+
+def log(message):
+    App.Console.PrintMessage("[CodexBridge] " + str(message) + "\n")
+
+
+def warn(message):
+    App.Console.PrintWarning("[CodexBridge] " + str(message) + "\n")
+
+
+def error(message):
+    App.Console.PrintError("[CodexBridge] " + str(message) + "\n")
+
+
+def file_signature(path):
+    try:
+        stat = os.stat(path)
+        return (stat.st_mtime, stat.st_size)
+    except OSError:
+        return None
+
+
+def active_doc():
+    doc = App.ActiveDocument
+    if doc is None:
+        doc = App.newDocument("CodexLive")
+    return doc
+
+
+def fit_view():
+    if Gui is None:
+        return
+    try:
+        if Gui.ActiveDocument and Gui.ActiveDocument.ActiveView:
+            Gui.ActiveDocument.ActiveView.fitAll()
+    except Exception:
+        pass
+
+
+def execute_command(path):
+    doc = active_doc()
+
+    namespace = {
+        "__file__": path,
+        "__name__": "__codex_freecad_command__",
+        "App": App,
+        "FreeCAD": App,
+        "Gui": Gui,
+        "doc": doc,
+    }
+
+    for module_name in ("Part", "Draft", "Sketcher"):
+        try:
+            namespace[module_name] = __import__(module_name)
+        except Exception:
+            pass
+
+    with open(path, "r") as handle:
+        source = handle.read()
+
+    exec(compile(source, path, "exec"), namespace, namespace)
+
+    if App.ActiveDocument:
+        App.ActiveDocument.recompute()
+    fit_view()
+
+
+def poll():
+    state = getattr(App, STATE_NAME, None)
+    if not state:
+        return
+
+    signature = file_signature(COMMAND_FILE)
+    if signature is None:
+        if not state.get("missing_reported"):
+            warn("Waiting for command file: " + COMMAND_FILE)
+            state["missing_reported"] = True
+        return
+
+    state["missing_reported"] = False
+    if signature == state.get("last_signature"):
+        return
+
+    state["last_signature"] = signature
+    try:
+        log("Running " + COMMAND_FILE)
+        execute_command(COMMAND_FILE)
+        log("Done")
+    except Exception:
+        error(traceback.format_exc())
+
+
+def start_bridge():
+    old_state = getattr(App, STATE_NAME, None)
+    if old_state and old_state.get("timer"):
+        old_state["timer"].stop()
+
+    timer = QtCore.QTimer()
+    timer.timeout.connect(poll)
+    state = {
+        "timer": timer,
+        "last_signature": None,
+        "missing_reported": False,
+    }
+    setattr(App, STATE_NAME, state)
+
+    timer.start(INTERVAL_MS)
+    log("Started. Watching " + COMMAND_FILE)
+    poll()
+
+
+start_bridge()

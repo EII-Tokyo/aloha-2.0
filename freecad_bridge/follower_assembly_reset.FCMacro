@@ -1,0 +1,10 @@
+import FreeCAD as App
+
+state = getattr(App, "_rebot_follower_assembly_stepper", None)
+if state and state.get("timer"):
+    state["timer"].stop()
+
+if "Follower_reBot_B601_DM_Assembly_Steps" in App.listDocuments():
+    App.closeDocument("Follower_reBot_B601_DM_Assembly_Steps")
+
+App.Console.PrintMessage("[FollowerAssembly] reset\n")

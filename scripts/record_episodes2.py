@@ -25,6 +25,7 @@ from aloha.robot_utils import (
     load_yaml_file,                  # 加载YAML配置文件 / Load YAML config file
     move_arms,                       # 移动机械臂 / Move arms
     move_grippers,                   # 移动夹爪 / Move grippers
+    set_follower_arm_operating_mode, # 设置 follower arm 为扩展位置模式 / Set follower arm to extended position mode
     START_ARM_POSE,                  # 机械臂起始姿态 / Start arm pose
     torque_off,                      # 关闭扭矩 / Turn off torque
     torque_on,                       # 开启扭矩 / Turn on torque
@@ -90,10 +91,10 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
         raise ValueError("No valid leader-follower pairs found in the robot dictionary.")
 
     # 配置从动机器人的夹爪电流限制 / Configure follower robots' gripper current limits
-    torque_off(follower_bots['follower_right'])  # 关闭右臂从动机器人扭矩 / Turn off right arm follower robot torque
+    follower_bots['follower_right'].core.robot_torque_enable('single', 'gripper', False)  # 关闭右臂从动机器人扭矩 / Turn off right arm follower robot torque
     follower_bots['follower_right'].core.robot_set_motor_registers(
         'single', 'gripper', 'Current_Limit', 300)  # 设置右臂夹爪电流限制为300mA / Set right arm gripper current limit to 300mA
-    torque_off(follower_bots['follower_left'])   # 关闭左臂从动机器人扭矩 / Turn off left arm follower robot torque
+    follower_bots['follower_left'].core.robot_torque_enable('single', 'gripper', False)   # 关闭左臂从动机器人扭矩 / Turn off left arm follower robot torque
     follower_bots['follower_left'].core.robot_set_motor_registers(
         'single', 'gripper', 'Current_Limit', 550)  # 设置左臂夹爪电流限制为550mA / Set left arm gripper current limit to 550mA
 
@@ -107,10 +108,10 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
         print("n:", n)
         print("leader_bot:", leader_bot.core.robot_name)
         print("follower_bot:", follower_bot.core.robot_name)
-        
+
         # 重启并配置从动机器人的夹爪电机 / Reboot and configure follower's gripper motor
         follower_bot.core.robot_reboot_motors("single", "gripper", True)  # 重启夹爪电机 / Reboot gripper motor
-        follower_bot.core.robot_set_operating_modes("group", "arm", "position")  # 设置机械臂为位置模式 / Set arm to position mode
+        set_follower_arm_operating_mode(follower_bot)  # 设置follower机械臂为扩展位置模式 / Set follower arm to extended position mode
         follower_bot.core.robot_set_operating_modes(
             "single", "gripper", "current_based_position")  # 设置夹爪为基于电流的位置模式 / Set gripper to current-based position mode
         follower_bot.core.robot_set_motor_registers(
@@ -125,25 +126,25 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
         torque_on(follower_bot)  # 启用从动机器人扭矩 / Enable follower robot torque
         torque_on(leader_bot)    # 启用主动机器人扭矩 / Enable leader robot torque
 
-        # 将主动机器人和从动机器人移动到起始机械臂位置 / Move both leader and follower robots to the starting arm position 
+        # 将主动机器人和从动机器人移动到起始机械臂位置 / Move both leader and follower robots to the starting arm position
         START_ARM_POSE = [
             [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239],  # 右臂起始姿态（包含夹爪位置）/ Right arm start pose (including gripper position)
             [0.0, -0.96, 1.16, 0.0, -0.0, 0.0, 0.02239, -0.02239]     # 左臂起始姿态（包含夹爪位置）/ Left arm start pose (including gripper position)
         ]
-        
+
         # 历史注释：之前的姿态定义 / Historical comments: previous pose definitions
         #[0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239]
         #    [0.0, -0.96, 1.16, 0.0, -0.0, 0.0, 0.02239, -0.02239]
         # RIGHT_ARM_QPOS = [0.0, -0.96, 1.16, 1.57, 0.0, -1.57]
         # LEFT_ARM_QPOS  = [0.1, -0.85, 1.05, 1.57, -0.1, -1.45]
         # FULL_QPOS = RIGHT_ARM_QPOS + LEFT_ARM_QPOS
-        
+
         # 根据机器人对编号选择对应的起始姿态（只取前6个关节，不包括夹爪）/ Select corresponding start pose based on robot pair number (only first 6 joints, excluding gripper)
         start_arm_qpos = START_ARM_POSE[n-1][:6]
         print("start_arm_qpos:", start_arm_qpos)
         # start_arm_qpos = START_ARM_POSE[(n-1)*8:(n-1)*8+6]
         # print(f"start_arm_qpos{n}:", start_arm_qpos)
-        
+
         # 移动机械臂到起始位置 / Move arms to starting position
         move_arms(
             bot_list=[leader_bot, follower_bot],          # 机器人列表：主动和从动机器人 / Robot list: leader and follower robots
@@ -151,8 +152,8 @@ def opening_ceremony(robots: Dict[str, InterbotixManipulatorXS], gravity_compens
             moving_time=4.0,                              # 移动时间：4秒 / Moving time: 4 seconds
             dt=dt,                                        # 控制周期 / Control period
         )
-        
-        # 将主动机器人和从动机器人的夹爪移动到起始位置 / Move both leader and follower grippers to the starting position 
+
+        # 将主动机器人和从动机器人的夹爪移动到起始位置 / Move both leader and follower grippers to the starting position
         move_grippers(
             [leader_bot, follower_bot],                   # 机器人列表 / Robot list
             [LEADER_GRIPPER_JOINT_MID, FOLLOWER_GRIPPER_JOINT_CLOSE],  # 目标夹爪位置：主动机器人中间位置，从动机器人关闭 / Target gripper positions: leader mid, follower close
@@ -253,7 +254,7 @@ def capture_one_episode(
         actual_dt_history.append([t0, t1, t2])  # 记录时间历史 / Record time history
         time.sleep(max(0, DT - (time.time() - t0)))  # 保持控制频率 / Maintain control frequency
     print(f"Avg fps: {max_timesteps / (time.time() - start_time)}")
-    
+
     # 结束遥操作并处理扭矩/重力设置 / End teleoperation and handle torque/gravity settings
     for name, robot in {name: bot for name, bot in env.robots.items() if "leader" in name}.items():
         if gravity_compensation:
@@ -294,7 +295,7 @@ def capture_one_episode(
     # 从配置中收集相机名称并初始化data_dict中的图像存储 / Collect camera names from config and initialize image storage in data_dict
     camera_names = [camera["name"] for camera in config.get(
         "cameras", {}).get("camera_instances", [])]
-    
+
     if camera_names:
         for cam_name in camera_names:
             data_dict[f"/observations/images/{cam_name}"] = []  # 为每个相机创建图像存储列表 / Create image storage list for each camera
@@ -320,15 +321,16 @@ def capture_one_episode(
     COMPRESS = True  # 启用图像压缩 / Enable image compression
     if COMPRESS and camera_names:
         t0 = time.time()
-        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 50]  # JPEG压缩质量50% / JPEG compression quality 50%
+        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 100]  # JPEG压缩质量50% / JPEG compression quality 50%
         compressed_len = []
         for cam_name in camera_names:
             image_list = data_dict[f"/observations/images/{cam_name}"]
             compressed_list = []
             compressed_len.append([])
             for image in image_list:
+                image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
                 result, encoded_image = cv2.imencode(
-                    ".jpg", image, encode_param)            # 压缩图像为JPEG格式 / Compress image to JPEG format
+                    ".jpg", image_bgr, encode_param)            # 压缩图像为JPEG格式 / Compress image to JPEG format
                 compressed_list.append(encoded_image)
                 compressed_len[-1].append(len(encoded_image))  # 记录压缩后的长度 / Record compressed length
             data_dict[f"/observations/images/{cam_name}"] = compressed_list
@@ -356,7 +358,7 @@ def capture_one_episode(
         root.attrs["sim"] = False        # 标记为非仿真数据 / Mark as non-simulation data
         root.attrs["compress"] = COMPRESS # 标记压缩状态 / Mark compression status
         obs = root.create_group("observations")  # 创建观测值组 / Create observations group
-        
+
         if camera_names:
             image_group = obs.create_group("images")  # 创建图像组 / Create images group
             for cam_name in camera_names:

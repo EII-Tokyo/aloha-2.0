@@ -1,106 +1,71 @@
-import argparse
-import yaml
-import os
+import time
+import signal
+import threading
+from aloha.robot_utils import (
+    torque_off,
+    torque_on,
+    move_arms,
+    set_follower_arm_operating_mode,
+)
+from interbotix_common_modules.common_robot.robot import (
+    create_interbotix_global_node,
+    robot_startup
+)
+from interbotix_xs_modules.xs_robot.arm import InterbotixManipulatorXS
+
+START_ARM_POSE = [
+    [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239],
+    [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239]
+]
 
 
-def parse_args():	
-    """
-    解析命令行参数（如任务名、robot类型等）
-    输入：无
-    返回：argparse.Namespace: 包含所有命令行参数的对象。参数字典
-    """
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--task_name', type=str, required=True)
-    parser.add_argument('--robot', type=str, required=True)
-    args = parser.parse_args()
-    return vars(args)
-def load_config(task_name:str, robot:str) -> dict:	
-    """
-    加载配置文件（robot、task 配置）
-    输入：配置文件；
-    返回：字典
-    """
-    config = {}
-    # 1. 加载任务配置
-    task_config_path = os.path.join('config',"tasks_config.yaml")
-    if not os.path.exists(task_config_path):
-        raise FileNotFoundError(f'未找到任务配置文件：{task_config_path}')
-    with open(task_config_path,'r') as f:
-        all_tasks = yaml.safe_load(f)
-    if task_name not in all_tasks:
-        raise KeyError(f"task name {task_name} is not defined in tasks_config.yaml")
-    config["task"] = all_tasks[task_name]
+# 1. 创建 ROS 节点
+node = create_interbotix_global_node('aloha')
+# 2. 初始化 robot
+robot_list = {'aloha_wx250s':['leader_left','leader_right'],'aloha_vx300s':['follower_left','follower_right']}
+bot_list = []
+for robot_model,robot_names in robot_list.items():
+    for robot_name in robot_names:
+        robot = InterbotixManipulatorXS(
+            robot_model=robot_model,
+            robot_name=robot_name,
+            node=node,
+            iterative_update_fk=False,
+        )
+        bot_list.append(robot)
+robot_startup(node)
+# 等待机器人完全初始化
+time.sleep(2.0)  # 增加等待时间
+print("机器人初始化完成")
 
-     # 2. 加载 robot 配置
-    robot_config_path = os.path.join("config", "robot", f"{robot}.yaml")
-    if not os.path.exists(robot_config_path):
-        raise FileNotFoundError(f"未找到机器人配置文件: {robot_config_path}")
-    with open(robot_config_path, "r") as f:
-        config["robot"] = yaml.safe_load(f)
 
-    return config
-def initialize_robot():	
-    """
-    初始化机器人与摄像头接口
-    输入：无；
-    返回：bool--初始化是否成功
-    """
-    pass
-def move_to_start_pose():	
-    """
-    控制机器人移动到标准起始姿态
-    输入：无；
-    返回：bool--是否到起始位置
-    """
-    pass
-def wait_for_user_start():
-    """
-    等待用户闭合夹爪开始采集
-    输入：无
-    返回：bool--是否闭合夹爪
-    """
-    pass
+for robot in bot_list:
 
-def capture_episode():	
-    """主采集循环，采集状态、动作、图像等
-    输入：无
-    返回：dict-数据字典
-    """
-    pass
-def process_data():	
-    """
-    压缩图像、格式化数据，准备写文件
-    输入：capture_episode()的返回值
-    返回：dict-字典
-    """
-    pass
-def save_to_hdf5():	
-    """
-    将数据写入 HDF5 文件格式
-    输入：process_data()的返回值
-    返回：文件
-    """
-    pass
-def shutdown():	
-    """
-    恢复机器人状态、关闭控制器等资源释放
-    输入：无
-    返回：无
-    """
-    pass
-def handle_errors():	
-    """
-    处理运行中异常，确保程序不崩溃
-    输入：各阶段错误指令
-    输出：无
-    """
-    pass
-def main():	
-    """
-    控制整个流程的主函数
-    """
-    pass
+    torque_off(robot)
 
-if __name__ == '__main__':
-    args = parse_args()
-    print(args)
+    # 简化流程：参考 replay_episodes.py，直接重启电机，不先关闭扭矩
+    robot.core.robot_reboot_motors('single', 'gripper', True)
+    if 'follower' in robot.core.robot_name:
+        set_follower_arm_operating_mode(robot)
+    else:
+        robot.core.robot_set_operating_modes('group', 'arm', 'position')
+    robot.core.robot_set_operating_modes('single', 'gripper', 'current_based_position')
+    print("操作模式设置完成")
+    print("步骤3：开启扭矩...")
+    torque_on(robot)
+
+# 3. 调用 move_arms
+
+move_arms(
+    bot_list=bot_list,
+    target_pose_list=[START_ARM_POSE[0][:6]],
+    moving_time=3,
+    dt=0.02
+)
+print("机械臂移动完成")
+
+
+# 4. 最后关闭扭矩（可选，如果不需要可以跳过）
+
+# torque_off(follower_right)
+print("程序完成")

@@ -1,0 +1,8 @@
+import FreeCAD as App
+
+state = getattr(App, "_codex_live_bridge_state", None)
+if state and state.get("timer"):
+    state["timer"].stop()
+    App.Console.PrintMessage("[CodexBridge] Stopped live bridge timer\n")
+else:
+    App.Console.PrintMessage("[CodexBridge] No running live bridge timer found\n")

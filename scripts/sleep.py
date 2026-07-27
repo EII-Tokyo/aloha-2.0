@@ -117,7 +117,7 @@ def main() -> None:
 
     # Move selected bots to their sleep positions
     # ★ 根据参数选择sleep速度
-    moving_time = 2.0 if args.fast_sleep else 5.0
+    moving_time = 2.0 if args.fast_sleep else 3.0
     print(f"Sleep movement time: {moving_time} seconds")
     sleep_arms(bots_to_sleep, home_first=True, dt=dt, moving_time=moving_time)
 
@@ -131,15 +131,15 @@ def main() -> None:
 def print_final_joint_positions(robots):
     """打印所有机器人的最终关节角度"""
     import numpy as np
-    
+
     joint_names = ["waist", "shoulder", "elbow", "forearm", "wrist_angle", "wrist_rotate", "gripper1", "gripper2", "gripper"]
-    
+
     print("\n=== 休眠后的关节角度 ===")
     for robot_name, robot in robots.items():
         try:
             # 获取当前关节位置
             current_positions = robot.core.joint_states.position
-            
+
             print(f"\n{robot_name} 机器人休眠位置:")
             # 显示所有可用的关节
             for i, position in enumerate(current_positions):
@@ -147,7 +147,7 @@ def print_final_joint_positions(robots):
                     joint_name = joint_names[i]
                 else:
                     joint_name = f"joint_{i}"
-                
+
                 degrees = np.degrees(position)
                 print(f"  {joint_name:12}: {position:8.4f} rad ({degrees:6.2f}°)")
         except Exception as e:

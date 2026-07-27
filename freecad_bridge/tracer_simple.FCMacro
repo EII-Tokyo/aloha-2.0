@@ -1,0 +1,102 @@
+import FreeCAD as App
+import Part
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+
+doc = App.newDocument("TRACER_Simple")
+
+
+def chamfered_top_body(total_length, width, height, corner_cut_x, corner_cut_y):
+    half_l = total_length / 2.0
+    half_w = width / 2.0
+    points = [
+        App.Vector(-half_l + corner_cut_x, -half_w, 0),
+        App.Vector(half_l - corner_cut_x, -half_w, 0),
+        App.Vector(half_l, -half_w + corner_cut_y, 0),
+        App.Vector(half_l, half_w - corner_cut_y, 0),
+        App.Vector(half_l - corner_cut_x, half_w, 0),
+        App.Vector(-half_l + corner_cut_x, half_w, 0),
+        App.Vector(-half_l, half_w - corner_cut_y, 0),
+        App.Vector(-half_l, -half_w + corner_cut_y, 0),
+        App.Vector(-half_l + corner_cut_x, -half_w, 0),
+    ]
+    face = Part.Face(Part.makePolygon(points))
+    return face.extrude(App.Vector(0, 0, height))
+
+
+def slope_cut(front=True):
+    x_outer = 350 if front else -350
+    x_inner = 290 if front else -290
+    cut_height = 42
+    width = 700
+    points = [
+        App.Vector(x_outer, 0, 154),
+        App.Vector(x_inner, 0, 154),
+        App.Vector(x_outer, 0, 154 - cut_height),
+        App.Vector(x_outer, 0, 154),
+    ]
+    face = Part.Face(Part.makePolygon(points))
+    shape = face.extrude(App.Vector(0, width, 0))
+    shape.translate(App.Vector(0, -width / 2.0, 0))
+    return shape
+
+
+def box_centered(length, width, height, x, y, z):
+    shape = Part.makeBox(length, width, height)
+    shape.translate(App.Vector(x - length / 2.0, y - width / 2.0, z))
+    return shape
+
+
+# Simple one-piece TRACER-style body.
+# Official/user dimensions used here:
+# - Main body length: 700 mm
+# - Main body width: 580 mm
+# - Central top mounting face: 580 x 580 mm
+# - Overall height: 169 mm
+# Robust simplified body: top-view chamfered one-piece chassis.
+# 700 x 580 mm outside envelope. Corner inner angle is about 120 degrees.
+# x/y cuts are not equal: atan(103.9 / 60) ~= 60 degrees from the long side.
+body = chamfered_top_body(700, 580, 154, 60, 103.9)
+body = body.cut(slope_cut(front=True)).cut(slope_cut(front=False))
+
+# Two top rails: user-provided T-slot aluminum extrusion size 530 x 40 x 15 mm.
+# The outer profile is rectangular; the top face has a simplified T-slot groove.
+rail_inner_gap = 190
+rail_length = 530
+rail_width = 40
+rail_height = 15
+rail_y_offset = rail_inner_gap / 2.0 + rail_width / 2.0
+rail_z = 154
+beam_left = box_centered(rail_length, rail_width, rail_height, 0, -rail_y_offset, rail_z)
+beam_right = box_centered(rail_length, rail_width, rail_height, 0, rail_y_offset, rail_z)
+
+slot_neck_width = 8
+slot_pocket_width = 20
+slot_neck_depth = 6
+slot_pocket_depth = 5
+left_slot_neck = box_centered(rail_length + 2, slot_neck_width, slot_neck_depth, 0, -rail_y_offset, rail_z + rail_height - slot_neck_depth)
+left_slot_pocket = box_centered(rail_length + 2, slot_pocket_width, slot_pocket_depth, 0, -rail_y_offset, rail_z + rail_height - slot_neck_depth - slot_pocket_depth)
+right_slot_neck = box_centered(rail_length + 2, slot_neck_width, slot_neck_depth, 0, rail_y_offset, rail_z + rail_height - slot_neck_depth)
+right_slot_pocket = box_centered(rail_length + 2, slot_pocket_width, slot_pocket_depth, 0, rail_y_offset, rail_z + rail_height - slot_neck_depth - slot_pocket_depth)
+beam_left = beam_left.cut(left_slot_neck).cut(left_slot_pocket)
+beam_right = beam_right.cut(right_slot_neck).cut(right_slot_pocket)
+
+model = body.fuse(beam_left).fuse(beam_right)
+
+obj = doc.addObject("Part::Feature", "TRACER_2_0_one_piece_body_with_two_top_beams")
+obj.Shape = model
+try:
+    obj.ViewObject.ShapeColor = (0.62, 0.62, 0.58)
+except Exception:
+    pass
+
+doc.recompute()
+
+if Gui:
+    Gui.ActiveDocument = Gui.getDocument(doc.Name)
+    Gui.activeDocument().activeView().viewAxometric()
+    Gui.SendMsgToActiveView("ViewFit")

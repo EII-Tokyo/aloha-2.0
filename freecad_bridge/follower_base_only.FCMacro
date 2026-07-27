@@ -1,0 +1,64 @@
+import os
+
+import FreeCAD as App
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+try:
+    import Import
+except Exception:
+    Import = None
+
+
+PART_DIR = "/home/eii/aloha-2.0/freecad_bridge/assets/rebot_b601_dm/parts"
+DOC_NAME = "Follower_reBot_B601_DM_Base_Only"
+
+BASE_PARTS = [
+    "01_BASE_Plate.step",
+    "01_BASE_Link.step",
+    "02_Base_Reinforcement_Part.step",
+    "02_Base_Motor_Shim.step",
+    "02_Arm_Yaw_Limit.step",
+]
+
+
+if DOC_NAME in App.listDocuments():
+    doc = App.getDocument(DOC_NAME)
+    for obj in list(doc.Objects):
+        doc.removeObject(obj.Name)
+else:
+    doc = App.newDocument(DOC_NAME)
+
+doc.Label = DOC_NAME
+
+if Import is None:
+    label = doc.addObject("App::Annotation", "Import_Error")
+    label.LabelText = "STEP import module unavailable"
+    label.Position = App.Vector(-120, -120, 180)
+else:
+    group = doc.addObject("App::DocumentObjectGroup", "Follower_Base_Parts")
+    for part_name in BASE_PARTS:
+        path = os.path.join(PART_DIR, part_name)
+        if not os.path.exists(path):
+            App.Console.PrintWarning("[FollowerBase] missing " + path + "\n")
+            continue
+        before = set(obj.Name for obj in doc.Objects)
+        Import.insert(path, doc.Name)
+        imported = [obj for obj in doc.Objects if obj.Name not in before]
+        for obj in imported:
+            obj.Label = part_name.replace(".step", "").replace(".STEP", "")
+            group.addObject(obj)
+
+    label = doc.addObject("App::Annotation", "Model_Label")
+    label.LabelText = "Follower base only: base plate, base link, reinforcement, shim, yaw limit"
+    label.Position = App.Vector(-160, -160, 220)
+
+doc.recompute()
+
+if Gui:
+    Gui.ActiveDocument = Gui.getDocument(doc.Name)
+    Gui.activeDocument().activeView().viewAxometric()
+    Gui.SendMsgToActiveView("ViewFit")

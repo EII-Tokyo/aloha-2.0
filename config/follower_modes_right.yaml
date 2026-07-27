@@ -16,4 +16,3 @@ singles:
     profile_acceleration: 0
     current_limit: 500
     torque_enable: true
-    

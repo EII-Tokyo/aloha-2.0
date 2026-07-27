@@ -1,0 +1,190 @@
+import os
+
+import FreeCAD as App
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+try:
+    import Import
+except Exception:
+    Import = None
+
+try:
+    from PySide2 import QtCore
+except Exception:
+    try:
+        from PySide6 import QtCore
+    except Exception:
+        from PySide import QtCore
+
+
+PART_DIR = "/home/eii/aloha-2.0/freecad_bridge/assets/rebot_b601_dm/parts"
+DOC_NAME = "Follower_reBot_B601_DM_By_Name"
+STATE_NAME = "_rebot_follower_by_name_stepper"
+INTERVAL_MS = 1400
+
+
+ORDER = [
+    "01_BASE_Plate.step",
+    "01_BASE_Link.step",
+    "02_Base_Reinforcement_Part.step",
+    "02_Base_Motor_Shim.step",
+    "02_Arm_Yaw_Limit.step",
+    "02_Motor_Front_Spacer.step",
+    "02_Motor_Back_Spacer.step",
+    "02_FLANGE.step",
+    "03_Link1.step",
+    "03_Link2.step",
+    "01_Upper_Arm_Fuller_L.step",
+    "01_Upper_Arm_Fuller_M.step",
+    "01_Upper_Arm_Fuller_R.step",
+    "01_Upper_Arm_Cover.step",
+    "01_Upper_Arm_Limit.step",
+    "02_Lower_Upper_Link_L.step",
+    "02_Lower_Upper_Link_R.step",
+    "03_Link3_L.step",
+    "03_Link3_R.step",
+    "01_Lower_Arm_Filler_L.step",
+    "01_Lower_Arm_Filler_M.step",
+    "01_Lower_Arm_Filler_R.step",
+    "01_Lower_Arm_Cover.step",
+    "01_Lower_Arm_Limit.step",
+    "02_Lower_Wrist_Link_L.step",
+    "02_Lower_Wrist_Link_R.step",
+    "02_Wrist_Bracket.step",
+    "03_Link5.step",
+    "01_Motor_Cover.step",
+    "01_Joint5_Cable Restraint_A.step",
+    "01_Joint6_7_Cable Restraint_A.step",
+    "01_Joint6_7_Cable Restraint_B.step",
+    "02_Gripper_Connector_A.step",
+    "02_Gripper_Connector_B.step",
+    "02_Gear_Connector.step",
+    "02_Rack.step",
+    "02_Slider_Bracket.step",
+    "02_Slider_Extension.step",
+    "01-Rail-Bracket.step",
+    "01_Finger.step",
+    "01_Arm_Handle.step",
+]
+
+
+def log(message):
+    App.Console.PrintMessage("[FollowerByName] " + str(message) + "\n")
+
+
+def get_doc():
+    if DOC_NAME in App.listDocuments():
+        doc = App.getDocument(DOC_NAME)
+        for obj in list(doc.Objects):
+            doc.removeObject(obj.Name)
+    else:
+        doc = App.newDocument(DOC_NAME)
+    doc.Label = DOC_NAME
+    return doc
+
+
+def add_status_label(doc):
+    label = doc.addObject("App::Annotation", "Assembly_Status")
+    label.LabelText = "Follower by-name assembly"
+    label.Position = App.Vector(-260, -260, 500)
+    return label
+
+
+def ordered_parts():
+    available = {name: os.path.join(PART_DIR, name) for name in os.listdir(PART_DIR)}
+    result = []
+    seen = set()
+    for name in ORDER:
+        if name in available:
+            result.append((name, available[name]))
+            seen.add(name)
+    for name in sorted(available):
+        lower = name.lower()
+        if name in seen:
+            continue
+        if lower.startswith(("d405", "d435", "soft_", "uvc", "dm-power")):
+            continue
+        result.append((name, available[name]))
+    return result
+
+
+def import_next_part():
+    state = getattr(App, STATE_NAME, None)
+    if not state:
+        return
+
+    index = state["index"]
+    parts = state["parts"]
+    doc = state["doc"]
+    label = state["label"]
+
+    if index >= len(parts):
+        state["timer"].stop()
+        label.LabelText = "Follower by-name assembly complete"
+        log("complete")
+        return
+
+    name, path = parts[index]
+    before = set(obj.Name for obj in doc.Objects)
+    Import.insert(path, doc.Name)
+    imported = [obj for obj in doc.Objects if obj.Name not in before]
+
+    group_name = "Step_%02d_%s" % (index + 1, os.path.splitext(name)[0].replace(" ", "_").replace("-", "_"))
+    group = doc.addObject("App::DocumentObjectGroup", group_name)
+    for obj in imported:
+        group.addObject(obj)
+        obj.Label = "%02d_%s" % (index + 1, obj.Label)
+
+    label.LabelText = "Step %d/%d: %s" % (index + 1, len(parts), name)
+    log(label.LabelText)
+    state["index"] = index + 1
+    doc.recompute()
+
+    if Gui:
+        try:
+            Gui.ActiveDocument = Gui.getDocument(doc.Name)
+            Gui.SendMsgToActiveView("ViewFit")
+        except Exception:
+            pass
+
+
+def start():
+    old_state = getattr(App, STATE_NAME, None)
+    if old_state and old_state.get("timer"):
+        old_state["timer"].stop()
+
+    doc = get_doc()
+    label = add_status_label(doc)
+    if Import is None:
+        label.LabelText = "STEP import module unavailable"
+        return
+
+    parts = ordered_parts()
+    if not parts:
+        label.LabelText = "No STEP parts found"
+        return
+
+    timer = QtCore.QTimer()
+    timer.timeout.connect(import_next_part)
+    state = {
+        "doc": doc,
+        "label": label,
+        "parts": parts,
+        "index": 0,
+        "timer": timer,
+    }
+    setattr(App, STATE_NAME, state)
+
+    if Gui:
+        Gui.ActiveDocument = Gui.getDocument(doc.Name)
+        Gui.activeDocument().activeView().viewAxometric()
+
+    import_next_part()
+    timer.start(INTERVAL_MS)
+
+
+start()

@@ -29,7 +29,7 @@ from interbotix_common_modules.common_robot.robot import (
 )
 from interbotix_xs_modules.xs_robot.arm import InterbotixManipulatorXS
 
-from interbotix_xs_msgs.msg import JointSingleCommand
+from interbotix_xs_msgs.msg import JointGroupCommand, JointSingleCommand
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -74,6 +74,7 @@ class RealEnv:
         torque_base: bool = False,
         config: dict = None,
         current_limits: list = [300, 550],
+        continuous_roll_joints: bool = False,
     ):
         """
         Initialize the Real Robot Environment.
@@ -88,6 +89,7 @@ class RealEnv:
         :raises ValueError: Raised if setup_base is set to False but the robot base is expected to be mobile.
         """
         self.current_limits = current_limits
+        self.continuous_roll_joints = continuous_roll_joints
 
         self.is_mobile = config.get('base', False)
 
@@ -133,6 +135,7 @@ class RealEnv:
         self.is_mobile = config.get('base', False)
 
         self.image_recorder = ImageRecorder(node=node, config=config)
+        self.arm_command = JointGroupCommand(name='arm')
         self.gripper_command = JointSingleCommand(name='gripper')
 
         if setup_robots:
@@ -293,7 +296,7 @@ class RealEnv:
         obs['qvel'] = self.get_qvel()
         obs['effort'] = self.get_effort()
         obs['images'] = self.get_images()
-            
+
         if self.is_mobile:
             obs['base_vel'] = self.get_base_vel()
         return obs
@@ -331,8 +334,11 @@ class RealEnv:
             arm_positions = self._clip_arm_action(
                 robot.arm, bot_action[:-1]
             )
-            robot.arm.set_joint_positions(
-                arm_positions, blocking=False)  # Set arm positions
+            if self.continuous_roll_joints:
+                self._publish_arm_positions(robot, arm_positions)
+            else:
+                robot.arm.set_joint_positions(
+                    arm_positions, blocking=False)  # Set arm positions
             self.set_gripper_pose(name, bot_action[-1])  # Set gripper position
             index += state_len
 
@@ -350,6 +356,12 @@ class RealEnv:
             discount=None,
             observation=obs,
         )
+
+    def _publish_arm_positions(self, robot: InterbotixManipulatorXS, positions):
+        self.arm_command.name = getattr(robot.arm, 'group_name', 'arm')
+        self.arm_command.cmd = list(positions)
+        robot.core.pub_group.publish(self.arm_command)
+        robot.arm.joint_commands = list(positions)
 
     def _clip_arm_action(self, arm, positions):
         # Clip only limited joints. Continuous joints run in position mode.
@@ -380,8 +392,9 @@ class RealEnv:
 def get_action_with_status(
     robots: dict[str, InterbotixManipulatorXS],
     joint_unwrapper: JointPositionUnwrapper | None = None,
+    use_continuous_joints: bool = False,
 ):
-    if joint_unwrapper is None:
+    if joint_unwrapper is None and use_continuous_joints:
         joint_unwrapper = _ACTION_UNWRAPPER
 
     leader_bots = {name: robot for name,
@@ -432,8 +445,13 @@ def get_action_with_status(
 def get_action(
     robots: dict[str, InterbotixManipulatorXS],
     joint_unwrapper: JointPositionUnwrapper | None = None,
+    use_continuous_joints: bool = False,
 ):
-    action, _ = get_action_with_status(robots, joint_unwrapper=joint_unwrapper)
+    action, _ = get_action_with_status(
+        robots,
+        joint_unwrapper=joint_unwrapper,
+        use_continuous_joints=use_continuous_joints,
+    )
     return action
 
 
@@ -444,6 +462,7 @@ def make_real_env(
     torque_base: bool = False,
     config: dict = None,
     current_limits: list = [300, 550],
+    continuous_roll_joints: bool = False,
 ):
     if node is None:
         node = get_interbotix_global_node()
@@ -456,6 +475,7 @@ def make_real_env(
         torque_base=torque_base,
         config=config,
         current_limits=current_limits,
+        continuous_roll_joints=continuous_roll_joints,
     )
     return env
 

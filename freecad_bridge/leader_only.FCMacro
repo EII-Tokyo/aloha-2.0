@@ -1,0 +1,2 @@
+BUILD_MODE = "leader"
+exec(open("/home/eii/aloha-2.0/freecad_bridge/command.py").read())

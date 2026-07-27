@@ -1,0 +1,188 @@
+import os
+
+import FreeCAD as App
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+try:
+    import Import
+except Exception:
+    Import = None
+
+try:
+    from PySide2 import QtCore
+except Exception:
+    try:
+        from PySide6 import QtCore
+    except Exception:
+        from PySide import QtCore
+
+
+FOLLOWER_STEP = "/home/eii/aloha-2.0/freecad_bridge/assets/rebot_b601_dm/reBot_B601_DM_v1.1_20260425.step"
+DOC_NAME = "Follower_reBot_B601_DM_Assembly_Steps"
+STATE_NAME = "_rebot_follower_assembly_stepper"
+INTERVAL_MS = 1200
+
+
+STEP_GROUPS = [
+    ("base", ["BASE", "Base", "base", "Yaw", "Shim", "Reinforcement"]),
+    ("upper arm", ["Upper", "Link1", "Link2", "03_Link1", "03-Link1", "03_Link2", "03-Link2"]),
+    ("lower arm", ["Lower", "Link3", "03_Link3", "03-Link3"]),
+    ("wrist", ["Wrist", "Link5", "03_Link5", "03-Link5", "Motor_Cover", "Cable"]),
+    ("gripper", ["Gripper", "Finger", "Slider", "Rack", "Gear", "Rail"]),
+    ("remaining parts", []),
+]
+
+
+def log(message):
+    App.Console.PrintMessage("[FollowerAssembly] " + str(message) + "\n")
+
+
+def get_doc():
+    if DOC_NAME in App.listDocuments():
+        doc = App.getDocument(DOC_NAME)
+        for obj in list(doc.Objects):
+            doc.removeObject(obj.Name)
+    else:
+        doc = App.newDocument(DOC_NAME)
+    doc.Label = DOC_NAME
+    return doc
+
+
+def displayable_objects(doc):
+    objects = []
+    for obj in doc.Objects:
+        if not hasattr(obj, "ViewObject"):
+            continue
+        if obj.TypeId.startswith("App::"):
+            continue
+        objects.append(obj)
+    return objects
+
+
+def object_text(obj):
+    return (obj.Name + " " + obj.Label).lower()
+
+
+def rank_object(obj):
+    text = object_text(obj)
+    for index, (_name, keywords) in enumerate(STEP_GROUPS):
+        for keyword in keywords:
+            if keyword.lower() in text:
+                return index
+    return len(STEP_GROUPS) - 1
+
+
+def add_status_label(doc):
+    label = doc.addObject("App::Annotation", "Assembly_Status")
+    label.LabelText = "Follower reBot B601 DM assembly steps"
+    label.Position = App.Vector(-250, -260, 500)
+    return label
+
+
+def reveal_step():
+    state = getattr(App, STATE_NAME, None)
+    if not state:
+        return
+
+    groups = state["groups"]
+    index = state["index"]
+    label = state["label"]
+
+    if index >= len(groups):
+        state["timer"].stop()
+        label.LabelText = "Follower assembly complete"
+        log("complete")
+        return
+
+    group_name, objects = groups[index]
+    for obj in objects:
+        try:
+            obj.ViewObject.Visibility = True
+        except Exception:
+            pass
+
+    label.LabelText = "Step %d/%d: %s (%d objects)" % (
+        index + 1,
+        len(groups),
+        group_name,
+        len(objects),
+    )
+    log(label.LabelText)
+    state["index"] = index + 1
+
+    if Gui:
+        try:
+            Gui.ActiveDocument = Gui.getDocument(state["doc"].Name)
+            Gui.SendMsgToActiveView("ViewFit")
+        except Exception:
+            pass
+
+
+def start():
+    old_state = getattr(App, STATE_NAME, None)
+    if old_state and old_state.get("timer"):
+        old_state["timer"].stop()
+
+    doc = get_doc()
+    if Import is None:
+        add_status_label(doc).LabelText = "STEP import module unavailable"
+        return
+
+    log("importing official STEP; this can take a while")
+    Import.insert(FOLLOWER_STEP, doc.Name)
+    doc.recompute()
+
+    objects = displayable_objects(doc)
+    for obj in objects:
+        try:
+            obj.ViewObject.Visibility = False
+        except Exception:
+            pass
+
+    grouped = []
+    used = set()
+    for group_name, keywords in STEP_GROUPS:
+        group_objects = []
+        for obj in objects:
+            if obj.Name in used:
+                continue
+            if not keywords:
+                group_objects.append(obj)
+                used.add(obj.Name)
+                continue
+            text = object_text(obj)
+            if any(keyword.lower() in text for keyword in keywords):
+                group_objects.append(obj)
+                used.add(obj.Name)
+        if group_objects:
+            grouped.append((group_name, group_objects))
+
+    if not grouped and objects:
+        grouped = [("official STEP assembly", objects)]
+
+    label = add_status_label(doc)
+    timer = QtCore.QTimer()
+    timer.timeout.connect(reveal_step)
+    state = {
+        "doc": doc,
+        "groups": grouped,
+        "index": 0,
+        "label": label,
+        "timer": timer,
+    }
+    setattr(App, STATE_NAME, state)
+
+    if Gui:
+        Gui.ActiveDocument = Gui.getDocument(doc.Name)
+        Gui.activeDocument().activeView().viewAxometric()
+        Gui.SendMsgToActiveView("ViewFit")
+
+    reveal_step()
+    timer.start(INTERVAL_MS)
+
+
+start()
