@@ -303,22 +303,29 @@ def test_main_stops_and_joins_keyboard_listener_on_program_exit():
     assert "kb_thread.is_alive()" in main_source
 
 
-def test_capture_cleanup_blocks_new_s_before_attempt_cleanup_and_always_shutdowns():
+def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
     source = RECORDER.read_text(encoding="utf-8")
     capture = source.split("def capture_one_episode(", 1)[1].split(
-        "def check_episode_index(",
+        "def get_auto_index(",
+        1,
+    )[0]
+    finalizer = source.split("def finalize_recorder_runtime(", 1)[1].split(
+        "def capture_one_episode(",
         1,
     )[0]
 
-    begin = capture.index("_SAFE_STOP_CONTROLLER.begin_cleanup()")
-    attempt_cleanup = capture.index("discard_attempt(unfinished_attempt)", begin)
-    sleep = capture.index("_run_sleep_pose()", attempt_cleanup)
-    shutdown = capture.index("robot_shutdown()", sleep)
+    assert "discard_attempt(unfinished_attempt)" in capture
+    assert "_SAFE_STOP_CONTROLLER.force_no_save(" in capture
+    assert "_SAFE_STOP_CONTROLLER.begin_cleanup()" not in capture
+    assert "_run_sleep_pose()" not in capture
+    assert "robot_shutdown()" not in capture
 
-    assert begin < attempt_cleanup < sleep < shutdown
-    assert "finally:" in capture[attempt_cleanup:shutdown]
-    assert "_SAFE_STOP_CONTROLLER.force_no_save(" in capture[attempt_cleanup:sleep]
-    pre_sleep_fallback = capture[attempt_cleanup:sleep]
+    begin = finalizer.index("_SAFE_STOP_CONTROLLER.begin_cleanup()")
+    sleep = finalizer.index("_run_sleep_pose()", begin)
+    shutdown = finalizer.index("robot_shutdown()", sleep)
+    assert begin < sleep < shutdown
+    assert "finally:" in finalizer[sleep:shutdown]
+    pre_sleep_fallback = finalizer[begin:sleep]
     assert "robot_set_operating_modes" not in pre_sleep_fallback
     assert "_set_operating_modes_bounded(" in pre_sleep_fallback
     assert "_torque_on_bounded(" in pre_sleep_fallback
@@ -471,3 +478,43 @@ def test_s_interrupts_a_blocked_main_thread_in_a_real_process():
 
     assert result.returncode == 0, result.stderr
     assert "stopped=True skip=False" in result.stdout
+
+
+def test_robot_runtime_lifecycle_is_process_scoped():
+    source = RECORDER.read_text(encoding="utf-8")
+    runtime_factory = source.split(
+        "def create_recorder_runtime(",
+        1,
+    )[1].split("def finalize_recorder_runtime(", 1)[0]
+    runtime_finalizer = source.split(
+        "def finalize_recorder_runtime(",
+        1,
+    )[1].split("def capture_one_episode(", 1)[0]
+    capture = source.split(
+        "def capture_one_episode(",
+        1,
+    )[1].split("def get_auto_index(", 1)[0]
+    main = source.split("def main(", 1)[1].split(
+        'if __name__ == "__main__":',
+        1,
+    )[0]
+
+    assert runtime_factory.count('create_interbotix_global_node("aloha")') == 1
+    assert runtime_factory.count("make_real_env(") == 1
+    assert runtime_factory.count("robot_startup(") == 1
+    assert "_SAFE_STOP_CONTROLLER.begin_cleanup()" in runtime_finalizer
+    assert "_run_sleep_pose()" in runtime_finalizer
+    assert "robot_shutdown()" in runtime_finalizer
+
+    for process_scoped_call in (
+        "create_interbotix_global_node(",
+        "make_real_env(",
+        "robot_startup(",
+        "_SAFE_STOP_CONTROLLER.begin_cleanup()",
+        "_run_sleep_pose()",
+        "robot_shutdown()",
+    ):
+        assert process_scoped_call not in capture
+
+    assert main.count("create_recorder_runtime(") == 1
+    assert main.count("finalize_recorder_runtime(") == 1

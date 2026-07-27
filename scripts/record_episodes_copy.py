@@ -21,6 +21,7 @@ Notes:
 
 import argparse
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 import sys
 
@@ -1162,7 +1163,97 @@ def _open_mp4_writer(video_path: str, fps: float, frame_size: tuple[int, int]) -
     raise RuntimeError(f"无法创建 MP4 视频写入器: {video_path}")
 
 
+@dataclass(frozen=True)
+class RecorderRuntime:
+    node: object
+    env: object
+
+
+def create_recorder_runtime(
+    *,
+    config: Dict,
+    torque_base: bool,
+    continuous_roll_joints: bool,
+) -> RecorderRuntime:
+    """创建进程级 ROS/机器人运行时；失败时回滚已启动的全局资源。"""
+    node = create_interbotix_global_node("aloha")
+    try:
+        env = make_real_env(
+            node=node,
+            setup_robots=False,
+            setup_base=config.get("base", False),
+            torque_base=torque_base,
+            config=config,
+            continuous_roll_joints=continuous_roll_joints,
+        )
+        robot_startup(node)
+    except BaseException:
+        try:
+            robot_shutdown()
+        except BaseException as shutdown_error:
+            print(f"[startup-rollback] 关闭未完成运行时失败: {shutdown_error}")
+        raise
+    return RecorderRuntime(node=node, env=env)
+
+
+def finalize_recorder_runtime(
+    runtime: RecorderRuntime,
+    *,
+    sleep_required: bool,
+) -> None:
+    """停止接收命令后，将进程级机器人运行时安全地清理一次。"""
+    _SAFE_STOP_CONTROLLER.begin_cleanup()
+    try:
+        if sleep_required:
+            try:
+                all_robots = getattr(runtime.env, "robots", {})
+                for name, bot in all_robots.items():
+                    try:
+                        _set_operating_modes_bounded(
+                            bot,
+                            "group",
+                            "arm",
+                            "position",
+                        )
+                        _set_operating_modes_bounded(
+                            bot,
+                            "single",
+                            "gripper",
+                            "position",
+                        )
+                        _torque_on_bounded(bot)
+                    except Exception as exc:
+                        print(
+                            f"[pre-sleep guard] {name} "
+                            f"bounded prepare failed: {exc}"
+                        )
+            except Exception as exc:
+                print(f"[pre-sleep guard] fallback prepare failed: {exc}")
+
+            time.sleep(0.2)
+            try:
+                _run_sleep_pose()
+            except Exception as exc:
+                print(f"[sleep] 回到 sleep 位时出现异常：{exc}")
+        else:
+            print("[skip-sleep] 已按键选择跳过 sleep 流程。")
+    finally:
+        try:
+            robot_shutdown()
+        except Exception as exc:
+            error_msg = str(exc)
+            if (
+                "already called" in error_msg
+                or "not valid" in error_msg
+                or "rcl_shutdown" in error_msg
+            ):
+                print("[shutdown] ROS2 上下文已由 sleep.py 关闭，跳过重复关闭（这是正常的）")
+            else:
+                print(f"[shutdown] 关闭时出现异常（已忽略）: {exc}")
+
+
 def capture_one_episode(
+    runtime: RecorderRuntime,
     max_timesteps: int,
     dataset_dir: str,
     dataset_name: str,
@@ -1187,7 +1278,7 @@ def capture_one_episode(
         if continuous_roll_joints and hasattr(_robot_utils, "JointPositionUnwrapper")
         else None
     )
-    node = create_interbotix_global_node("aloha")
+    env = runtime.env
 
     # ====== 生成保存用的相机名称（将 camera_ 改为 cam_） ======
     # YAML 中的 name 保持不变（用于 ROS namespace），但保存到 HDF5 时自动转换
@@ -1224,17 +1315,6 @@ def capture_one_episode(
     #         if not topic.startswith('/'):
     #             topic = '/' + topic
     #         print(f"    * {cam_name} -> {topic}")
-
-    # ====== 创建环境（使用修正后的配置） ======
-    env = make_real_env(
-        node=node,
-        setup_robots=False,
-        setup_base=IS_MOBILE,
-        torque_base=torque_base,
-        config=config,
-        continuous_roll_joints=continuous_roll_joints,
-    )
-    robot_startup(node)
 
     try:
         # ====== 数据文件路径准备 ======
@@ -1839,7 +1919,6 @@ def capture_one_episode(
         return "ABORT_SAVE" if STOP_AND_SAVE_EVENT.is_set() else "OK"
 
     finally:
-        _SAFE_STOP_CONTROLLER.begin_cleanup()
         try:
             # Any not-yet-committed artifact must be stopped before unlinking.
             attempt_state = locals().get("active_attempt")
@@ -1860,63 +1939,6 @@ def capture_one_episode(
                 f"unexpected cleanup failure: {cleanup_error}"
             )
             _SAFE_STOP_CONTROLLER.force_no_save("attempt cleanup failed")
-        finally:
-            try:
-                # ====== 兜底：在真正调用 sleep.py 之前，再确保一次姿态控制的前置条件 ======
-                try:
-                    if not SKIP_SLEEP_EVENT.is_set():
-                        # ★兜底：如果前面遗漏，最后再确保一次 leader/follower 都在 position 模式并上扭矩
-                        try:
-                            # 安全地获取机器人对象
-                            all_robots = {}
-                            try:
-                                if 'env' in locals() and env is not None and hasattr(env, 'robots'):
-                                    all_robots = env.robots
-                            except (NameError, AttributeError):
-                                pass
-                            for name, bot in all_robots.items():
-                                try:
-                                    _set_operating_modes_bounded(
-                                        bot,
-                                        "group",
-                                        "arm",
-                                        "position",
-                                    )
-                                    _set_operating_modes_bounded(
-                                        bot,
-                                        "single",
-                                        "gripper",
-                                        "position",
-                                    )
-                                    _torque_on_bounded(bot)
-                                except Exception as exc:
-                                    print(
-                                        f"[pre-sleep guard] {name} "
-                                        f"bounded prepare failed: {exc}"
-                                    )
-                        except Exception as e:
-                            print(f"[pre-sleep guard] fallback prepare failed: {e}")
-
-                        time.sleep(0.2)  # 给固件/模式切换一个稳定时间
-
-                        # 调用 sleep.py 回到 sleep 位
-                        _run_sleep_pose()
-                    else:
-                        print("[skip-sleep] 已按键选择跳过 sleep 流程。")
-                except Exception as e:
-                    print(f"[sleep] 回到 sleep 位时出现异常：{e}")
-            finally:
-                # ★ 安全地关闭 ROS2：如果 sleep.py 已经关闭了上下文，捕获异常
-                try:
-                    robot_shutdown()
-                except Exception as e:
-                    error_msg = str(e)
-                    # sleep.py 可能已经关闭了 ROS2 上下文，这是正常的
-                    if "already called" in error_msg or "not valid" in error_msg or "rcl_shutdown" in error_msg:
-                        print("[shutdown] ROS2 上下文已由 sleep.py 关闭，跳过重复关闭（这是正常的）")
-                    else:
-                        # 其他错误仍然打印，但不影响程序退出
-                        print(f"[shutdown] 关闭时出现异常（已忽略）: {e}")
 
 
 def get_auto_index(dataset_dir: str, dataset_name_prefix: str = "", data_suffix: str = "hdf5") -> int:
@@ -2062,17 +2084,21 @@ def main(args: Dict[str, any]) -> None:
         if _START_RECORDING_TRIGGER == "b"
         else nullcontext()
     )
-    with TriggerSocketServer(trigger_socket, _handle_remote_trigger), pedal_context:
-        print(f"[remote-trigger] 监听 Unix socket：{trigger_socket}")
+    runtime = create_recorder_runtime(
+        config=config,
+        torque_base=torque_base,
+        continuous_roll_joints=continuous_roll_joints,
+    )
+    kb_thread = threading.Thread(target=_keyboard_listener, daemon=True)
+    kb_thread.start()
+    try:
+        with TriggerSocketServer(trigger_socket, _handle_remote_trigger), pedal_context:
+            print(f"[remote-trigger] 监听 Unix socket：{trigger_socket}")
 
-        # ★ 启动终端键盘监听（m/s/r）
-        kb_thread = threading.Thread(target=_keyboard_listener, daemon=True)
-        kb_thread.start()
-
-        # ★ 主循环：只有在“正常完成且频率过低需要重采”时才会重试；其余两种退出都直接结束
-        try:
+            # ★ 主循环：只有在“正常完成且频率过低需要重采”时才会重试；其余两种退出都直接结束
             while True:
                 status = capture_one_episode(
+                    runtime=runtime,
                     max_timesteps=max_timesteps,
                     dataset_dir=dataset_dir,
                     dataset_name=dataset_name,
@@ -2090,8 +2116,14 @@ def main(args: Dict[str, any]) -> None:
                     break
                 elif status == "ABORT_NO_SAVE":
                     break
+    finally:
+        PROGRAM_EXIT_EVENT.set()
+        try:
+            finalize_recorder_runtime(
+                runtime,
+                sleep_required=not SKIP_SLEEP_EVENT.is_set(),
+            )
         finally:
-            PROGRAM_EXIT_EVENT.set()
             kb_thread.join(timeout=1.0)
             if kb_thread.is_alive():
                 print("[keyboard] 警告：监听线程未在 1 秒内退出。")
