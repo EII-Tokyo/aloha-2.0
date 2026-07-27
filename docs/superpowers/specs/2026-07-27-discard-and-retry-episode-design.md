@@ -216,6 +216,11 @@ The correction uses three defenses:
    creation of the motion worker, marks the attempt no-save, and leaves through
    the existing sleep cleanup. It must never print retry-ready or expose
    `WAITING_FOR_B` after a timeout.
+4. Both the accepted-save pre-sleep preparation and final cleanup use the same
+   bounded service wrappers. The external `sleep.py` command has a 30-second
+   parent-process timeout so an unresponsive child cannot block recorder exit
+   forever; timeout output explicitly states that the robot may not have reached
+   its complete sleep pose.
 
 Automated correction tests must prove that unfinished futures are cancelled and
 raise within the bound, preparation failures prevent later motion setup,

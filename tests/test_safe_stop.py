@@ -411,6 +411,29 @@ def test_motor_diagnostics_are_opt_in_bounded_and_role_aware():
     assert "motor6_diagnostics=False" in source
     assert "default=0.5" in source
     assert "opt-in" in source
+    assert "motor6_diagnostics: bool = False" in source
+    assert "args.get('motor6_diagnostics', False)" in source
+    assert 'args.get("motor6_diagnostics", False)' in source
+    assert "args.get('motor6_diagnostics_rate_hz', 0.5)" in source
+    assert 'args.get("motor6_diagnostics_rate_hz", 0.5)' in source
+
+
+def test_pre_sleep_paths_are_bounded_including_sleep_subprocess():
+    source = RECORDER.read_text(encoding="utf-8")
+    accepted_pre_sleep = source.split(
+        'print("[pre-sleep] leaders detected:"',
+        1,
+    )[1].split("# ====== 保存策略 ======", 1)[0]
+    sleep_runner = source.split("def _run_sleep_pose():", 1)[1].split(
+        "def _load_random_start_positions(",
+        1,
+    )[0]
+
+    assert "robot_set_operating_modes" not in accepted_pre_sleep
+    assert "_set_operating_modes_bounded(" in accepted_pre_sleep
+    assert "_torque_on_bounded(" in accepted_pre_sleep
+    assert "timeout=SLEEP_COMMAND_TIMEOUT_SEC" in sleep_runner
+    assert "except subprocess.TimeoutExpired" in sleep_runner
 
 
 def test_s_interrupts_a_blocked_main_thread_in_a_real_process():

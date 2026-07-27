@@ -262,6 +262,8 @@ python3 record_episodes_copy.py \
 诊断会按机器人型号选择寄存器；leader 不读取不支持的 current 寄存器。如果
 回位前的 operating-mode 或 torque 服务在 2 秒内没有返回，程序会放弃本次
 attempt 并进入 no-save 安全清理，不会无限等待或错误地宣告 retry 已就绪。
+最终 `sleep.py` 子进程也有 30 秒总时限；超时会明确报告机器人可能未完全到达
+sleep 位，而不会让采集主进程永久挂住。
 
 键盘监听线程在第二次 `b` 后仍会保持工作，直到整个采集程序退出。因此在回到
 初始位置或准备保存期间，仍可按 `s` 请求“不保存并安全 sleep”。在

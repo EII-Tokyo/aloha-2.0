@@ -360,14 +360,14 @@ authorization.
 - Modify: `tests/test_safe_stop.py`
 - Modify: `README.md`
 
-- [ ] **Step 1: Write failing service-timeout tests**
+- [x] **Step 1: Write failing service-timeout tests**
 
 Test a fake unfinished future through the wished-for bounded service API.
 Assert that the node receives the exact timeout, the future is cancelled, and
 `InterbotixServiceTimeout` names the operation. Test a completed exceptional
 future separately.
 
-- [ ] **Step 2: Run timeout tests and verify RED**
+- [x] **Step 2: Run timeout tests and verify RED**
 
 Run:
 
@@ -377,39 +377,41 @@ python3 -m pytest -q tests/test_interbotix_service.py
 
 Expected: collection fails because `aloha.interbotix_service` does not exist.
 
-- [ ] **Step 3: Implement the minimal bounded service API**
+- [x] **Step 3: Implement the minimal bounded service API**
 
 Build `OperatingModes` and `TorqueEnable` requests directly, wait through the
 robot node with a finite timeout, cancel unfinished futures, propagate service
 exceptions, and provide bounded `torque_on`/`torque_off` helpers.
 
-- [ ] **Step 4: Write and run failing return-preparation tests**
+- [x] **Step 4: Write and run failing return-preparation tests**
 
 Add a pure `prepare_return_modes()` orchestration test. A timeout from the first
 leader mode call must propagate and must prevent torque, follower preparation,
 and motion setup. Run the focused test and confirm it fails before production
 implementation.
 
-- [ ] **Step 5: Implement fail-closed return preparation**
+- [x] **Step 5: Implement fail-closed return preparation**
 
 Move leader/follower mode preparation behind injected bounded operations.
 Replace the current catch-and-continue loops in `_return_to_start_position()`.
 Pass bounded mode and torque helpers to retry teleoperation restoration. Any
 failure must return `False`, force no-save, and avoid starting a motion worker.
+Use the same bounded wrappers in accepted-save and final pre-sleep preparation,
+and give the external `sleep.py` subprocess a 30-second total timeout.
 
-- [ ] **Step 6: Write and run failing diagnostic policy tests**
+- [x] **Step 6: Write and run failing diagnostic policy tests**
 
 Assert that leader diagnostics omit unsupported current registers, follower
 diagnostics retain them, timed-out register futures are cancelled, and CLI
 source defaults diagnostics to off at a lower opt-in rate.
 
-- [ ] **Step 7: Implement the diagnostic policy**
+- [x] **Step 7: Implement the diagnostic policy**
 
 Add a role-aware register selector, cancel unfinished register futures, change
 `--motor6-diagnostics` to opt-in with a conservative default rate, and document
 the flag for intentional troubleshooting runs.
 
-- [ ] **Step 8: Verify focused and full suites**
+- [x] **Step 8: Verify focused and full suites**
 
 Run:
 
@@ -429,7 +431,7 @@ git diff --check
 
 Expected: every command exits zero, with no recorder process started.
 
-- [ ] **Step 9: Commit locally and prepare hardware retest**
+- [x] **Step 9: Commit locally and prepare hardware retest**
 
 Commit on `hxz` without pushing or merging. Confirm bringup remains healthy,
 then provide the exact `--start-trigger b` command. Do not start the recorder or

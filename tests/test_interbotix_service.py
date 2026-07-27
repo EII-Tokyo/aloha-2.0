@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from aloha.interbotix_service import (
     InterbotixServiceError,
     InterbotixServiceTimeout,
+    set_gravity_compensation_with_timeout,
     set_operating_modes_with_timeout,
     torque_enable_with_timeout,
     wait_for_service_future,
@@ -29,6 +30,11 @@ class RecordingNode:
         self.calls.append((future, timeout_sec))
 
 
+class RaisingNode:
+    def wait_until_future_complete(self, future, timeout_sec=None):
+        raise RuntimeError("ROS context is not valid")
+
+
 class CompletedFuture:
     def __init__(self, *, result=None, exception=None):
         self._result = result
@@ -45,13 +51,18 @@ class CompletedFuture:
 
 
 class RecordingClient:
-    def __init__(self, future):
+    def __init__(self, future, *, available=True):
         self.future = future
+        self.available = available
         self.requests = []
 
     def call_async(self, request):
         self.requests.append(request)
         return self.future
+
+    def wait_for_service(self, timeout_sec=None):
+        self.wait_timeout = timeout_sec
+        return self.available
 
 
 class FakeCore:
@@ -70,6 +81,43 @@ class FakeRobot:
         self.core = FakeCore(future)
 
 
+class GravityNode(RecordingNode):
+    def __init__(self, future, *, available=True, wait_exception=None):
+        super().__init__()
+        self.client = RecordingClient(future, available=available)
+        self.created = []
+        self.destroyed = []
+        self.wait_exception = wait_exception
+
+    def create_client(self, service_type, service_name):
+        self.created.append((service_type, service_name))
+        return self.client
+
+    def destroy_client(self, client):
+        self.destroyed.append(client)
+
+    def wait_until_future_complete(self, future, timeout_sec=None):
+        if self.wait_exception is not None:
+            raise self.wait_exception
+        super().wait_until_future_complete(future, timeout_sec=timeout_sec)
+
+
+class GravityCore:
+    robot_name = "leader_left"
+    ns = "/leader_left"
+
+    def __init__(self, future, **node_kwargs):
+        self.node = GravityNode(future, **node_kwargs)
+
+    def get_node(self):
+        return self.node
+
+
+class GravityRobot:
+    def __init__(self, future, **node_kwargs):
+        self.core = GravityCore(future, **node_kwargs)
+
+
 def test_unfinished_service_future_is_cancelled_and_times_out():
     node = RecordingNode()
     future = PendingFuture()
@@ -86,6 +134,20 @@ def test_unfinished_service_future_is_cancelled_and_times_out():
         )
 
     assert node.calls == [(future, 0.25)]
+    assert future.cancelled
+
+
+def test_native_wait_exception_cancels_pending_future_before_propagating():
+    future = PendingFuture()
+
+    with pytest.raises(RuntimeError, match="ROS context is not valid"):
+        wait_for_service_future(
+            RaisingNode(),
+            future,
+            timeout_sec=0.25,
+            operation="leader_left arm operating mode",
+        )
+
     assert future.cancelled
 
 
@@ -140,3 +202,73 @@ def test_bounded_operating_mode_and_torque_calls_build_expected_requests():
         torque_request.enable,
     ) == ("single", "gripper", True)
     assert robot.core.node.calls == [(future, 0.5), (future, 0.5)]
+
+
+def test_gravity_compensation_service_availability_and_future_are_bounded():
+    response = object()
+    future = CompletedFuture(result=response)
+    robot = GravityRobot(future)
+    service_type = object()
+
+    assert set_gravity_compensation_with_timeout(
+        robot,
+        False,
+        timeout_sec=0.5,
+        service_type=service_type,
+        request_factory=SimpleNamespace,
+    ) is response
+
+    node = robot.core.node
+    assert node.created == [
+        (service_type, "/leader_left/gravity_compensation_enable")
+    ]
+    assert node.client.wait_timeout == 0.5
+    assert node.client.requests[0].data is False
+    assert node.calls == [(future, 0.5)]
+    assert node.destroyed == [node.client]
+
+
+def test_gravity_compensation_client_is_destroyed_when_service_is_unavailable():
+    robot = GravityRobot(CompletedFuture(result=object()), available=False)
+
+    with pytest.raises(InterbotixServiceTimeout, match="service unavailable"):
+        set_gravity_compensation_with_timeout(
+            robot,
+            True,
+            timeout_sec=0.5,
+            service_type=object(),
+            request_factory=SimpleNamespace,
+        )
+
+    assert robot.core.node.destroyed == [robot.core.node.client]
+
+
+@pytest.mark.parametrize(
+    "future,node_kwargs,expected_exception",
+    [
+        (PendingFuture(), {}, InterbotixServiceTimeout),
+        (
+            PendingFuture(),
+            {"wait_exception": RuntimeError("ROS context is not valid")},
+            RuntimeError,
+        ),
+    ],
+)
+def test_gravity_compensation_client_is_destroyed_when_future_wait_fails(
+    future,
+    node_kwargs,
+    expected_exception,
+):
+    robot = GravityRobot(future, **node_kwargs)
+
+    with pytest.raises(expected_exception):
+        set_gravity_compensation_with_timeout(
+            robot,
+            True,
+            timeout_sec=0.5,
+            service_type=object(),
+            request_factory=SimpleNamespace,
+        )
+
+    assert future.cancelled
+    assert robot.core.node.destroyed == [robot.core.node.client]

@@ -22,7 +22,12 @@ def wait_for_service_future(
     operation: str,
 ) -> Any:
     """Wait for a service future without permitting an infinite hardware stall."""
-    node.wait_until_future_complete(future, timeout_sec=timeout_sec)
+    try:
+        node.wait_until_future_complete(future, timeout_sec=timeout_sec)
+    except BaseException:
+        if not future.done():
+            future.cancel()
+        raise
     if not future.done():
         future.cancel()
         raise InterbotixServiceTimeout(
@@ -96,3 +101,37 @@ def torque_enable_with_timeout(
         timeout_sec=timeout_sec,
         operation=f"{robot.core.robot_name} {name} torque",
     )
+
+
+def set_gravity_compensation_with_timeout(
+    robot: Any,
+    enabled: bool,
+    *,
+    timeout_sec: float,
+    service_type: Any = None,
+    request_factory: Callable[..., Any] | None = None,
+) -> Any:
+    """Enable or disable gravity compensation without unbounded service waits."""
+    if service_type is None or request_factory is None:
+        from std_srvs.srv import SetBool
+
+        service_type = SetBool
+        request_factory = SetBool.Request
+    node = robot.core.get_node()
+    service_name = f"{robot.core.ns}/gravity_compensation_enable"
+    client = node.create_client(service_type, service_name)
+    try:
+        if not client.wait_for_service(timeout_sec=timeout_sec):
+            raise InterbotixServiceTimeout(
+                f"{robot.core.robot_name} gravity compensation service "
+                f"unavailable after {timeout_sec:.2f}s"
+            )
+        future = client.call_async(request_factory(data=enabled))
+        return wait_for_service_future(
+            node,
+            future,
+            timeout_sec=timeout_sec,
+            operation=f"{robot.core.robot_name} gravity compensation",
+        )
+    finally:
+        node.destroy_client(client)

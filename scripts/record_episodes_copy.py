@@ -50,6 +50,7 @@ from aloha.episode_attempt import (
     wait_for_diagnostic_interval,
 )
 from aloha.interbotix_service import (
+    set_gravity_compensation_with_timeout,
     set_operating_modes_with_timeout,
     torque_enable_with_timeout,
 )
@@ -174,6 +175,7 @@ _COMMAND_COORDINATOR = None
 _KEY_ROUTER = None
 _COMMAND_LOCK = threading.RLock()
 INTERBOTIX_RETURN_SERVICE_TIMEOUT_SEC = 2.0
+SLEEP_COMMAND_TIMEOUT_SEC = 30.0
 ARM_JOINT_NAMES = [
     "waist",
     "shoulder",
@@ -230,6 +232,22 @@ def _torque_on_bounded(bot) -> None:
 def _torque_off_bounded(bot) -> None:
     _torque_enable_bounded(bot, "group", "arm", False)
     _torque_enable_bounded(bot, "single", "gripper", False)
+
+
+def _set_gravity_compensation_bounded(bot, enabled: bool) -> None:
+    set_gravity_compensation_with_timeout(
+        bot,
+        enabled,
+        timeout_sec=INTERBOTIX_RETURN_SERVICE_TIMEOUT_SEC,
+    )
+
+
+def _enable_gravity_compensation_bounded(bot) -> None:
+    _set_gravity_compensation_bounded(bot, True)
+
+
+def _disable_gravity_compensation_bounded(bot) -> None:
+    _set_gravity_compensation_bounded(bot, False)
 
 
 def _set_follower_arm_mode_bounded(
@@ -511,8 +529,18 @@ def _run_sleep_pose():
         # 这些参数可由你的 sleep.py 选择性支持；支持则更稳
         cmd += ["--all", "--skip-gravity-compensation", "--fast-sleep"]
         print(f"[sleep] 执行 sleep 命令: {' '.join(cmd)}")
-        subprocess.run(cmd, check=True)
+        subprocess.run(
+            cmd,
+            check=True,
+            timeout=SLEEP_COMMAND_TIMEOUT_SEC,
+        )
         print("[sleep] sleep 命令执行完成")
+    except subprocess.TimeoutExpired:
+        print(
+            "[sleep] sleep 命令超过 "
+            f"{SLEEP_COMMAND_TIMEOUT_SEC:.0f} 秒，子进程已终止；"
+            "机器人可能未完全到达 sleep 位。"
+        )
     except Exception as ee:
         print(f"[sleep] 执行 sleep 失败：{ee}")
 
@@ -1048,7 +1076,7 @@ def opening_ceremony(
         torque_enable=_torque_enable_bounded,
         torque_on=_torque_on_bounded,
         torque_off=_torque_off_bounded,
-        enable_gravity_compensation=enable_gravity_compensation,
+        enable_gravity_compensation=_enable_gravity_compensation_bounded,
     )
 
     print("Started!")
@@ -1143,8 +1171,8 @@ def capture_one_episode(
     gravity_compensation: bool = False,
     config: Dict = None,
     continuous_roll_joints: bool = False,
-    motor6_diagnostics: bool = True,
-    motor6_diagnostics_rate_hz: float = 2.0,
+    motor6_diagnostics: bool = False,
+    motor6_diagnostics_rate_hz: float = 0.5,
 ) -> str:
     """
     采集一条 episode。返回值：
@@ -1445,7 +1473,7 @@ def capture_one_episode(
                         torque_enable=_torque_enable_bounded,
                         torque_on=_torque_on_bounded,
                         torque_off=_torque_off_bounded,
-                        enable_gravity_compensation=enable_gravity_compensation,
+                        enable_gravity_compensation=_enable_gravity_compensation_bounded,
                     )
                 except Exception as exc:
                     print(f"[{label}] 恢复 teleop 模式失败，将安全退出: {exc}")
@@ -1528,20 +1556,21 @@ def capture_one_episode(
         for name, robot in leaders.items():
             try:
                 if gravity_compensation:
-                    disable_gravity_compensation(robot)
+                    _disable_gravity_compensation_bounded(robot)
                     time.sleep(0.1)
-                try:
-                    robot.core.robot_set_operating_modes("group", "arm", "position")
-                except Exception as e:
-                    print(f"[leader:{name}] set arm->position failed: {e}")
-                try:
-                    robot.core.robot_set_operating_modes("single", "gripper", "position")
-                except Exception as e:
-                    print(f"[leader:{name}] set gripper->position failed: {e}")
-                try:
-                    torque_on(robot)
-                except Exception as e:
-                    print(f"[leader:{name}] torque_on failed: {e}")
+                _set_operating_modes_bounded(
+                    robot,
+                    "group",
+                    "arm",
+                    "position",
+                )
+                _set_operating_modes_bounded(
+                    robot,
+                    "single",
+                    "gripper",
+                    "position",
+                )
+                _torque_on_bounded(robot)
             except Exception as e:
                 print(f"[leader:{name}] pre-sleep prepare error: {e}")
 
@@ -1552,7 +1581,12 @@ def capture_one_episode(
         else:
             for name, bot in follower_bots.items():
                 try:
-                    bot.core.robot_set_operating_modes("single", "gripper", "position")
+                    _set_operating_modes_bounded(
+                        bot,
+                        "single",
+                        "gripper",
+                        "position",
+                    )
                 except Exception as e:
                     print(f"[follower:{name}] set gripper->position failed: {e}")
             try:
@@ -2010,8 +2044,8 @@ def main(args: Dict[str, any]) -> None:
     print(f"  - random_start_positions={_ENABLE_RANDOM_START_POSITIONS}")
     print(f"  - save_return_to_start_data_on_b={_SAVE_RETURN_TO_START_DATA_ON_B}")
     print(f"  - continuous_roll_joints={continuous_roll_joints}")
-    print(f"  - motor6_diagnostics={bool(args.get('motor6_diagnostics', True))}")
-    print(f"  - motor6_diagnostics_rate_hz={float(args.get('motor6_diagnostics_rate_hz', 2.0))}")
+    print(f"  - motor6_diagnostics={bool(args.get('motor6_diagnostics', False))}")
+    print(f"  - motor6_diagnostics_rate_hz={float(args.get('motor6_diagnostics_rate_hz', 0.5))}")
     print(f"  - follower_gripper_current_limits={_FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES}")
     print(f"  - dataset_dir={dataset_dir}")
     print(f"  - episode_idx={episode_idx}")
@@ -2047,8 +2081,8 @@ def main(args: Dict[str, any]) -> None:
                     gravity_compensation=gravity_compensation,
                     config=config,
                     continuous_roll_joints=continuous_roll_joints,
-                    motor6_diagnostics=bool(args.get("motor6_diagnostics", True)),
-                    motor6_diagnostics_rate_hz=float(args.get("motor6_diagnostics_rate_hz", 2.0)),
+                    motor6_diagnostics=bool(args.get("motor6_diagnostics", False)),
+                    motor6_diagnostics_rate_hz=float(args.get("motor6_diagnostics_rate_hz", 0.5)),
                 )
                 if status == "OK":
                     break
