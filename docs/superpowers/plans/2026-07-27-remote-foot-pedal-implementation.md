@@ -6,7 +6,7 @@
 
 **Architecture:** Machine 101 reads one enrolled evdev device, filters and debounces `KEY_B`, and writes newline-framed commands to a supervised persistent SSH process. On machine 103, the fixed SSH command enters `aloha2-collect`; a local client forwards commands to a mode-0600 Unix socket owned by `record_episodes_copy.py`, whose local and remote inputs share one locked state controller.
 
-**Tech Stack:** Python 3, standard-library Unix sockets/threading/subprocess, python-evdev, OpenSSH, Docker, systemd, udev, pytest 6.2.5 in `aloha2-collect`.
+**Tech Stack:** Python 3, standard-library Unix sockets/threading/subprocess, python-evdev, OpenSSH, Docker, systemd, udev, python3 -m pytest 6.2.5 in `aloha2-collect`.
 
 ---
 
@@ -59,7 +59,7 @@ Run:
 
 ```bash
 docker exec aloha2-collect sh -lc \
-  'cd /root/interbotix_ws/src/aloha && pytest -q tests/test_remote_trigger.py'
+  'cd /root/interbotix_ws/src/aloha && python3 -m pytest -q tests/test_remote_trigger.py'
 ```
 
 Expected: collection fails because `aloha.remote_trigger` does not exist.
@@ -146,7 +146,7 @@ Run:
 
 ```bash
 docker exec aloha2-collect sh -lc \
-  'cd /root/interbotix_ws/src/aloha && pytest -q tests/test_record_trigger.py'
+  'cd /root/interbotix_ws/src/aloha && python3 -m pytest -q tests/test_record_trigger.py'
 ```
 
 Expected: collection fails because `aloha.record_trigger` does not exist.
@@ -183,7 +183,7 @@ Run:
 
 ```bash
 docker exec aloha2-collect sh -lc \
-  'cd /root/interbotix_ws/src/aloha && pytest -q \
+  'cd /root/interbotix_ws/src/aloha && python3 -m pytest -q \
    tests/test_record_trigger.py scripts/test_record_jpeg_pipeline.py'
 ```
 
@@ -235,7 +235,7 @@ Run:
 
 ```bash
 docker exec aloha2-collect sh -lc \
-  'cd /root/interbotix_ws/src/aloha && pytest -q tests/test_foot_pedal_relay.py'
+  'cd /root/interbotix_ws/src/aloha && python3 -m pytest -q tests/test_foot_pedal_relay.py'
 ```
 
 Expected: collection fails because `aloha.foot_pedal_relay` does not exist.
@@ -280,7 +280,7 @@ Run:
 
 ```bash
 docker exec aloha2-collect sh -lc \
-  'cd /root/interbotix_ws/src/aloha && pytest -q \
+  'cd /root/interbotix_ws/src/aloha && python3 -m pytest -q \
    tests/test_foot_pedal_relay.py tests/test_remote_trigger.py'
 python3 -m py_compile aloha/foot_pedal_relay.py \
   scripts/foot_pedal_relay.py scripts/send_record_trigger.py
@@ -333,7 +333,7 @@ Run:
 
 ```bash
 docker exec aloha2-collect sh -lc \
-  'cd /root/interbotix_ws/src/aloha && pytest -q tests/test_remote_pedal_artifacts.py'
+  'cd /root/interbotix_ws/src/aloha && python3 -m pytest -q tests/test_remote_pedal_artifacts.py'
 ```
 
 Expected: tests fail because deployment artifacts do not exist.
@@ -354,7 +354,7 @@ Run:
 bash -n scripts/install_foot_pedal_relay.sh
 systemd-analyze verify deploy/foot_pedal/aloha-foot-pedal.service
 docker exec aloha2-collect sh -lc \
-  'cd /root/interbotix_ws/src/aloha && pytest -q tests/test_remote_pedal_artifacts.py'
+  'cd /root/interbotix_ws/src/aloha && python3 -m pytest -q tests/test_remote_pedal_artifacts.py'
 ```
 
 Expected: shell syntax, systemd verification, and all artifact tests pass.
@@ -386,7 +386,7 @@ Run:
 
 ```bash
 docker exec aloha2-collect sh -lc \
-  'cd /root/interbotix_ws/src/aloha && pytest -q \
+  'cd /root/interbotix_ws/src/aloha && python3 -m pytest -q \
    tests/test_remote_trigger.py tests/test_record_trigger.py \
    tests/test_foot_pedal_relay.py tests/test_remote_pedal_artifacts.py \
    scripts/test_record_jpeg_pipeline.py'
