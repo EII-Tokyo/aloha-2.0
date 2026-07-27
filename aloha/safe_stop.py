@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-import _thread
+import os
+import signal
 import threading
 from typing import Callable
+
+
+def send_sigint_to_process() -> None:
+    """Wake the main thread with a real signal, including during blocking waits."""
+    os.kill(os.getpid(), signal.SIGINT)
 
 
 class SafeStopController:
@@ -15,7 +21,7 @@ class SafeStopController:
         stop_no_save: threading.Event,
         skip_sleep: threading.Event,
         *,
-        interrupt_main: Callable[[], None] = _thread.interrupt_main,
+        interrupt_main: Callable[[], None] = send_sigint_to_process,
         logger: Callable[[str], None] = print,
     ) -> None:
         self._stop_no_save = stop_no_save

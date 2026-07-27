@@ -5,7 +5,7 @@ Teleop main (leader sleep fix + 's'/'r' hotkeys) — FULL MODIFIED VERSION
 - Adds hotkeys:
   * Ctrl+C -> stop WITHOUT saving, DO sleep (original behavior)
   * 'm'    -> stop WITH    saving, DO sleep (original behavior)
-  * 's'    -> stop WITHOUT saving, SKIP sleep
+  * 's'    -> stop WITHOUT saving, DO sleep, and safely unwind blocked waits
   * 'r'    -> stop WITH    saving, SKIP sleep
 
 Key ideas:

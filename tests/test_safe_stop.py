@@ -1,3 +1,6 @@
+import subprocess
+import sys
+import textwrap
 import threading
 from pathlib import Path
 
@@ -83,3 +86,39 @@ def test_recorder_routes_s_and_sigint_through_safe_stop_controller():
     assert "STOP_AND_SAVE_EVENT.set()" in r_branch
     assert "except KeyboardInterrupt:" in source
     assert "[shutdown] 安全停止完成" in source
+
+
+def test_s_interrupts_a_blocked_main_thread_in_a_real_process():
+    program = textwrap.dedent(
+        """
+        import signal
+        import threading
+        import time
+
+        from aloha.safe_stop import SafeStopController
+
+        stop = threading.Event()
+        skip = threading.Event()
+        skip.set()
+        controller = SafeStopController(stop, skip)
+        signal.signal(signal.SIGINT, lambda signum, frame: controller.handle_sigint())
+        threading.Timer(0.05, controller.request_from_s).start()
+        try:
+            while True:
+                time.sleep(10)
+        except KeyboardInterrupt:
+            print(f"stopped={stop.is_set()} skip={skip.is_set()}")
+        """
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        timeout=2.0,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "stopped=True skip=False" in result.stdout
