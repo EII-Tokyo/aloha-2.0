@@ -1,7 +1,31 @@
 from enum import Enum
+from typing import (
+    Any,
+    Callable,
+    ContextManager,
+    TypeVar,
+)
+
+
+RuntimeT = TypeVar("RuntimeT")
+IndexT = TypeVar("IndexT")
+Logger = Callable[[str], Any]
+
+
+def _best_effort_log(logger: Logger, message: str) -> None:
+    try:
+        logger(message)
+    except BaseException:
+        pass
 
 
 class SessionOutcome(Enum):
+    """Terminal or continuation decision for a continuous recording session.
+
+    ``CONTINUE_NEXT_EPISODE`` intentionally requires sleep so a later failure
+    during successor allocation still takes the fail-safe cleanup path.
+    """
+
     CONTINUE_NEXT_EPISODE = "continue_next_episode"
     EXIT_SAVE_AND_SLEEP = "exit_save_and_sleep"
     EXIT_DISCARD_AND_SLEEP = "exit_discard_and_sleep"
@@ -9,20 +33,22 @@ class SessionOutcome(Enum):
     EXIT_FAILURE_AND_SLEEP = "exit_failure_and_sleep"
 
     @property
-    def requires_sleep(self):
+    def requires_sleep(self) -> bool:
         return self is not SessionOutcome.EXIT_SAVE_WITHOUT_SLEEP
 
 
 class EpisodeFinalizer:
+    """Atomically arbitrate stop flags and validated-episode callbacks."""
+
     def __init__(
         self,
-        lock,
-        stop_no_save,
-        stop_and_save,
-        skip_sleep,
-        complete_save,
-        logger=print,
-    ):
+        lock: ContextManager[Any],
+        stop_no_save: Any,
+        stop_and_save: Any,
+        skip_sleep: Any,
+        complete_save: Callable[[], bool],
+        logger: Logger = print,
+    ) -> None:
         self._lock = lock
         self._stop_no_save = stop_no_save
         self._stop_and_save = stop_and_save
@@ -30,17 +56,47 @@ class EpisodeFinalizer:
         self._complete_save = complete_save
         self._logger = logger
 
-    def finalize_validated(self, publish, discard):
+    def _log(self, message: str) -> None:
+        _best_effort_log(self._logger, message)
+
+    def _discard_best_effort(self, discard: Callable[[], Any]) -> bool:
+        try:
+            discard()
+        except BaseException as exc:
+            self._log(f"Episode discard failed: {exc!r}")
+            return False
+        return True
+
+    def _publish_or_discard(
+        self,
+        publish: Callable[[], Any],
+        discard: Callable[[], Any],
+    ) -> bool:
+        try:
+            publish()
+        except BaseException as exc:
+            self._log(f"Episode publication failed: {exc!r}")
+            self._discard_best_effort(discard)
+            return False
+        return True
+
+    def finalize_validated(
+        self,
+        publish: Callable[[], Any],
+        discard: Callable[[], Any],
+    ) -> SessionOutcome:
+        """Finalize one validated episode while holding the shared lock."""
+
         with self._lock:
             if self._stop_no_save.is_set():
-                discard()
-                return SessionOutcome.EXIT_DISCARD_AND_SLEEP
+                return (
+                    SessionOutcome.EXIT_DISCARD_AND_SLEEP
+                    if self._discard_best_effort(discard)
+                    else SessionOutcome.EXIT_FAILURE_AND_SLEEP
+                )
 
             if self._stop_and_save.is_set():
-                try:
-                    publish()
-                except BaseException as exc:
-                    self._logger(f"Episode publication failed: {exc!r}")
+                if not self._publish_or_discard(publish, discard):
                     return SessionOutcome.EXIT_FAILURE_AND_SLEEP
                 return (
                     SessionOutcome.EXIT_SAVE_WITHOUT_SLEEP
@@ -48,35 +104,65 @@ class EpisodeFinalizer:
                     else SessionOutcome.EXIT_SAVE_AND_SLEEP
                 )
 
+            if not self._publish_or_discard(publish, discard):
+                return SessionOutcome.EXIT_FAILURE_AND_SLEEP
+
             try:
-                publish()
                 completed = self._complete_save()
             except BaseException as exc:
-                self._logger(f"Episode finalization failed: {exc!r}")
+                self._log(f"Episode trigger completion failed: {exc!r}")
                 return SessionOutcome.EXIT_FAILURE_AND_SLEEP
 
             if not completed:
-                self._logger("Episode finalization failed: complete_save returned False")
+                self._log("Episode finalization failed: complete_save returned False")
                 return SessionOutcome.EXIT_FAILURE_AND_SLEEP
 
             return SessionOutcome.CONTINUE_NEXT_EPISODE
 
 
 def run_continuous_session(
-    create_runtime,
-    capture_episode,
-    next_index,
-    initial_index,
-    final_cleanup,
-):
+    *,
+    create_runtime: Callable[[], RuntimeT],
+    capture_episode: Callable[[RuntimeT, IndexT], SessionOutcome],
+    next_index: Callable[[IndexT], IndexT],
+    initial_index: IndexT,
+    final_cleanup: Callable[[RuntimeT, bool], Any],
+    logger: Logger = print,
+) -> SessionOutcome:
+    """Run episode captures inside one runtime and clean it up exactly once.
+
+    ``create_runtime`` runs before cleanup ownership begins. If it raises, the
+    factory must roll back any partial creation itself and ``final_cleanup`` is
+    not called.
+    """
+
     runtime = create_runtime()
     index = initial_index
-    outcome = SessionOutcome.EXIT_FAILURE_AND_SLEEP
+    sleep_required = True
+    active_session_failure = False
     try:
         while True:
             outcome = capture_episode(runtime, index)
+            if not isinstance(outcome, SessionOutcome):
+                raise TypeError(
+                    "capture_episode returned invalid outcome "
+                    f"{outcome!r} of type {type(outcome).__name__}; "
+                    "expected SessionOutcome"
+                )
             if outcome is not SessionOutcome.CONTINUE_NEXT_EPISODE:
+                sleep_required = outcome.requires_sleep
                 return outcome
             index = next_index(index)
+    except BaseException:
+        active_session_failure = True
+        raise
     finally:
-        final_cleanup(runtime, outcome.requires_sleep)
+        try:
+            final_cleanup(runtime, sleep_required)
+        except BaseException as exc:
+            if not active_session_failure:
+                raise
+            _best_effort_log(
+                logger,
+                f"Final cleanup failed after session error: {exc!r}",
+            )

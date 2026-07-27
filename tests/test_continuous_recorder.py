@@ -9,6 +9,10 @@ from aloha.continuous_recorder import (
 )
 
 
+class DeliberateBaseException(BaseException):
+    pass
+
+
 class FinalizerHarness:
     def __init__(
         self,
@@ -137,9 +141,96 @@ def test_publish_exception_is_logged_and_fails_closed(stop_and_save):
     )
 
     assert result is SessionOutcome.EXIT_FAILURE_AND_SLEEP
-    assert harness.calls == ["publish"]
+    assert harness.calls == ["publish", "discard"]
     assert len(harness.logs) == 1
     assert "publication broke" in harness.logs[0]
+
+
+def test_publish_base_exception_discards_best_effort_and_fails_closed():
+    harness = FinalizerHarness()
+
+    def failing_publish():
+        harness._record_locked_call("publish")
+        raise DeliberateBaseException("fatal publication")
+
+    result = harness.finalizer.finalize_validated(
+        publish=failing_publish,
+        discard=harness.discard,
+    )
+
+    assert result is SessionOutcome.EXIT_FAILURE_AND_SLEEP
+    assert harness.calls == ["publish", "discard"]
+    assert len(harness.logs) == 1
+    assert "fatal publication" in harness.logs[0]
+
+
+def test_publish_and_recovery_discard_failures_are_logged_separately():
+    harness = FinalizerHarness()
+
+    def failing_publish():
+        harness._record_locked_call("publish")
+        raise DeliberateBaseException("fatal publication")
+
+    def failing_discard():
+        harness._record_locked_call("discard")
+        raise DeliberateBaseException("fatal discard")
+
+    result = harness.finalizer.finalize_validated(
+        publish=failing_publish,
+        discard=failing_discard,
+    )
+
+    assert result is SessionOutcome.EXIT_FAILURE_AND_SLEEP
+    assert harness.calls == ["publish", "discard"]
+    assert len(harness.logs) == 2
+    assert "fatal publication" in harness.logs[0]
+    assert "fatal discard" in harness.logs[1]
+
+
+def test_direct_s_discard_base_exception_is_logged_and_fails_closed():
+    harness = FinalizerHarness(stop_no_save=True)
+
+    def failing_discard():
+        harness._record_locked_call("discard")
+        raise DeliberateBaseException("fatal direct discard")
+
+    result = harness.finalizer.finalize_validated(
+        publish=harness.publish,
+        discard=failing_discard,
+    )
+
+    assert result is SessionOutcome.EXIT_FAILURE_AND_SLEEP
+    assert harness.calls == ["discard"]
+    assert len(harness.logs) == 1
+    assert "fatal direct discard" in harness.logs[0]
+
+
+def test_logger_base_exception_does_not_escape_failure_boundary():
+    harness = FinalizerHarness()
+
+    def failing_publish():
+        harness._record_locked_call("publish")
+        raise DeliberateBaseException("fatal publication")
+
+    def failing_logger(_message):
+        raise DeliberateBaseException("logger broke")
+
+    harness.finalizer = EpisodeFinalizer(
+        lock=harness.lock,
+        stop_no_save=harness.stop_no_save,
+        stop_and_save=harness.stop_and_save,
+        skip_sleep=harness.skip_sleep,
+        complete_save=harness.complete_save,
+        logger=failing_logger,
+    )
+
+    result = harness.finalizer.finalize_validated(
+        publish=failing_publish,
+        discard=harness.discard,
+    )
+
+    assert result is SessionOutcome.EXIT_FAILURE_AND_SLEEP
+    assert harness.calls == ["publish", "discard"]
 
 
 def test_complete_save_false_is_logged_and_fails_closed():
@@ -156,12 +247,12 @@ def test_complete_save_false_is_logged_and_fails_closed():
     assert "complete_save" in harness.logs[0]
 
 
-def test_complete_save_exception_is_logged_and_fails_closed():
+def test_complete_save_base_exception_is_logged_without_discarding_publication():
     harness = FinalizerHarness()
 
     def failing_complete_save():
         harness._record_locked_call("complete_save")
-        raise RuntimeError("trigger completion broke")
+        raise DeliberateBaseException("trigger completion broke")
 
     harness.finalizer = EpisodeFinalizer(
         lock=harness.lock,
@@ -181,6 +272,75 @@ def test_complete_save_exception_is_logged_and_fails_closed():
     assert harness.calls == ["publish", "complete_save"]
     assert len(harness.logs) == 1
     assert "trigger completion broke" in harness.logs[0]
+
+
+def test_stop_mutation_waits_for_atomic_normal_finalization_then_s_wins():
+    lock = threading.RLock()
+    stop_no_save = threading.Event()
+    stop_and_save = threading.Event()
+    skip_sleep = threading.Event()
+    publish_started = threading.Event()
+    mutation_attempted = threading.Event()
+    allow_publish_to_finish = threading.Event()
+    mutation_acquired = threading.Event()
+    calls = []
+    result = []
+
+    def publish():
+        calls.append("publish")
+        publish_started.set()
+        assert allow_publish_to_finish.wait(timeout=1)
+
+    def complete_save():
+        calls.append("complete_save")
+        assert mutation_attempted.is_set()
+        assert not mutation_acquired.is_set()
+        return True
+
+    def discard():
+        calls.append("discard")
+
+    finalizer = EpisodeFinalizer(
+        lock=lock,
+        stop_no_save=stop_no_save,
+        stop_and_save=stop_and_save,
+        skip_sleep=skip_sleep,
+        complete_save=complete_save,
+    )
+
+    def finalize():
+        result.append(
+            finalizer.finalize_validated(publish=publish, discard=discard)
+        )
+
+    def request_both_stops():
+        assert publish_started.wait(timeout=1)
+        mutation_attempted.set()
+        with lock:
+            mutation_acquired.set()
+            stop_and_save.set()
+            stop_no_save.set()
+
+    finalizer_thread = threading.Thread(target=finalize)
+    mutator_thread = threading.Thread(target=request_both_stops)
+    finalizer_thread.start()
+    mutator_thread.start()
+    assert mutation_attempted.wait(timeout=1)
+    allow_publish_to_finish.set()
+    finalizer_thread.join(timeout=1)
+    mutator_thread.join(timeout=1)
+
+    assert not finalizer_thread.is_alive()
+    assert not mutator_thread.is_alive()
+    assert result == [SessionOutcome.CONTINUE_NEXT_EPISODE]
+    assert mutation_acquired.is_set()
+    assert calls == ["publish", "complete_save"]
+
+    assert finalizer.finalize_validated(
+        publish=publish,
+        discard=discard,
+    ) is SessionOutcome.EXIT_DISCARD_AND_SLEEP
+    assert calls == ["publish", "complete_save", "discard"]
 
 
 def test_two_episodes_share_one_runtime_and_cleanup_once():
@@ -240,6 +400,69 @@ def test_r_cleans_up_once_without_sleep():
     ]
 
 
+def test_invalid_capture_result_cleans_up_once_with_sleep_and_raises_type_error():
+    calls = []
+    runtime = object()
+    invalid_outcome = {"outcome": "continue"}
+
+    with pytest.raises(
+        TypeError,
+        match=r"capture_episode returned .*dict.*SessionOutcome",
+    ):
+        run_continuous_session(
+            create_runtime=lambda: runtime,
+            capture_episode=lambda seen_runtime, index: invalid_outcome,
+            next_index=lambda index: pytest.fail("next_index must not run"),
+            initial_index=4,
+            final_cleanup=lambda seen_runtime, sleep: calls.append(
+                ("cleanup", seen_runtime, sleep)
+            ),
+        )
+
+    assert calls == [("cleanup", runtime, True)]
+
+
+def test_create_runtime_failure_propagates_without_final_cleanup():
+    calls = []
+
+    def create_runtime():
+        calls.append("startup")
+        raise RuntimeError("startup factory rolled back")
+
+    with pytest.raises(RuntimeError, match="startup factory rolled back"):
+        run_continuous_session(
+            create_runtime=create_runtime,
+            capture_episode=lambda runtime, index: pytest.fail(
+                "capture_episode must not run"
+            ),
+            next_index=lambda index: pytest.fail("next_index must not run"),
+            initial_index=0,
+            final_cleanup=lambda runtime, sleep: calls.append("cleanup"),
+        )
+
+    assert calls == ["startup"]
+
+
+def test_cleanup_failure_after_terminal_outcome_propagates():
+    runtime = object()
+
+    def failing_cleanup(seen_runtime, sleep):
+        assert seen_runtime is runtime
+        assert sleep is True
+        raise RuntimeError("cleanup broke")
+
+    with pytest.raises(RuntimeError, match="cleanup broke"):
+        run_continuous_session(
+            create_runtime=lambda: runtime,
+            capture_episode=lambda seen_runtime, index: (
+                SessionOutcome.EXIT_SAVE_AND_SLEEP
+            ),
+            next_index=lambda index: pytest.fail("next_index must not run"),
+            initial_index=0,
+            final_cleanup=failing_cleanup,
+        )
+
+
 @pytest.mark.parametrize("failure_source", ["capture", "next_index"])
 def test_loop_exception_cleans_up_once_with_sleep_then_propagates(failure_source):
     calls = []
@@ -274,3 +497,90 @@ def test_loop_exception_cleans_up_once_with_sleep_then_propagates(failure_source
         expected.append(("next_index", 11))
     expected.append(("cleanup", runtime, True))
     assert calls == expected
+
+
+@pytest.mark.parametrize(
+    "failure_type",
+    [KeyboardInterrupt, SystemExit],
+)
+def test_process_base_exception_cleans_up_with_sleep_then_propagates(failure_type):
+    calls = []
+    runtime = object()
+
+    def capture_episode(seen_runtime, index):
+        calls.append(("capture", seen_runtime, index))
+        raise failure_type()
+
+    with pytest.raises(failure_type):
+        run_continuous_session(
+            create_runtime=lambda: runtime,
+            capture_episode=capture_episode,
+            next_index=lambda index: pytest.fail("next_index must not run"),
+            initial_index=8,
+            final_cleanup=lambda seen_runtime, sleep: calls.append(
+                ("cleanup", seen_runtime, sleep)
+            ),
+        )
+
+    assert calls == [
+        ("capture", runtime, 8),
+        ("cleanup", runtime, True),
+    ]
+
+
+@pytest.mark.parametrize("failure_source", ["capture", "next_index"])
+def test_cleanup_failure_does_not_mask_active_loop_exception(failure_source):
+    logs = []
+    runtime = object()
+
+    def capture_episode(seen_runtime, index):
+        if failure_source == "capture":
+            raise RuntimeError("capture broke")
+        return SessionOutcome.CONTINUE_NEXT_EPISODE
+
+    def next_index(index):
+        raise RuntimeError("index broke")
+
+    def failing_cleanup(seen_runtime, sleep):
+        assert seen_runtime is runtime
+        assert sleep is True
+        raise DeliberateBaseException("cleanup base failure")
+
+    expected_message = (
+        "capture broke" if failure_source == "capture" else "index broke"
+    )
+    with pytest.raises(RuntimeError, match=expected_message):
+        run_continuous_session(
+            create_runtime=lambda: runtime,
+            capture_episode=capture_episode,
+            next_index=next_index,
+            initial_index=2,
+            final_cleanup=failing_cleanup,
+            logger=logs.append,
+        )
+
+    assert len(logs) == 1
+    assert "cleanup base failure" in logs[0]
+
+
+def test_logger_failure_does_not_mask_active_capture_exception():
+    runtime = object()
+
+    def failing_capture(seen_runtime, index):
+        raise RuntimeError("capture remains primary")
+
+    def failing_cleanup(seen_runtime, sleep):
+        raise RuntimeError("cleanup is secondary")
+
+    def failing_logger(_message):
+        raise DeliberateBaseException("logger is tertiary")
+
+    with pytest.raises(RuntimeError, match="capture remains primary"):
+        run_continuous_session(
+            create_runtime=lambda: runtime,
+            capture_episode=failing_capture,
+            next_index=lambda index: index + 1,
+            initial_index=0,
+            final_cleanup=failing_cleanup,
+            logger=failing_logger,
+        )
