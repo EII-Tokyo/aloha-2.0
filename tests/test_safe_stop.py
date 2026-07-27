@@ -143,22 +143,20 @@ def test_recorder_routes_s_and_sigint_through_safe_stop_controller():
     source = RECORDER.read_text(encoding="utf-8")
 
     assert "from aloha.safe_stop import SafeStopController" in source
-    assert "elif ch == 'r':" in source
-
-    s_branch = source.split("elif ch == 's':", 1)[1].split(
-        "elif ch == 'r':",
+    s_handler = source.split("def _handle_s_trigger()", 1)[1].split(
+        "def _handle_r_trigger()",
         1,
     )[0]
-    r_branch = source.split("elif ch == 'r':", 1)[1].split(
-        "elif ch == 'b':",
+    r_handler = source.split("def _handle_r_trigger()", 1)[1].split(
+        "def _handle_ignored_retry_key(",
         1,
     )[0]
 
     assert "_SAFE_STOP_CONTROLLER.handle_sigint()" in source
-    assert "_SAFE_STOP_CONTROLLER.request_from_s()" in s_branch
-    assert "SKIP_SLEEP_EVENT.set()" not in s_branch
-    assert "STOP_NO_SAVE_EVENT.set()" not in s_branch
-    assert "_SAFE_STOP_CONTROLLER.request_save(" in r_branch
+    assert "_SAFE_STOP_CONTROLLER.request_from_s()" in s_handler
+    assert "SKIP_SLEEP_EVENT.set()" not in s_handler
+    assert "STOP_NO_SAVE_EVENT.set()" not in s_handler
+    assert "_SAFE_STOP_CONTROLLER.request_save(" in r_handler
     assert "except KeyboardInterrupt:" in source
     assert "[shutdown] 安全停止完成" in source
     assert "if STOP_NO_SAVE_EVENT.is_set():" in source
@@ -180,16 +178,34 @@ def test_keyboard_listener_stays_alive_until_program_exit():
     assert "run_keyboard_listener(" in listener
     assert "PROGRAM_EXIT_EVENT" in listener
     assert "_handle_keyboard_key" in listener
+    assert "router.handle(ch)" in handler
+    assert "break" not in handler
 
-    branch_boundaries = (
-        ("if ch == 'm':", "elif ch == 's':"),
-        ("elif ch == 's':", "elif ch == 'r':"),
-        ("elif ch == 'r':", "elif ch == 'b':"),
-        ("elif ch == 'b':", "def _keyboard_listener():"),
-    )
-    for start, end in branch_boundaries:
-        branch = source.split(start, 1)[1].split(end, 1)[0]
-        assert "break" not in branch
+
+def test_recorder_wires_discard_retry_event_and_keyboard_d():
+    source = RECORDER.read_text(encoding="utf-8")
+
+    assert "from aloha.keyboard_commands import RecorderKeyRouter" in source
+    assert "DISCARD_AND_RETRY_EVENT = threading.Event()" in source
+    assert "DISCARD_AND_RETRY_EVENT.clear()" in source
+    assert "discard_and_retry=DISCARD_AND_RETRY_EVENT" in source
+    assert "def _handle_d_trigger(source: str)" in source
+
+    d_handler = source.split("def _handle_d_trigger(source: str)", 1)[1].split(
+        "def _handle_remote_trigger(",
+        1,
+    )[0]
+    keyboard_handler = source.split("def _handle_keyboard_key(ch: str)", 1)[1].split(
+        "def _keyboard_listener():",
+        1,
+    )[0]
+
+    assert "controller.handle_d()" in d_handler
+    assert "TriggerResult.DISCARD_STARTED" in d_handler
+    assert "TriggerResult.NOT_RECORDING" in d_handler
+    assert "'d' 放弃当前 attempt" in keyboard_handler
+    assert "router.handle(ch)" in keyboard_handler
+    assert "RecorderKeyRouter(" in source
 
 
 def test_main_stops_and_joins_keyboard_listener_on_program_exit():

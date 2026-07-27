@@ -31,9 +31,14 @@ if str(_REPO_ROOT) not in sys.path:
 import dm_env
 from aloha.real_env import get_action, make_real_env
 from aloha import robot_utils as _robot_utils
+from aloha.keyboard_commands import RecorderKeyRouter
 from aloha.local_pedal import DEFAULT_PEDAL_PATH, FootPedalListener
 from aloha.keyboard_listener import run_keyboard_listener
-from aloha.record_trigger import RecordingEvents, RecordingTriggerController, TriggerResult
+from aloha.record_trigger import (
+    RecordingEvents,
+    RecordingTriggerController,
+    TriggerResult,
+)
 from aloha.remote_trigger import DEFAULT_SOCKET_PATH, TriggerSocketServer
 from aloha.safe_stop import SafeStopController
 
@@ -121,6 +126,7 @@ STOP_AND_SAVE_EVENT = threading.Event()  # 保存
 SKIP_SLEEP_EVENT = threading.Event()     # ★ 跳过 sleep（仅 'r' 设置，安全停止会清除）
 RETURN_TO_START_EVENT = threading.Event()  # ★ 录制中按 b 键：回到初始位置并保存
 RECORDING_STARTED_EVENT = threading.Event()  # ★ 第一次按 b 键：开始真正写入 episode 数据
+DISCARD_AND_RETRY_EVENT = threading.Event()  # 放弃当前 attempt，回到初始位置后重新等待 b
 PROGRAM_EXIT_EVENT = threading.Event()  # 主程序退出时才结束终端键盘监听
 _SAFE_STOP_CONTROLLER = SafeStopController(
     STOP_NO_SAVE_EVENT,
@@ -142,6 +148,7 @@ _SAVE_RETURN_TO_START_DATA_ON_B = True
 #   - b: 保持按 b 开始采集、再次按 b 结束并回到初始位置。
 _START_RECORDING_TRIGGER = "gripper"
 _TRIGGER_CONTROLLER = None
+_KEY_ROUTER = None
 ARM_JOINT_NAMES = [
     "waist",
     "shoulder",
@@ -478,6 +485,23 @@ def _handle_b_trigger(source: str) -> TriggerResult:
     return result
 
 
+def _handle_d_trigger(source: str) -> TriggerResult:
+    """Discard the active attempt and request a return to the retry position."""
+    controller = _TRIGGER_CONTROLLER
+    if controller is None:
+        print(f"\n[{source}] 触发控制器尚未就绪，忽略 d。")
+        return TriggerResult.IGNORED
+
+    result = controller.handle_d()
+    if result is TriggerResult.DISCARD_STARTED:
+        print("\n[d] 放弃当前 attempt，回到初始位置后重新等待 b...")
+    elif result is TriggerResult.NOT_RECORDING:
+        print("\n[d] 当前没有正在采集的 attempt，忽略。")
+    elif result is TriggerResult.IGNORED:
+        print("\n[d] 当前阶段不允许放弃 attempt，忽略。")
+    return result
+
+
 def _handle_remote_trigger(command: str) -> None:
     if command != "b":
         print(f"[remote-trigger] 忽略不支持的命令：{command!r}")
@@ -486,25 +510,39 @@ def _handle_remote_trigger(command: str) -> None:
     print(f"[remote-trigger] b -> {result.value}")
 
 
+def _handle_m_trigger() -> None:
+    if _SAFE_STOP_CONTROLLER.request_save(skip_sleep=False, source="m"):
+        print("\n[m] 保存数据、回到 sleep 位并退出...")
+
+
+def _handle_s_trigger() -> None:
+    _SAFE_STOP_CONTROLLER.request_from_s()
+
+
+def _handle_r_trigger() -> None:
+    if _SAFE_STOP_CONTROLLER.request_save(skip_sleep=True, source="r"):
+        print("\n[r] 保存数据并退出，不回 sleep 位...")
+
+
+def _handle_ignored_retry_key(ch: str) -> None:
+    print(f"\n[keyboard] 正在放弃当前 attempt 并回到初始位置，忽略 {ch!r}。")
+
+
 def _handle_keyboard_key(ch: str) -> None:
     """Route one terminal key without owning the listener lifetime.
 
     - 'm' 保存并 sleep
     - 's' 不保存并 sleep，然后退出
     - 'r' 保存、不 sleep
+    - 'd' 放弃当前 attempt，回到初始位置后继续等待采集
     - in --start-trigger b mode, first 'b' starts recording
     - while recording, 'b' returns to start and saves; whether the return segment is saved is controlled by args
     """
-    if ch == 'm':
-        if _SAFE_STOP_CONTROLLER.request_save(skip_sleep=False, source="m"):
-            print("\n[m] 保存数据、回到 sleep 位并退出...")
-    elif ch == 's':
-        _SAFE_STOP_CONTROLLER.request_from_s()
-    elif ch == 'r':
-        if _SAFE_STOP_CONTROLLER.request_save(skip_sleep=True, source="r"):
-            print("\n[r] 保存数据并退出，不回 sleep 位...")
-    elif ch == 'b':
-        _handle_b_trigger("keyboard")
+    router = _KEY_ROUTER
+    if router is None:
+        print(f"\n[keyboard] 按键路由器尚未就绪，忽略 {ch!r}。")
+        return
+    router.handle(ch)
 
 
 def _keyboard_listener():
@@ -1607,6 +1645,7 @@ def main(args: Dict[str, any]) -> None:
     global _START_RECORDING_TRIGGER
     global _FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES
     global _TRIGGER_CONTROLLER
+    global _KEY_ROUTER
     global _SAFE_STOP_CONTROLLER
     torque_base = args.get("enable_base_torque", False)
     gravity_compensation = args.get("gravity_compensation", False)
@@ -1622,6 +1661,7 @@ def main(args: Dict[str, any]) -> None:
     }
     RECORDING_STARTED_EVENT.clear()
     RETURN_TO_START_EVENT.clear()
+    DISCARD_AND_RETRY_EVENT.clear()
     STOP_NO_SAVE_EVENT.clear()
     STOP_AND_SAVE_EVENT.clear()
     SKIP_SLEEP_EVENT.clear()
@@ -1636,11 +1676,21 @@ def main(args: Dict[str, any]) -> None:
         RecordingEvents(
             recording_started=RECORDING_STARTED_EVENT,
             return_to_start=RETURN_TO_START_EVENT,
+            discard_and_retry=DISCARD_AND_RETRY_EVENT,
             stop_and_save=STOP_AND_SAVE_EVENT,
             stop_no_save=STOP_NO_SAVE_EVENT,
             skip_sleep=SKIP_SLEEP_EVENT,
         ),
         start_trigger=_START_RECORDING_TRIGGER,
+    )
+    _KEY_ROUTER = RecorderKeyRouter(
+        get_phase=lambda: _TRIGGER_CONTROLLER.phase,
+        on_b=lambda: _handle_b_trigger("keyboard"),
+        on_d=lambda: _handle_d_trigger("keyboard"),
+        on_m=_handle_m_trigger,
+        on_s=_handle_s_trigger,
+        on_r=_handle_r_trigger,
+        on_ignored=_handle_ignored_retry_key,
     )
 
     base_path = Path(__file__).resolve().parent.parent / "config"
