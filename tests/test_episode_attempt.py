@@ -280,6 +280,30 @@ def test_next_available_episode_index_skips_directory_and_legacy_file(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("entry_kind", ["file", "dangling", "directory"])
+def test_next_available_episode_index_skips_any_live_claim_entry_once(
+    tmp_path,
+    entry_kind,
+):
+    claim_path = tmp_path / ".episode_11.claim"
+    if entry_kind == "file":
+        claim_path.write_text("owner", encoding="utf-8")
+    elif entry_kind == "dangling":
+        claim_path.symlink_to(tmp_path / "missing-target")
+    else:
+        claim_path.mkdir()
+    logs = []
+
+    episode_idx = find_next_available_episode_index(
+        tmp_path,
+        start_index=11,
+        logger=logs.append,
+    )
+
+    assert episode_idx == 12
+    assert logs == ["[episode-index] episode_11 already exists; skipping."]
+
+
 @pytest.mark.parametrize("occupied_name", ["episode_11", "episode_11.hdf5"])
 def test_next_available_episode_index_skips_dangling_symlink(
     tmp_path,

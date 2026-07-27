@@ -60,7 +60,12 @@ def find_next_available_episode_index(
     while True:
         episode_dir = dataset_path / f"episode_{episode_idx}"
         legacy_file = dataset_path / f"episode_{episode_idx}.{data_suffix}"
-        if not _path_entry_exists(episode_dir) and not _path_entry_exists(legacy_file):
+        claim_entry = dataset_path / f".episode_{episode_idx}.claim"
+        if (
+            not _path_entry_exists(episode_dir)
+            and not _path_entry_exists(legacy_file)
+            and not _path_entry_exists(claim_entry)
+        ):
             return episode_idx
         logger(f"[episode-index] episode_{episode_idx} already exists; skipping.")
         episode_idx += 1
