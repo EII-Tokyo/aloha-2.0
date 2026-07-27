@@ -2,7 +2,11 @@ from pathlib import Path
 
 import pytest
 
-from aloha.episode_attempt import AttemptArtifact, check_episode_index
+from aloha.episode_attempt import (
+    AttemptArtifact,
+    check_episode_index,
+    find_next_available_episode_index,
+)
 
 
 def test_discard_removes_owned_diagnostic_without_creating_episode_dir(tmp_path):
@@ -243,6 +247,42 @@ def test_fresh_episode_path_proceeds_without_overwrite_authority(tmp_path):
     assert decision.proceed is True
     assert decision.allow_existing is False
     assert prompts == []
+
+
+def test_next_available_episode_index_returns_free_start_without_logging(tmp_path):
+    logs = []
+
+    episode_idx = find_next_available_episode_index(
+        tmp_path,
+        start_index=10,
+        logger=logs.append,
+    )
+
+    assert episode_idx == 10
+    assert logs == []
+
+
+def test_next_available_episode_index_skips_directory_and_legacy_file(tmp_path):
+    (tmp_path / "episode_11").mkdir()
+    (tmp_path / "episode_12.hdf5").touch()
+    logs = []
+
+    episode_idx = find_next_available_episode_index(
+        tmp_path,
+        start_index=11,
+        logger=logs.append,
+    )
+
+    assert episode_idx == 13
+    assert logs == [
+        "[episode-index] episode_11 already exists; skipping.",
+        "[episode-index] episode_12 already exists; skipping.",
+    ]
+
+
+def test_next_available_episode_index_rejects_negative_start(tmp_path):
+    with pytest.raises(ValueError, match="non-negative"):
+        find_next_available_episode_index(tmp_path, start_index=-1)
 
 
 def test_existing_episode_confirmed_yes_grants_overwrite_authority(tmp_path):

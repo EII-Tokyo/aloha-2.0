@@ -34,6 +34,26 @@ class EpisodeIndexDecision:
     allow_existing: bool
 
 
+def find_next_available_episode_index(
+    dataset_dir: str | os.PathLike[str],
+    *,
+    start_index: int,
+    data_suffix: str = "hdf5",
+    logger: Callable[[str], None] = print,
+) -> int:
+    if start_index < 0:
+        raise ValueError("start_index must be non-negative")
+    dataset_path = Path(dataset_dir)
+    episode_idx = start_index
+    while True:
+        episode_dir = dataset_path / f"episode_{episode_idx}"
+        legacy_file = dataset_path / f"episode_{episode_idx}.{data_suffix}"
+        if not episode_dir.exists() and not legacy_file.exists():
+            return episode_idx
+        logger(f"[episode-index] episode_{episode_idx} already exists; skipping.")
+        episode_idx += 1
+
+
 def check_episode_index(
     dataset_dir: str | os.PathLike[str],
     episode_idx: int,
