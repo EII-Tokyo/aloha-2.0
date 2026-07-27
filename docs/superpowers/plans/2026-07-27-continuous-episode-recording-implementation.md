@@ -36,7 +36,7 @@
 - Revert changes from: `scripts/record_episodes_copy.py`
 - Revert changes from: `tests/test_safe_stop.py`
 
-- [ ] **Step 1: Revert only the rejected Task 3 commit**
+- [x] **Step 1: Revert only the rejected Task 3 commit**
 
 Run:
 
@@ -47,7 +47,7 @@ git revert --no-edit 1a17d95c9134a31eaba021166e8ac0863f1d7dd5
 Expected: Task 1, Task 2, and revised docs remain; only the old loop that
 recreated the global node is removed.
 
-- [ ] **Step 2: Verify the clean behavioral baseline**
+- [x] **Step 2: Verify the clean behavioral baseline**
 
 Run:
 
@@ -69,7 +69,7 @@ commit.
 - Create: `aloha/continuous_recorder.py`
 - Create: `tests/test_continuous_recorder.py`
 
-- [ ] **Step 1: Write failing finalization tests**
+- [x] **Step 1: Write failing finalization tests**
 
 Create fakes for publication, discard, and trigger completion. Cover:
 
@@ -114,7 +114,7 @@ Also test publication failure and `complete_save() == False` return
 `EXIT_FAILURE_AND_SLEEP`, and that all callbacks run while the injected
 `RLock` is held.
 
-- [ ] **Step 2: Run RED**
+- [x] **Step 2: Run RED**
 
 Run:
 
@@ -124,7 +124,7 @@ python3 -m pytest -q tests/test_continuous_recorder.py
 
 Expected: import failure because `aloha.continuous_recorder` does not exist.
 
-- [ ] **Step 3: Implement the minimal finalizer**
+- [x] **Step 3: Implement the minimal finalizer**
 
 Create:
 
@@ -182,7 +182,7 @@ Publication failures must be logged through an injected logger before returning
 failure. Do not swallow `KeyboardInterrupt` outside this explicit fail-closed
 boundary.
 
-- [ ] **Step 4: Write failing one-runtime lifecycle tests**
+- [x] **Step 4: Write failing one-runtime lifecycle tests**
 
 Use a runtime identity object and assert:
 
@@ -218,7 +218,7 @@ def test_two_episodes_share_one_runtime_and_shutdown_once():
 Add a test that `EXIT_SAVE_WITHOUT_SLEEP` passes `sleep=False`, and exceptions
 from capture still call final cleanup once with `sleep=True`.
 
-- [ ] **Step 5: Implement `run_continuous_session` and verify GREEN**
+- [x] **Step 5: Implement `run_continuous_session` and verify GREEN**
 
 The function creates runtime before the loop, never replaces it, increments
 only for `CONTINUE_NEXT_EPISODE`, and calls `final_cleanup` exactly once in a
@@ -254,7 +254,7 @@ python3 -m pytest -q tests/test_continuous_recorder.py
 
 Expected: all finalizer and lifecycle tests pass.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add aloha/continuous_recorder.py tests/test_continuous_recorder.py
@@ -269,7 +269,7 @@ git commit -m "feat: coordinate continuous recording sessions"
 - Modify: `aloha/episode_attempt.py`
 - Modify: `tests/test_episode_attempt.py`
 
-- [ ] **Step 1: Write failing claim and ownership tests**
+- [x] **Step 1: Write failing claim and ownership tests**
 
 Test:
 
@@ -296,7 +296,7 @@ Add collisions for final directory, legacy file, live claim, dangling link,
 and wrong-kind entry. Extend successor lookup so a live `.episode_N.claim` is
 also occupied.
 
-- [ ] **Step 2: Run RED**
+- [x] **Step 2: Run RED**
 
 ```bash
 python3 -m pytest -q \
@@ -306,7 +306,7 @@ python3 -m pytest -q \
 
 Expected: missing storage module/classes and claim-aware lookup failures.
 
-- [ ] **Step 3: Implement claims and staging**
+- [x] **Step 3: Implement claims and staging**
 
 Use:
 
@@ -323,7 +323,7 @@ Write a UUID owner token, close the descriptor, and retain that token.
 Create staging with `tempfile.mkdtemp(prefix=f".episode_{index}.staging-",
 dir=dataset_dir)`.
 
-- [ ] **Step 4: Write failing atomic publication tests**
+- [x] **Step 4: Write failing atomic publication tests**
 
 Test that `publish()`:
 
@@ -335,7 +335,7 @@ Test that `publish()`:
 - for confirmed first-index overwrite, moves the old directory to an owned
   backup, publishes, then removes the backup; on failure restores the backup.
 
-- [ ] **Step 5: Implement publication and verify GREEN**
+- [x] **Step 5: Implement publication and verify GREEN**
 
 Use a dataset lock file `.aloha-recording.lock` and `fcntl.flock(...,
 LOCK_EX)`. Perform only the final recheck, optional confirmed-overwrite backup,
@@ -351,7 +351,7 @@ python3 -m pytest -q \
 
 Expected: all storage and index tests pass.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add aloha/episode_storage.py \
@@ -367,7 +367,7 @@ git commit -m "feat: stage and atomically publish episodes"
 - Create: `aloha/episode_validation.py`
 - Create: `tests/test_episode_validation.py`
 
-- [ ] **Step 1: Write failing HDF5 tests**
+- [x] **Step 1: Write failing HDF5 tests**
 
 Generate minimal temporary HDF5 fixtures. The valid fixture contains:
 
@@ -381,7 +381,7 @@ Generate minimal temporary HDF5 fixtures. The valid fixture contains:
 Every first dimension equals `expected_timesteps`. Test missing datasets and
 inconsistent lengths raise `EpisodeValidationError`.
 
-- [ ] **Step 2: Write failing MP4 tests**
+- [x] **Step 2: Write failing MP4 tests**
 
 Create a minimal readable MP4 with OpenCV. Test zero-byte and arbitrary-byte
 `.mp4` files are rejected. The public API is:
@@ -395,7 +395,7 @@ validate_episode_outputs(
 )
 ```
 
-- [ ] **Step 3: Run RED**
+- [x] **Step 3: Run RED**
 
 ```bash
 python3 -m pytest -q tests/test_episode_validation.py
@@ -403,7 +403,7 @@ python3 -m pytest -q tests/test_episode_validation.py
 
 Expected: missing validation module.
 
-- [ ] **Step 4: Implement validation**
+- [x] **Step 4: Implement validation**
 
 Reopen `episode.hdf5` with h5py, check required paths and first dimensions,
 then for each camera file:
@@ -421,7 +421,7 @@ if not opened or not readable:
 
 Do not publish or delete files in this module.
 
-- [ ] **Step 5: Verify GREEN and commit**
+- [x] **Step 5: Verify GREEN and commit**
 
 ```bash
 python3 -m pytest -q tests/test_episode_validation.py
@@ -436,7 +436,7 @@ git commit -m "feat: validate recorded episode outputs"
 - Modify: `tests/test_safe_stop.py`
 - Modify: `tests/test_continuous_recorder.py`
 
-- [ ] **Step 1: Write failing lifecycle wiring tests**
+- [x] **Step 1: Write failing lifecycle wiring tests**
 
 Parse the recorder source and assert:
 
@@ -459,7 +459,7 @@ assert main_source.count("_SAFE_STOP_CONTROLLER.begin_cleanup()") == 1
 Add a behavioral fake test to `test_continuous_recorder.py` whose
 `create_runtime` raises if called twice; two episode iterations must pass.
 
-- [ ] **Step 2: Run RED**
+- [x] **Step 2: Run RED**
 
 ```bash
 python3 -m pytest -q \
@@ -469,7 +469,7 @@ python3 -m pytest -q \
 
 Expected: capture still owns global node/startup/shutdown and fails assertions.
 
-- [ ] **Step 3: Extract process runtime in the script**
+- [x] **Step 3: Extract process runtime in the script**
 
 Add a small dataclass:
 
@@ -488,7 +488,7 @@ Remove final sleep, permanent safe-stop cleanup, and `robot_shutdown()` from
 episode capture. Preserve per-attempt diagnostic cleanup and guaranteed motion
 thread joins.
 
-- [ ] **Step 4: Add one final cleanup adapter**
+- [x] **Step 4: Add one final cleanup adapter**
 
 In `main()` final cleanup:
 
@@ -505,7 +505,7 @@ kb_thread.join(timeout=1.0)
 Guard creation failures so `robot_shutdown()` is called only when startup
 succeeded. Final cleanup must execute once.
 
-- [ ] **Step 5: Verify GREEN and commit**
+- [x] **Step 5: Verify GREEN and commit**
 
 ```bash
 python3 -m pytest -q \
@@ -526,7 +526,7 @@ git commit -m "refactor: keep one recorder robot runtime"
 - Modify: `tests/test_continuous_recorder.py`
 - Modify: `tests/test_safe_stop.py`
 
-- [ ] **Step 1: Write failing two-episode adapter tests**
+- [x] **Step 1: Write failing two-episode adapter tests**
 
 Use fake runtime, staging, validation, and finalizer adapters. Assert:
 
@@ -539,7 +539,7 @@ Use fake runtime, staging, validation, and finalizer adapters. Assert:
 - `r` publishes and skips sleep;
 - validation and publication exceptions never advance the index.
 
-- [ ] **Step 2: Run RED**
+- [x] **Step 2: Run RED**
 
 ```bash
 python3 -m pytest -q \
@@ -549,7 +549,7 @@ python3 -m pytest -q \
 
 Expected: script adapters do not yet use staging/validation/finalizer.
 
-- [ ] **Step 3: Write every episode into owned staging**
+- [x] **Step 3: Write every episode into owned staging**
 
 Before camera/robot capture, acquire `StagedEpisode` for the selected index.
 Write `episode.hdf5`, MP4 files, and diagnostics beneath
@@ -559,7 +559,7 @@ On `d`, discard only attempt-level temporary diagnostics and retain the claim
 for the same episode cycle. On `s` or failure, discard the entire staged
 episode.
 
-- [ ] **Step 4: Validate and atomically finalize**
+- [x] **Step 4: Validate and atomically finalize**
 
 After writers close:
 
@@ -579,7 +579,7 @@ outcome = finalizer.finalize_validated(
 
 Return the explicit `SessionOutcome`; do not return string statuses.
 
-- [ ] **Step 5: Wire the process-level loop**
+- [x] **Step 5: Wire the process-level loop**
 
 Call `run_continuous_session()` with:
 
@@ -591,7 +591,7 @@ Call `run_continuous_session()` with:
 
 For max-timestep completion, publish and return `EXIT_SAVE_AND_SLEEP`.
 
-- [ ] **Step 6: Run focused and full GREEN**
+- [x] **Step 6: Run focused and full GREEN**
 
 ```bash
 python3 -m pytest -q \
@@ -607,7 +607,7 @@ python3 -m pytest -q tests
 
 Expected: zero failures.
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add scripts/record_episodes_copy.py \
@@ -622,7 +622,7 @@ git commit -m "feat: record continuous validated episodes"
 - Modify: `README.md`
 - Modify: `docs/superpowers/plans/2026-07-27-continuous-episode-recording-implementation.md`
 
-- [ ] **Step 1: Document exact operator semantics**
+- [x] **Step 1: Document exact operator semantics**
 
 Document:
 
@@ -637,14 +637,19 @@ r: publish, skip sleep, and exit.
 State that extra pedal presses during finalization are ignored and successor
 indices never auto-overwrite.
 
-- [ ] **Step 2: Request per-task and final independent review**
+- [x] **Step 2: Complete spec and quality review in the single main task**
+
+The user explicitly changed execution from subagent mode to a single main
+task. The main task therefore performed separate spec-compliance and
+failure/concurrency/data-ownership review passes. No Critical or Important
+findings remained after the RED-GREEN fixes recorded in the task commits.
 
 For each implementation task, require spec compliance before quality review.
 Fix all Critical and Important findings with a new RED-GREEN cycle and request
 re-review. Then request a final review of the complete range from `3d59562` to
 HEAD.
 
-- [ ] **Step 3: Run final non-hardware verification**
+- [x] **Step 3: Run final non-hardware verification**
 
 ```bash
 python3 -m pytest -q tests
@@ -662,7 +667,12 @@ git status --short --branch
 Expected: all tests pass, syntax checks pass, diff check is clean, and the
 worktree has no uncommitted files.
 
-- [ ] **Step 4: Commit docs and verified plan state**
+Verified on 2026-07-27: 205 tests passed; all listed Python files compiled;
+`git diff --check` passed; no recorder process was running. The only
+uncommitted files before the documentation commit were this plan and
+`README.md`.
+
+- [x] **Step 4: Commit docs and verified plan state**
 
 ```bash
 git add README.md \
@@ -670,7 +680,7 @@ git add README.md \
 git commit -m "docs: explain safe continuous episode capture"
 ```
 
-- [ ] **Step 5: Prepare but do not start hardware testing**
+- [x] **Step 5: Prepare but do not start hardware testing**
 
 Report:
 
