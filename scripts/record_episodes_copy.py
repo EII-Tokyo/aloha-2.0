@@ -20,6 +20,7 @@ Notes:
 """
 
 import argparse
+from contextlib import nullcontext
 from pathlib import Path
 import sys
 
@@ -30,6 +31,7 @@ if str(_REPO_ROOT) not in sys.path:
 import dm_env
 from aloha.real_env import get_action, make_real_env
 from aloha import robot_utils as _robot_utils
+from aloha.local_pedal import DEFAULT_PEDAL_PATH, FootPedalListener
 from aloha.record_trigger import RecordingEvents, RecordingTriggerController, TriggerResult
 from aloha.remote_trigger import DEFAULT_SOCKET_PATH, TriggerSocketServer
 
@@ -1666,6 +1668,7 @@ def main(args: Dict[str, any]) -> None:
     print(f"{dataset_name}\n")
     print("[运行参数]")
     print(f"  - start_trigger={_START_RECORDING_TRIGGER}")
+    print(f"  - pedal_device={args.get('pedal_device', DEFAULT_PEDAL_PATH)}")
     print(f"  - random_start_positions={_ENABLE_RANDOM_START_POSITIONS}")
     print(f"  - save_return_to_start_data_on_b={_SAVE_RETURN_TO_START_DATA_ON_B}")
     print(f"  - continuous_roll_joints={continuous_roll_joints}")
@@ -1679,7 +1682,15 @@ def main(args: Dict[str, any]) -> None:
     signal.signal(signal.SIGINT, _signal_handler)
 
     trigger_socket = Path(args.get("trigger_socket", DEFAULT_SOCKET_PATH))
-    with TriggerSocketServer(trigger_socket, _handle_remote_trigger):
+    pedal_context = (
+        FootPedalListener(
+            args.get("pedal_device", DEFAULT_PEDAL_PATH),
+            lambda: _handle_b_trigger("foot-pedal"),
+        )
+        if _START_RECORDING_TRIGGER == "b"
+        else nullcontext()
+    )
+    with TriggerSocketServer(trigger_socket, _handle_remote_trigger), pedal_context:
         print(f"[remote-trigger] 监听 Unix socket：{trigger_socket}")
 
         # ★ 启动终端键盘监听（m/s/r）
@@ -1729,6 +1740,11 @@ if __name__ == "__main__":
         "--trigger-socket",
         default=str(DEFAULT_SOCKET_PATH),
         help="Private Unix socket used by the remote foot-pedal relay.",
+    )
+    parser.add_argument(
+        "--pedal-device",
+        default=str(DEFAULT_PEDAL_PATH),
+        help="Stable Linux input path for the local PCsensor foot switch.",
     )
     parser.add_argument(
         "--random-start-positions",

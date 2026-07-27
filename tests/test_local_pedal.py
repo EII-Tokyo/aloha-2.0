@@ -1,13 +1,21 @@
 import os
+from pathlib import Path
 import struct
 import time
 
 from aloha.local_pedal import FootPedalEventDecoder, FootPedalListener
+from aloha.record_trigger import (
+    RecordingEvents,
+    RecordingTriggerController,
+    TriggerResult,
+)
 
 
 INPUT_EVENT = struct.Struct("llHHI")
 EV_KEY = 1
 KEY_B = 48
+ROOT = Path(__file__).resolve().parents[1]
+RECORDER = ROOT / "scripts/record_episodes_copy.py"
 
 
 def event_bytes(event_type=EV_KEY, code=KEY_B, value=1):
@@ -141,3 +149,46 @@ def test_listener_close_is_bounded_while_device_is_idle():
     finally:
         os.close(read_fd)
         os.close(write_fd)
+
+
+def test_two_pedal_presses_share_recording_trigger_controller():
+    read_fd, write_fd = os.pipe()
+    controller = RecordingTriggerController(
+        RecordingEvents.create(),
+        start_trigger="b",
+    )
+    results = []
+    listener = FootPedalListener(
+        "/unused",
+        lambda: results.append(controller.handle_b()),
+        open_device=lambda path, flags: read_fd,
+        close_device=lambda fd: None,
+        retry_interval=0.01,
+        poll_interval=0.01,
+    )
+    try:
+        listener.start()
+        os.write(write_fd, event_bytes())
+        wait_until(lambda: results == [TriggerResult.STARTED])
+        os.write(write_fd, event_bytes())
+        wait_until(
+            lambda: results == [TriggerResult.STARTED, TriggerResult.STOPPED]
+        )
+    finally:
+        listener.close()
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_recorder_owns_local_pedal_listener_for_b_mode():
+    source = RECORDER.read_text(encoding="utf-8")
+
+    assert "from contextlib import nullcontext" in source
+    assert "DEFAULT_PEDAL_PATH" in source
+    assert "FootPedalListener" in source
+    assert 'args.get("pedal_device", DEFAULT_PEDAL_PATH)' in source
+    assert 'if _START_RECORDING_TRIGGER == "b"' in source
+    assert '_handle_b_trigger("foot-pedal")' in source
+    assert "with TriggerSocketServer" in source
+    assert "pedal_context" in source
+    assert '"--pedal-device"' in source
