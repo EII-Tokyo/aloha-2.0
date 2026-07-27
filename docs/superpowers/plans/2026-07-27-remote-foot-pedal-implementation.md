@@ -34,7 +34,7 @@
 - Create: `tests/test_remote_trigger.py`
 - Create: `aloha/remote_trigger.py`
 
-- [ ] **Step 1: Write failing framing and lifecycle tests**
+- [x] **Step 1: Write failing framing and lifecycle tests**
 
 ```python
 def test_decode_lines_rejects_oversized_and_accepts_b():
@@ -53,7 +53,7 @@ def test_socket_server_delivers_b_and_removes_socket(tmp_path):
     assert not path.exists()
 ```
 
-- [ ] **Step 2: Run the focused test and verify RED**
+- [x] **Step 2: Run the focused test and verify RED**
 
 Run:
 
@@ -64,7 +64,7 @@ docker exec aloha2-collect sh -lc \
 
 Expected: collection fails because `aloha.remote_trigger` does not exist.
 
-- [ ] **Step 3: Implement the bounded protocol and socket lifecycle**
+- [x] **Step 3: Implement the bounded protocol and socket lifecycle**
 
 ```python
 class CommandParser:
@@ -92,14 +92,14 @@ a live pre-existing socket, recover a stale socket, accept bounded clients on a
 daemon thread, and unlink only its own socket on `close()`. `send_command()` must
 connect with a timeout and raise `TriggerUnavailable` without retrying.
 
-- [ ] **Step 4: Run tests and verify GREEN**
+- [x] **Step 4: Run tests and verify GREEN**
 
 Run the Task 1 command again.
 
 Expected: all `tests/test_remote_trigger.py` tests pass and the temporary socket
 is removed.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add aloha/remote_trigger.py tests/test_remote_trigger.py
@@ -114,7 +114,7 @@ git commit -m "feat: add local recording trigger protocol"
 - Modify: `scripts/record_episodes_copy.py:452-501`
 - Modify: `scripts/record_episodes_copy.py:1588-1655`
 
-- [ ] **Step 1: Write failing state and concurrency tests**
+- [x] **Step 1: Write failing state and concurrency tests**
 
 ```python
 def test_two_b_presses_start_then_stop():
@@ -140,7 +140,7 @@ def test_concurrent_second_press_stops_once():
 Also test that pre-recording `b` is ignored in `gripper` mode and that commands
 after the stop transition remain ignored.
 
-- [ ] **Step 2: Run the focused test and verify RED**
+- [x] **Step 2: Run the focused test and verify RED**
 
 Run:
 
@@ -151,7 +151,7 @@ docker exec aloha2-collect sh -lc \
 
 Expected: collection fails because `aloha.record_trigger` does not exist.
 
-- [ ] **Step 3: Implement the locked controller**
+- [x] **Step 3: Implement the locked controller**
 
 ```python
 class RecordingTriggerController:
@@ -177,7 +177,7 @@ Chinese status messages. Start a `TriggerSocketServer` whose callback invokes
 the same handler. Close it in `finally`, without changing `m`, `s`, `r`, or
 Ctrl+C handling.
 
-- [ ] **Step 4: Run focused and existing offline tests**
+- [x] **Step 4: Run focused and existing offline tests**
 
 Run:
 
@@ -190,7 +190,7 @@ docker exec aloha2-collect sh -lc \
 
 Expected: all tests pass; no ROS node is initialized.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add aloha/record_trigger.py scripts/record_episodes_copy.py \
@@ -206,7 +206,7 @@ git commit -m "feat: share local and remote recording triggers"
 - Create: `scripts/foot_pedal_relay.py`
 - Create: `scripts/send_record_trigger.py`
 
-- [ ] **Step 1: Write failing event-filter and transport tests**
+- [x] **Step 1: Write failing event-filter and transport tests**
 
 ```python
 def test_filter_accepts_only_debounced_key_b_press():
@@ -230,7 +230,7 @@ def test_disconnected_transport_drops_instead_of_replaying():
 Test that the supervisor uses bounded backoff and that subprocess arguments are
 a fixed list rather than a shell string.
 
-- [ ] **Step 2: Run the focused test and verify RED**
+- [x] **Step 2: Run the focused test and verify RED**
 
 Run:
 
@@ -241,7 +241,7 @@ docker exec aloha2-collect sh -lc \
 
 Expected: collection fails because `aloha.foot_pedal_relay` does not exist.
 
-- [ ] **Step 3: Implement filter, supervisor, sender, and enrollment CLI**
+- [x] **Step 3: Implement filter, supervisor, sender, and enrollment CLI**
 
 ```python
 def is_pedal_press(event, now: float, state: DebounceState) -> bool:
@@ -275,7 +275,7 @@ devices under `/dev/input/by-path`, waits for one `KEY_B` press for at most 30
 seconds, requires one unique source, and writes the stable path only when
 explicitly given `--output`.
 
-- [ ] **Step 4: Run focused tests and CLI syntax checks**
+- [x] **Step 4: Run focused tests and CLI syntax checks**
 
 Run:
 
@@ -289,7 +289,7 @@ python3 -m py_compile aloha/foot_pedal_relay.py \
 
 Expected: all tests and compilation pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add aloha/foot_pedal_relay.py scripts/foot_pedal_relay.py \
@@ -307,7 +307,7 @@ git commit -m "feat: relay debounced pedal events over ssh"
 - Create: `scripts/install_foot_pedal_relay.sh`
 - Modify: `.gitignore`
 
-- [ ] **Step 1: Write failing artifact tests**
+- [x] **Step 1: Write failing artifact tests**
 
 ```python
 def test_service_has_restart_and_no_shell():
@@ -328,7 +328,7 @@ Also assert that the udev rule is limited to `046d:c548`, the service runs as
 `eii`, the environment example has no secret, and `.gitignore` covers the
 enrolled runtime file and socket.
 
-- [ ] **Step 2: Run the focused test and verify RED**
+- [x] **Step 2: Run the focused test and verify RED**
 
 Run:
 
@@ -339,7 +339,7 @@ docker exec aloha2-collect sh -lc \
 
 Expected: tests fail because deployment artifacts do not exist.
 
-- [ ] **Step 3: Implement idempotent dry-run/apply installer**
+- [x] **Step 3: Implement idempotent dry-run/apply installer**
 
 The installer accepts only `--dry-run` or `--apply`, verifies hostname/IP and
 required source files, installs files through temporary paths followed by
@@ -347,7 +347,7 @@ atomic rename, reloads udev and systemd, and does not enable the service until a
 validated `PEDAL_DEVICE` exists. `--dry-run` prints exact destinations and
 commands but performs no write, reload, enable, or start.
 
-- [ ] **Step 4: Validate artifacts**
+- [x] **Step 4: Validate artifacts**
 
 Run:
 
@@ -360,7 +360,7 @@ docker exec aloha2-collect sh -lc \
 
 Expected: shell syntax, systemd verification, and all artifact tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add .gitignore deploy/foot_pedal scripts/install_foot_pedal_relay.sh \
@@ -374,14 +374,14 @@ git commit -m "ops: add safe pedal relay deployment"
 - Modify: `README.md`
 - Modify: `docs/superpowers/plans/2026-07-27-remote-foot-pedal-implementation.md`
 
-- [ ] **Step 1: Document operation and recovery**
+- [x] **Step 1: Document operation and recovery**
 
 Document: prerequisites, dry-run/install, enrollment, service status, starting
 the recorder with `--start-trigger b`, expected first/second press messages,
 disconnect behavior, log inspection, service stop/disable, and the fact that
 the enrollment press is never forwarded.
 
-- [ ] **Step 2: Run the complete non-hardware suite**
+- [x] **Step 2: Run the complete non-hardware suite**
 
 Run:
 
@@ -397,14 +397,14 @@ git diff --check
 
 Expected: zero failures and no whitespace errors.
 
-- [ ] **Step 3: Prove the regression tests detect missing behavior**
+- [x] **Step 3: Prove the regression tests detect missing behavior**
 
 Temporarily reverse the debounce comparison and disable the second-`b` stop
 transition, run their exact focused tests and confirm both fail, restore the
 implementation, and rerun the complete suite to green. Do not commit the
 temporary mutations.
 
-- [ ] **Step 4: Commit documentation**
+- [x] **Step 4: Commit documentation**
 
 ```bash
 git add README.md docs/superpowers/plans/2026-07-27-remote-foot-pedal-implementation.md
@@ -419,7 +419,7 @@ git commit -m "docs: explain remote foot pedal operation"
 - `/etc/systemd/system/aloha-foot-pedal.service`
 - `/etc/aloha-foot-pedal.env`
 
-- [ ] **Step 1: Preview deployment**
+- [x] **Step 1: Preview deployment**
 
 Run from machine 103:
 
@@ -431,26 +431,26 @@ ssh eii@192.168.1.101 \
 Expected: only the four approved destinations and reload/enable commands are
 listed; no files or service state change.
 
-- [ ] **Step 2: Assert deployment prerequisites**
+- [x] **Step 2: Assert deployment prerequisites**
 
 Verify machine 101 resolves `aloha` to `192.168.1.103`, passwordless SSH works,
 `python3 -c 'import evdev'` succeeds, both candidate receiver paths are listed,
 and `sudo -n true` succeeds.
 
-- [ ] **Step 3: Apply deployment with forwarding disabled**
+- [x] **Step 3: Apply deployment with forwarding disabled**
 
 Copy the reviewed artifact bundle to a timestamped `/tmp` directory on machine
 101, run the installer `--apply`, and verify checksums at every destination.
 Leave `PEDAL_DEVICE` empty and the service disabled until physical enrollment.
 
-- [ ] **Step 4: Run a synthetic end-to-end transport test**
+- [x] **Step 4: Run a synthetic end-to-end transport test**
 
 Start a temporary Unix socket server inside `aloha2-collect` with a callback
 that records commands only. From machine 101, run the exact fixed SSH command
 and send two synthetic `b` lines. Assert the server records exactly `["b",
 "b"]`, then remove the temporary socket. Do not start ROS or the recorder.
 
-- [ ] **Step 5: Final repository and runtime verification**
+- [x] **Step 5: Final repository and runtime verification**
 
 Run:
 
@@ -465,7 +465,7 @@ Expected: repository clean on `hxz`; all implementation commits present; the
 existing recording process retains its original PID; the relay service is
 installed but disabled pending physical enrollment.
 
-- [ ] **Step 6: Notify for physical acceptance**
+- [x] **Step 6: Notify for physical acceptance**
 
 Ask the user to begin the six-step physical acceptance test from the approved
 design. Do not claim the actual pedal/device path or robot save/return behavior
