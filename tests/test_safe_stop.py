@@ -318,6 +318,10 @@ def test_capture_cleanup_blocks_new_s_before_attempt_cleanup_and_always_shutdown
     assert begin < attempt_cleanup < sleep < shutdown
     assert "finally:" in capture[attempt_cleanup:shutdown]
     assert "_SAFE_STOP_CONTROLLER.force_no_save(" in capture[attempt_cleanup:sleep]
+    pre_sleep_fallback = capture[attempt_cleanup:sleep]
+    assert "robot_set_operating_modes" not in pre_sleep_fallback
+    assert "_set_operating_modes_bounded(" in pre_sleep_fallback
+    assert "_torque_on_bounded(" in pre_sleep_fallback
 
 
 def test_main_wires_proceed_separately_from_confirmed_overwrite_authority():
@@ -392,6 +396,21 @@ def test_discard_return_preparation_uses_bounded_fail_closed_services():
     assert "leader {name} 准备失败" not in return_to_start
     assert "follower {name} 准备失败" not in return_to_start
     assert "robot_set_operating_modes" not in return_to_start
+
+
+def test_motor_diagnostics_are_opt_in_bounded_and_role_aware():
+    source = RECORDER.read_text(encoding="utf-8")
+    diagnostic_sample = source.split(
+        "def _sample_motor6_diag(",
+        1,
+    )[1].split("def _motor6_diagnostics_worker(", 1)[0]
+
+    assert "from aloha.motor_diagnostics import (" in source
+    assert "read_register_values_with_timeout(" in source
+    assert "diagnostic_registers_for_robot(robot.core.robot_name)" in diagnostic_sample
+    assert "motor6_diagnostics=False" in source
+    assert "default=0.5" in source
+    assert "opt-in" in source
 
 
 def test_s_interrupts_a_blocked_main_thread_in_a_real_process():

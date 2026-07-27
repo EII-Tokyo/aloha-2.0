@@ -53,6 +53,10 @@ from aloha.interbotix_service import (
     set_operating_modes_with_timeout,
     torque_enable_with_timeout,
 )
+from aloha.motor_diagnostics import (
+    diagnostic_registers_for_robot,
+    read_register_values_with_timeout,
+)
 from aloha.record_trigger import (
     RecordingEvents,
     RecordingTriggerController,
@@ -69,7 +73,6 @@ from interbotix_common_modules.common_robot.robot import (
     robot_startup,
 )
 from interbotix_xs_modules.xs_robot.arm import InterbotixManipulatorXS
-from interbotix_xs_msgs.srv import RegisterValues
 import json
 import numpy as np
 import os
@@ -259,23 +262,6 @@ FOLLOWER_GRIPPER_CURRENT_LIMITS = {
 _FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES = {}
 FOLLOWER_GRIPPER_SHUTDOWN = 20
 MIN_FPS_THRESHOLD = 30
-MOTOR6_DIAG_REGISTERS = [
-    "Operating_Mode",
-    "Torque_Enable",
-    "Hardware_Error_Status",
-    "Shutdown",
-    "Present_Position",
-    "Present_Velocity",
-    "Present_Current",
-    "Present_PWM",
-    "Present_Input_Voltage",
-    "Present_Temperature",
-    "Current_Limit",
-    "Goal_Position",
-    "Goal_Current",
-    "Goal_PWM",
-    "Moving",
-]
 DYNAMIXEL_OPERATING_MODE_NAMES = {
     0: "current",
     1: "velocity",
@@ -299,16 +285,20 @@ def _jsonable(value):
     return value
 
 
-def _robot_get_motor_registers_timeout(robot, cmd_type, name, reg, timeout_sec=0.02):
-    node = robot.core.get_node()
-    future = robot.core.srv_get_reg.call_async(
-        RegisterValues.Request(cmd_type=cmd_type, name=name, reg=reg)
+def _robot_get_motor_registers_timeout(
+    robot,
+    cmd_type,
+    name,
+    reg,
+    timeout_sec=0.02,
+):
+    return read_register_values_with_timeout(
+        robot,
+        cmd_type,
+        name,
+        reg,
+        timeout_sec=timeout_sec,
     )
-    rclpy.spin_until_future_complete(node, future, timeout_sec=timeout_sec)
-    result = future.result()
-    if result is None:
-        return None
-    return list(result.values)
 
 
 def _get_joint_entry(robot, joint_name: str) -> Dict[str, object]:
@@ -402,10 +392,11 @@ def _sample_motor6_diag(
         "gripper": _get_joint_entry(robot, "gripper"),
     }
 
+    registers = diagnostic_registers_for_robot(robot.core.robot_name)
     requests = [
         (joint, reg)
         for joint in ("wrist_rotate", "gripper")
-        for reg in MOTOR6_DIAG_REGISTERS
+        for reg in registers
     ]
 
     def read_register(request):
@@ -462,7 +453,10 @@ def _motor6_diagnostics_worker(
             "robots": robot_names,
             "target_motor": {"id": 6, "joint": "wrist_rotate"},
             "control_mode_joints": MOTOR_DIAG_JOINTS,
-            "registers": MOTOR6_DIAG_REGISTERS,
+            "registers_by_robot": {
+                name: diagnostic_registers_for_robot(name)
+                for name in robot_names
+            },
             "operating_mode_names": DYNAMIXEL_OPERATING_MODE_NAMES,
         }
         f.write(json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n")
@@ -1848,17 +1842,24 @@ def capture_one_episode(
                                 pass
                             for name, bot in all_robots.items():
                                 try:
-                                    bot.core.robot_set_operating_modes("group", "arm", "position")
-                                except Exception:
-                                    pass
-                                try:
-                                    bot.core.robot_set_operating_modes("single", "gripper", "position")
-                                except Exception:
-                                    pass
-                                try:
-                                    torque_on(bot)
-                                except Exception:
-                                    pass
+                                    _set_operating_modes_bounded(
+                                        bot,
+                                        "group",
+                                        "arm",
+                                        "position",
+                                    )
+                                    _set_operating_modes_bounded(
+                                        bot,
+                                        "single",
+                                        "gripper",
+                                        "position",
+                                    )
+                                    _torque_on_bounded(bot)
+                                except Exception as exc:
+                                    print(
+                                        f"[pre-sleep guard] {name} "
+                                        f"bounded prepare failed: {exc}"
+                                    )
                         except Exception as e:
                             print(f"[pre-sleep guard] fallback prepare failed: {e}")
 
@@ -2126,7 +2127,7 @@ if __name__ == "__main__":
         "--motor6-diagnostics",
         action="store_true",
         dest="motor6_diagnostics",
-        help="Record leader/follower motor 6 and gripper diagnostics during collection. This is the default.",
+        help="Opt-in: record low-rate leader/follower motor 6 and gripper diagnostics.",
     )
     parser.add_argument(
         "--no-motor6-diagnostics",
@@ -2137,8 +2138,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--motor6-diagnostics-rate-hz",
         type=float,
-        default=2.0,
-        help="Sampling rate for motor 6 diagnostics JSONL. Default: 2.0 Hz.",
+        default=0.5,
+        help="Sampling rate for opt-in motor 6 diagnostics JSONL. Default: 0.5 Hz.",
     )
     parser.add_argument(
         "--left-gripper-current-limit",
@@ -2156,7 +2157,7 @@ if __name__ == "__main__":
         enable_random_start_positions=False,
         save_return_to_start_data_on_b=True,
         continuous_roll_joints=True,
-        motor6_diagnostics=True,
+        motor6_diagnostics=False,
     )
 
     try:

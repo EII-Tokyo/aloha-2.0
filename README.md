@@ -252,6 +252,17 @@ python3 record_episodes_copy.py \
 `b`、`d`、`m`、`r` 会被忽略。回位成功后，丢弃 attempt 的内存数据、视频
 候选数据和临时诊断日志都不会进入最终 episode。
 
+电机 6 JSONL 诊断默认关闭，避免诊断服务请求影响实时采集和回位。仅在专门排查
+电机问题时显式增加：
+
+```bash
+--motor6-diagnostics --motor6-diagnostics-rate-hz 0.5
+```
+
+诊断会按机器人型号选择寄存器；leader 不读取不支持的 current 寄存器。如果
+回位前的 operating-mode 或 torque 服务在 2 秒内没有返回，程序会放弃本次
+attempt 并进入 no-save 安全清理，不会无限等待或错误地宣告 retry 已就绪。
+
 键盘监听线程在第二次 `b` 后仍会保持工作，直到整个采集程序退出。因此在回到
 初始位置或准备保存期间，仍可按 `s` 请求“不保存并安全 sleep”。在
 discard 回位或最终保存回位期间，第一次 `s` 会立即取消保存，但不会中断正在
