@@ -1739,7 +1739,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--trigger-socket",
         default=str(DEFAULT_SOCKET_PATH),
-        help="Private Unix socket used by the remote foot-pedal relay.",
+        help="Private Unix socket for local recording trigger commands.",
     )
     parser.add_argument(
         "--pedal-device",
