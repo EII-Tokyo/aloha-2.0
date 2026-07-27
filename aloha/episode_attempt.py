@@ -34,6 +34,14 @@ class EpisodeIndexDecision:
     allow_existing: bool
 
 
+def _path_entry_exists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def find_next_available_episode_index(
     dataset_dir: str | os.PathLike[str],
     *,
@@ -41,6 +49,10 @@ def find_next_available_episode_index(
     data_suffix: str = "hdf5",
     logger: Callable[[str], None] = print,
 ) -> int:
+    """Find the first index free of directory- and legacy-file-form entries.
+
+    This is a point-in-time snapshot and does not reserve the returned index.
+    """
     if start_index < 0:
         raise ValueError("start_index must be non-negative")
     dataset_path = Path(dataset_dir)
@@ -48,7 +60,7 @@ def find_next_available_episode_index(
     while True:
         episode_dir = dataset_path / f"episode_{episode_idx}"
         legacy_file = dataset_path / f"episode_{episode_idx}.{data_suffix}"
-        if not episode_dir.exists() and not legacy_file.exists():
+        if not _path_entry_exists(episode_dir) and not _path_entry_exists(legacy_file):
             return episode_idx
         logger(f"[episode-index] episode_{episode_idx} already exists; skipping.")
         episode_idx += 1

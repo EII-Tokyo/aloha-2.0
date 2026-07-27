@@ -280,6 +280,24 @@ def test_next_available_episode_index_skips_directory_and_legacy_file(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("occupied_name", ["episode_11", "episode_11.hdf5"])
+def test_next_available_episode_index_skips_dangling_symlink(
+    tmp_path,
+    occupied_name,
+):
+    (tmp_path / occupied_name).symlink_to(tmp_path / "missing-target")
+    logs = []
+
+    episode_idx = find_next_available_episode_index(
+        tmp_path,
+        start_index=11,
+        logger=logs.append,
+    )
+
+    assert episode_idx == 12
+    assert logs == ["[episode-index] episode_11 already exists; skipping."]
+
+
 def test_next_available_episode_index_rejects_negative_start(tmp_path):
     with pytest.raises(ValueError, match="non-negative"):
         find_next_available_episode_index(tmp_path, start_index=-1)
