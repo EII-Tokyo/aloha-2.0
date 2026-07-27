@@ -87,6 +87,29 @@ code.
   with a bounded timeout during recorder cleanup.
 - The disabled machine-101 relay is not started and is not required.
 
+## Safe operator stop
+
+The `s` hotkey means stop without saving, unwind the recorder, run the
+existing sleep cleanup, and exit. It no longer sets the skip-sleep event.
+The `r` hotkey remains the explicit save-and-skip-sleep operation.
+
+Stopping has two phases:
+
+1. a first direct `Ctrl+C` sets the no-save event and allows loops to leave
+   normally;
+2. a second `Ctrl+C` raises `KeyboardInterrupt` so a blocked main thread
+   unwinds through `capture_one_episode()`'s existing `finally` block.
+
+Because `s` is read by a helper thread, it first sets the no-save event and
+then schedules the same escalated main-thread interrupt. The top-level entry
+point suppresses the resulting `KeyboardInterrupt` only after the capture
+cleanup and sleep path have run. This prevents an unresponsive native or ROS
+wait from swallowing an unlimited number of stop requests.
+
+Sleep remains owned by the existing capture `finally` block and therefore
+runs at most once. Emergency external termination is not part of normal
+operation.
+
 ## Testing
 
 Unit tests use binary `input_event` records and fake descriptors to verify:
