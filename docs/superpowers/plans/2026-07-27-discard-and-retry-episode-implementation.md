@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add a `d` command that discards the active attempt, returns to the same start pose, and waits for a fresh first `b` without exiting or restarting the recorder.
+**Goal:** Add a `d` command that discards the active attempt and returns to the same start pose without exiting or restarting the recorder; `b` mode waits for a fresh first `b`, while `gripper` mode starts a fresh attempt automatically.
 
-**Architecture:** Keep one process-level robot environment and add an inner attempt loop. Extend the locked recording controller with retry phases, keep attempt diagnostics in an owned temporary artifact, and commit output only after an attempt is accepted for saving.
+**Architecture:** Keep one process-level robot environment and add an inner attempt loop. Coordinate trigger and stop commands through one shared `threading.RLock`, use non-daemon/joined return workers, restore teleoperation modes between attempts, keep diagnostics in an owned temporary artifact, and commit that artifact only after MP4/HDF5 save validation.
 
 **Tech Stack:** Python 3.10, `threading.Event`, `Enum`, `dataclasses`, `tempfile`, `os.replace`, pytest
 
@@ -168,7 +168,9 @@ Add `DISCARD_AND_RETRY_EVENT`, include it in `RecordingEvents`, add
 ```
 
 Make `b/m/r/d` return an ignored message while the controller phase is
-`RETURNING_TO_RETRY`. Leave `s` routed through `SafeStopController`.
+`RETURNING_TO_RETRY`. Route `s` through the shared command coordinator so it
+immediately establishes no-save dominance but defers main-thread wakeup during
+both `RETURNING_TO_RETRY` and `RETURNING_TO_SAVE`.
 
 - [ ] **Step 4: Run focused tests and verify GREEN**
 
@@ -233,10 +235,19 @@ In `capture_one_episode()`:
 - create fresh `timesteps`, `actions`, timing history, diagnostic stop event, and
   artifact for every attempt;
 - on `d`, stop/join diagnostics, run `_return_to_start_position()` with the same
-  start pose, discard all returned samples and the artifact, call
-  `complete_retry()`, reset the environment timestep, and continue;
-- on accepted save, stop/join diagnostics, commit the artifact, and pass only the
-  accepted attempt buffers to existing MP4/HDF5 assembly;
+  start pose, join the return worker, and restore teleoperation modes while the
+  controller is still in `RETURNING_TO_RETRY`; only after restoration succeeds,
+  discard all returned samples and the artifact, call `complete_retry()`, reset
+  the environment timestep, and either wait for `b` or auto-start in `gripper`
+  mode;
+- run return motion in a non-daemon worker and join it before cleanup, sleep,
+  shutdown, or retry, even after timeout/interrupt;
+- on accepted save, stop/join diagnostics, pass only the accepted attempt
+  buffers to existing MP4/HDF5 assembly, validate all output files, and only
+  then commit the artifact;
+- make diagnostic interval waits and per-register sampling interruptible;
+- represent episode-path permission with `EpisodeIndexDecision`, keeping
+  `proceed` separate from confirmed `allow_existing` overwrite authority;
 - enter `_SAFE_STOP_CONTROLLER.begin_cleanup()` only when leaving the overall
   session, never between retry attempts.
 
@@ -259,7 +270,7 @@ Expected: all attempt, artifact, and trigger tests pass.
 - Modify: `README.md`
 - Modify: `tests/test_safe_stop.py`
 
-- [ ] **Step 1: Update the operator key table**
+- [x] **Step 1: Update the operator key table**
 
 Document:
 
@@ -273,13 +284,16 @@ r: save and exit without sleep
 State that `d` requires focus in the recorder terminal and does not come from the
 foot pedal.
 
-- [ ] **Step 2: Add source-contract assertions**
+- [x] **Step 2: Add source-contract assertions**
 
 Assert the recorder defines `DISCARD_AND_RETRY_EVENT`, routes `d`, resets the
 attempt without setting `PROGRAM_EXIT_EVENT`, and does not call
-`begin_cleanup()` inside the retry branch.
+`begin_cleanup()` inside the retry branch. The final assertions also cover the
+shared command lock/coordinator, non-daemon joined return worker, teleoperation
+mode restoration, interruptible diagnostics, post-validation diagnostic commit,
+and separate overwrite authority.
 
-- [ ] **Step 3: Run documentation-adjacent tests**
+- [x] **Step 3: Run documentation-adjacent tests**
 
 Run:
 

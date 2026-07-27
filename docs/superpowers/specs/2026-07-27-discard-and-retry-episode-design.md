@@ -2,10 +2,11 @@
 
 ## Goal
 
-Add a terminal `d` command that discards the current recording attempt, returns
-the robots to the selected episode start pose, and waits for the next first `b`
-without exiting the recorder or restarting ROS, cameras, the foot pedal, or the
-keyboard listener.
+Add a terminal `d` command that discards the current recording attempt and
+returns the robots to the selected episode start pose without exiting the
+recorder or restarting ROS, cameras, the foot pedal, or the keyboard listener.
+After the return, `b` start mode waits for the next first `b`; the default
+`gripper` start mode automatically begins a fresh attempt.
 
 ## Operator semantics
 
@@ -27,15 +28,18 @@ The complete command contract is:
 | --- | --- | --- | --- |
 | first `b` | begin recording | follower follows | no |
 | second `b` | save | return to start | yes |
-| `d` | discard | return to the same start pose, then wait for `b` | no |
+| `d` | discard | return to the same start pose, then wait for `b` or auto-start in `gripper` mode | no |
 | `m` | save | sleep | yes |
 | `s` | discard | sleep | yes |
 | `r` | save | keep final pose | yes |
 
 `d` before recording, during a discard-return motion, after the second `b`, or
 during final cleanup is ignored with a phase-specific message. During a
-discard-return motion, `b`, `m`, `r`, and another `d` are ignored. `s` remains an
-emergency no-save exit and may unwind into the existing safe sleep cleanup.
+discard-return motion, `b`, `m`, `r`, and another `d` are ignored. `s` remains
+the authoritative no-save exit in both `RETURNING_TO_RETRY` and
+`RETURNING_TO_SAVE`: it immediately cancels pending save state but defers waking
+the main thread until the in-flight return motion has completed. Cleanup then
+continues through the existing safe sleep path.
 
 ## Approaches considered
 
@@ -85,9 +89,11 @@ RETURNING_TO_SAVE
 ```
 
 The controller owns the phase transition and a new
-`DISCARD_AND_RETRY_EVENT`. Its `handle_d()` and `complete_retry()` methods run
-under the same lock already used for pedal and keyboard `b`, preventing races
-between a pedal press and terminal `d`.
+`DISCARD_AND_RETRY_EVENT`. One injected `threading.RLock` is shared by
+`RecordingTriggerController`, `SafeStopController`, and
+`RecorderCommandCoordinator`. The coordinator performs phase checks and event
+mutations atomically for pedal/keyboard `b`, terminal `d`, `m`, `r`, and `s`,
+preventing a trigger from racing a process-level stop command.
 
 Process-level no-save/save events remain owned by `SafeStopController`. No-save
 always dominates. The episode controller treats process stop events as terminal
@@ -103,18 +109,27 @@ episode number. It is split conceptually into:
 2. **Attempt loop:** wait for `b`, allocate fresh in-memory buffers and a fresh
    diagnostic artifact, then sample.
 3. **Discard path:** on `d`, stop diagnostics, command the existing
-   `_return_to_start_position()` using the same selected pose, discard all
-   returned and recorded samples, delete only the owned attempt artifact, reset
-   the episode controller, and continue waiting for `b`.
+   `_return_to_start_position()` using the same selected pose, join the return
+   worker, and restore the teleoperation modes while the controller is still in
+   `RETURNING_TO_RETRY`. Only after restoration succeeds, discard all returned
+   and recorded samples, delete only the owned attempt artifact, complete the
+   retry transition, reset the environment timestep, and either wait for `b` or
+   auto-start in `gripper` mode.
 4. **Save path:** on the second `b`, keep the existing return-data option, stop
-   diagnostics, commit the diagnostic artifact, assemble videos/HDF5, then run
-   normal final cleanup.
+   diagnostics, assemble and validate videos/HDF5, then commit the diagnostic
+   artifact into the accepted episode and run normal final cleanup.
 5. **Process exit path:** `s`, `m`, `r`, Ctrl+C, errors, or a successful save leave
    the attempt loop and use the existing sleep/shutdown semantics.
 
 The selected fixed or random start pose is chosen once for the session and reused
 after every `d`. The final `dataset_name` is also chosen once, so discarded
 attempts neither consume nor skip episode numbers.
+
+Each return motion runs in a non-daemon worker. The main thread guarantees that
+the worker is joined before attempt cleanup, sleep, ROS shutdown, or retry mode
+restoration, including timeout and interrupt paths. After a successful discard
+return, follower arm/gripper modes and torque plus leader gripper/arm
+teleoperation modes are restored before the next attempt.
 
 ## Attempt artifacts
 
@@ -127,23 +142,27 @@ Introduce an `AttemptArtifact` helper that:
 - creates a unique hidden temporary diagnostic file under `dataset_dir`;
 - exposes that exact path to the diagnostic thread;
 - deletes only that owned path on discard/no-save;
-- moves it atomically to `episode_N/motor6_diagnostics.jsonl` only when the
-  attempt is committed for saving;
+- moves it atomically to `episode_N/motor6_diagnostics.jsonl` only after every
+  MP4 and the HDF5 file has been written and validated;
 - is idempotent under repeated cleanup.
 
 MP4 and HDF5 generation remains after an attempt is accepted for saving, so `d`
 cannot create either output. The final episode directory is not created by a
-discarded attempt.
+discarded attempt. `EpisodeIndexDecision` separately records permission to
+proceed and explicit authority to replace an existing episode; a newly absent
+path never implicitly grants overwrite authority.
 
 ## Error handling
 
 - If return-to-start fails during `d`, do not declare the recorder ready for the
   next attempt. Escalate to the existing no-save safe sleep exit.
 - Always stop and join the diagnostic thread before deleting or committing its
-  artifact.
+  artifact. Diagnostic interval waits are interruptible, and the worker checks
+  its stop event between every bounded register read.
 - If artifact cleanup fails, report the exact owned path and exit through safe
   no-save cleanup instead of mixing attempts.
-- `s` remains authoritative during recording or discard return.
+- `s` remains authoritative during recording and both return phases, while
+  never interrupting an active robot return motion.
 - Keyboard and pedal listener lifetimes remain process-scoped and are unchanged.
 
 ## Verification
@@ -158,7 +177,13 @@ Automated tests must cover:
 6. attempt diagnostics are deleted on discard and atomically committed on save;
 7. the same episode number and start pose are reused after retry;
 8. no HDF5 or MP4 path is created by the discard path;
-9. existing pedal, trigger, safe-stop, PTY, and full test suites remain green.
+9. `gripper` mode automatically begins a fresh attempt after retry;
+10. both return phases defer `s` wakeup until the non-daemon motion thread is
+    joined, while no-save state is set immediately;
+11. teleoperation modes are restored before retry and diagnostic sampling is
+    interruptible;
+12. overwrite authority is distinct from permission to proceed;
+13. existing pedal, trigger, safe-stop, PTY, and full test suites remain green.
 
 Real-hardware verification is a separate, explicitly authorized step after the
 implementation passes offline review.
