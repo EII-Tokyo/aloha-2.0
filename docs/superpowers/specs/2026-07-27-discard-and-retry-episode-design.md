@@ -187,3 +187,39 @@ Automated tests must cover:
 
 Real-hardware verification is a separate, explicitly authorized step after the
 implementation passes offline review.
+
+## Hardware-test correction: bounded return preparation
+
+The first real `d` test exposed a second failure mode before the motion worker
+starts. The optional motor diagnostic worker was issuing hundreds of register
+service requests per second across four robots, including current-related
+registers that the `aloha_wx250s` leader motors do not expose. After `d` stopped
+sampling, a return-preparation operating-mode request entered the congested SDK
+service path. The Interbotix helper waited for its future without a timeout, so
+the controller remained in `RETURNING_TO_RETRY` indefinitely and no return
+motion began.
+
+The correction uses three defenses:
+
+1. Motor diagnostics are opt-in instead of enabled by default. When explicitly
+   enabled, their default rate is reduced and leader sampling omits
+   `Present_Current`, `Current_Limit`, and `Goal_Current`; follower sampling
+   retains those registers because `aloha_vx300s` supports current telemetry.
+   A timed-out diagnostic future is cancelled so it cannot accumulate as stale
+   work.
+2. Return-preparation operating-mode and torque calls use the native
+   Interbotix future plus `wait_until_future_complete(..., timeout_sec=...)`.
+   An unfinished or failed future raises a descriptive exception. No detached
+   wrapper thread is used because Python cannot safely cancel a thread that is
+   blocked inside a hardware service.
+3. Return preparation fails closed: the first mode or torque failure prevents
+   creation of the motion worker, marks the attempt no-save, and leaves through
+   the existing sleep cleanup. It must never print retry-ready or expose
+   `WAITING_FOR_B` after a timeout.
+
+Automated correction tests must prove that unfinished futures are cancelled and
+raise within the bound, preparation failures prevent later motion setup,
+leader/follower diagnostic register sets differ correctly, diagnostics default
+to off, and the full existing suite remains green. Real-hardware verification
+must use `--start-trigger b`, confirm `d` returns to the selected pose, and
+confirm the discarded attempt does not create an episode.
