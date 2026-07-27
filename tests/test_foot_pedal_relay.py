@@ -9,6 +9,7 @@ from aloha.foot_pedal_relay import (
     PedalRelay,
     PersistentSshTransport,
     build_ssh_command,
+    deduplicate_device_paths,
 )
 
 
@@ -160,3 +161,18 @@ def test_broken_pipe_drops_press_and_closes_process():
     assert transport.ensure_connected(now=0.0)
     assert not transport.send("b", now=1.0)
     assert process.returncode == -15
+
+
+def test_device_paths_are_deduplicated_by_real_event_node(tmp_path):
+    event3 = tmp_path / "event3"
+    event7 = tmp_path / "event7"
+    event3.touch()
+    event7.touch()
+    usb3 = tmp_path / "usb-port7-event-kbd"
+    usbv2_3 = tmp_path / "usbv2-port7-event-kbd"
+    usb7 = tmp_path / "usb-port8-event-kbd"
+    usb3.symlink_to(event3)
+    usbv2_3.symlink_to(event3)
+    usb7.symlink_to(event7)
+
+    assert deduplicate_device_paths([usbv2_3, usb7, usb3]) == [usb3, usb7]

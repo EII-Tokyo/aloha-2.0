@@ -24,6 +24,7 @@ from aloha.foot_pedal_relay import (
     PedalRelay,
     PersistentSshTransport,
     build_ssh_command,
+    deduplicate_device_paths,
 )
 
 
@@ -36,11 +37,11 @@ def _request_stop(signum, frame) -> None:
 
 
 def keyboard_candidates() -> list[Path]:
-    return [
+    return deduplicate_device_paths([
         Path(path)
         for path in sorted(glob.glob("/dev/input/by-path/*event-kbd"))
         if Path(path).exists()
-    ]
+    ])
 
 
 def identify_pedal(timeout: float) -> Path:

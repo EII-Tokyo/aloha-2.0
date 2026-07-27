@@ -5,11 +5,21 @@ from __future__ import annotations
 import subprocess
 import threading
 from enum import Enum
+from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 
 EV_KEY = 1
 KEY_B = 48
+
+
+def deduplicate_device_paths(paths: Sequence[Path]) -> list[Path]:
+    """Return one stable alias for each underlying event device."""
+    selected: dict[Path, Path] = {}
+    for path in sorted(paths):
+        real_device = path.resolve()
+        selected.setdefault(real_device, path)
+    return sorted(selected.values())
 
 
 class ForwardResult(Enum):
