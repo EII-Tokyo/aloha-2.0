@@ -337,9 +337,87 @@ def test_main_wires_proceed_separately_from_confirmed_overwrite_authority():
 
     assert "episode_decision = check_episode_index(" in main_source
     assert "if not episode_decision.proceed:" in main_source
-    assert "allow_existing=episode_decision.allow_existing" in main_source
+    assert "allow_existing = episode_decision.allow_existing" in main_source
+    assert "allow_existing=allow_existing" in main_source
+    assert "allow_existing=episode_decision.allow_existing" not in main_source
     assert "allow_existing_destination=allow_existing" in capture
     assert "overwrite=overwrite" not in main_source
+
+
+def test_capture_skips_sleep_only_after_verified_normal_save():
+    source = RECORDER.read_text(encoding="utf-8")
+    capture = source.split("def capture_one_episode(", 1)[1].split(
+        "def get_auto_index(",
+        1,
+    )[0]
+
+    initialized = capture.index("continue_session_after_save = False")
+    capture_try = capture.index("\n    try:")
+    hdf5_validation = capture.index("HDF5 文件已确认存在")
+    diagnostic_commit = capture.index("artifact.commit_into_existing(")
+    verified_normal_save = capture.index("continue_session_after_save = True")
+    final_cleanup = capture.index("\n    finally:", verified_normal_save)
+
+    assert initialized < capture_try
+    assert capture.count("continue_session_after_save = True") == 1
+    assert hdf5_validation < diagnostic_commit < verified_normal_save < final_cleanup
+    assert (
+        "if not STOP_AND_SAVE_EVENT.is_set():\n"
+        "            continue_session_after_save = True"
+    ) in capture[diagnostic_commit:final_cleanup]
+    assert (
+        "if not SKIP_SLEEP_EVENT.is_set() and not continue_session_after_save:"
+        in capture[final_cleanup:]
+    )
+
+
+def test_main_continues_with_first_available_successor_after_completed_save():
+    source = RECORDER.read_text(encoding="utf-8")
+    main_source = source.split("def main(args:", 1)[1].split(
+        'if __name__ == "__main__":',
+        1,
+    )[0]
+    ok_branch = main_source.split('if status == "OK":', 1)[1].split(
+        'elif status == "ABORT_SAVE":',
+        1,
+    )[0]
+
+    complete_save = ok_branch.index("_TRIGGER_CONTROLLER.complete_save()")
+    find_successor = ok_branch.index("find_next_available_episode_index(")
+    continue_loop = ok_branch.index("continue")
+
+    assert "find_next_available_episode_index" in source.split(
+        "from aloha.episode_attempt import (",
+        1,
+    )[1].split(")", 1)[0]
+    assert "if not _TRIGGER_CONTROLLER.complete_save():" in ok_branch
+    assert "保存完成，但无法重置触发状态；安全退出" in ok_branch
+    assert "break" in ok_branch[:find_successor]
+    assert complete_save < find_successor < continue_loop
+    assert "start_index=episode_idx + 1" in ok_branch
+    assert 'dataset_name = f"episode_{episode_idx}"' in ok_branch
+    assert "allow_existing = False" in ok_branch
+    assert "下一条 episode" in ok_branch
+    assert "等待按 b 开始下一条" in ok_branch
+
+
+def test_main_preserves_explicit_exit_statuses():
+    source = RECORDER.read_text(encoding="utf-8")
+    main_source = source.split("def main(args:", 1)[1].split(
+        'if __name__ == "__main__":',
+        1,
+    )[0]
+    abort_save = main_source.split('elif status == "ABORT_SAVE":', 1)[1].split(
+        'elif status == "ABORT_NO_SAVE":',
+        1,
+    )[0]
+    abort_no_save = main_source.split('elif status == "ABORT_NO_SAVE":', 1)[1].split(
+        "finally:",
+        1,
+    )[0]
+
+    assert "break" in abort_save
+    assert "break" in abort_no_save
 
 
 def test_script_wires_one_shared_command_lock_and_post_save_diagnostic_commit():
