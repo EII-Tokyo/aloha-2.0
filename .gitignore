@@ -49,3 +49,6 @@ aloha_data/
 # Remote foot-pedal runtime state
 /.runtime/
 /deploy/foot_pedal/foot-pedal.env
+
+# Temporary isolated development worktrees
+/.worktrees/
