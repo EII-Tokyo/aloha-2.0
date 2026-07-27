@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import threading
 
 import pytest
 
@@ -35,6 +36,52 @@ def test_claim_release_is_idempotent_for_owned_entry(tmp_path):
     assert claim.release() is True
     assert claim.release() is True
     assert not claim.claim_path.exists()
+
+
+def test_claim_release_serializes_with_a_successor_acquire(tmp_path, monkeypatch):
+    claim = EpisodeClaim.acquire(tmp_path, 4)
+    token_read = threading.Event()
+    allow_release = threading.Event()
+    successor_acquired = threading.Event()
+    original_read_text = Path.read_text
+
+    def blocking_read_text(path, *args, **kwargs):
+        token = original_read_text(path, *args, **kwargs)
+        if path == claim.claim_path and threading.current_thread().name == "release":
+            token_read.set()
+            assert allow_release.wait(timeout=2)
+        return token
+
+    monkeypatch.setattr(Path, "read_text", blocking_read_text)
+    release_result = []
+    successor = []
+    release_thread = threading.Thread(
+        target=lambda: release_result.append(claim.release()),
+        name="release",
+    )
+    acquire_thread = threading.Thread(
+        target=lambda: (
+            successor.append(EpisodeClaim.acquire(tmp_path, 4)),
+            successor_acquired.set(),
+        ),
+        name="successor",
+    )
+
+    release_thread.start()
+    assert token_read.wait(timeout=2)
+    claim.claim_path.unlink()
+    acquire_thread.start()
+    try:
+        assert not successor_acquired.wait(timeout=0.2)
+    finally:
+        allow_release.set()
+        release_thread.join(timeout=2)
+        acquire_thread.join(timeout=2)
+
+    assert release_result == [False]
+    assert successor_acquired.is_set()
+    assert successor[0].claim_path.read_text(encoding="utf-8") == successor[0].owner_token
+    successor[0].release()
 
 
 @pytest.mark.parametrize("entry_kind", ["dangling", "directory"])

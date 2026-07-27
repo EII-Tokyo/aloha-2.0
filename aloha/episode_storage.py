@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +28,23 @@ def _path_entry_exists(path: Path) -> bool:
     return True
 
 
+@contextmanager
+def _dataset_lock(dataset_dir: Path):
+    lock_path = dataset_dir / ".aloha-recording.lock"
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    lock_fd = os.open(lock_path, flags, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
 @dataclass
 class EpisodeClaim:
     """An exclusive, token-identified claim on one episode index."""
@@ -35,6 +53,7 @@ class EpisodeClaim:
     index: int
     claim_path: Path
     owner_token: str
+    _claim_identity: tuple[int, int]
     _released: bool = False
 
     @classmethod
@@ -49,49 +68,58 @@ class EpisodeClaim:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_CLOEXEC"):
             flags |= os.O_CLOEXEC
-        try:
-            claim_fd = os.open(claim_path, flags, 0o600)
-        except FileExistsError as exc:
-            raise EpisodeClaimCollision(
-                f"episode {index} is already claimed"
-            ) from exc
-
-        try:
-            os.write(claim_fd, owner_token.encode("utf-8"))
-        except BaseException:
-            os.close(claim_fd)
+        with _dataset_lock(dataset_path):
             try:
-                if claim_path.read_text(encoding="utf-8") == owner_token:
-                    claim_path.unlink()
-            except (FileNotFoundError, IsADirectoryError, OSError):
-                pass
-            raise
-        else:
-            os.close(claim_fd)
+                claim_fd = os.open(claim_path, flags, 0o600)
+            except FileExistsError as exc:
+                raise EpisodeClaimCollision(
+                    f"episode {index} is already claimed"
+                ) from exc
+
+            try:
+                os.write(claim_fd, owner_token.encode("utf-8"))
+                claim_stat = os.fstat(claim_fd)
+            except BaseException:
+                os.close(claim_fd)
+                try:
+                    if claim_path.read_text(encoding="utf-8") == owner_token:
+                        claim_path.unlink()
+                except (FileNotFoundError, IsADirectoryError, OSError):
+                    pass
+                raise
+            else:
+                os.close(claim_fd)
 
         return cls(
             dataset_dir=dataset_path,
             index=index,
             claim_path=claim_path,
             owner_token=owner_token,
+            _claim_identity=(claim_stat.st_dev, claim_stat.st_ino),
         )
 
     def release(self) -> bool:
         """Remove this claim only while its exact owner token is present."""
         if self._released:
             return True
-        try:
-            token = self.claim_path.read_text(encoding="utf-8")
-        except (FileNotFoundError, IsADirectoryError, OSError):
-            return False
-        if token != self.owner_token:
-            return False
-        try:
-            self.claim_path.unlink()
-        except (FileNotFoundError, IsADirectoryError, OSError):
-            return False
-        self._released = True
-        return True
+        with _dataset_lock(self.dataset_dir):
+            try:
+                token = self.claim_path.read_text(encoding="utf-8")
+                claim_stat = self.claim_path.lstat()
+            except (FileNotFoundError, IsADirectoryError, OSError):
+                return False
+            if (
+                token != self.owner_token
+                or (claim_stat.st_dev, claim_stat.st_ino)
+                != self._claim_identity
+            ):
+                return False
+            try:
+                self.claim_path.unlink()
+            except (FileNotFoundError, IsADirectoryError, OSError):
+                return False
+            self._released = True
+            return True
 
     def __enter__(self) -> "EpisodeClaim":
         return self
