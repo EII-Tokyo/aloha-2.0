@@ -184,7 +184,7 @@ Run:
 ```bash
 docker exec aloha2-collect sh -lc \
   'cd /root/interbotix_ws/src/aloha && pytest -q \
-   tests/test_record_trigger.py tests/test_record_jpeg_pipeline.py'
+   tests/test_record_trigger.py scripts/test_record_jpeg_pipeline.py'
 ```
 
 Expected: all tests pass; no ROS node is initialized.
@@ -389,7 +389,7 @@ docker exec aloha2-collect sh -lc \
   'cd /root/interbotix_ws/src/aloha && pytest -q \
    tests/test_remote_trigger.py tests/test_record_trigger.py \
    tests/test_foot_pedal_relay.py tests/test_remote_pedal_artifacts.py \
-   tests/test_record_jpeg_pipeline.py'
+   scripts/test_record_jpeg_pipeline.py'
 git diff --check
 ```
 
