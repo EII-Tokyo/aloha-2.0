@@ -66,6 +66,21 @@ def test_filter_rejects_other_key_and_event_type():
     assert not event_filter.accept(key_event(event_type=2), now=1.0)
 
 
+def test_filter_accepts_configured_mouse_button_code():
+    event_filter = PedalEventFilter(debounce_seconds=0.4, event_code=272)
+
+    assert event_filter.accept(key_event(code=272), now=1.0)
+    assert not event_filter.accept(key_event(code=KEY_B), now=1.5)
+
+
+def test_relay_forwards_configured_mouse_button_as_b():
+    transport = FakeTransport()
+    relay = PedalRelay(transport, event_code=272)
+
+    assert relay.process_event(key_event(code=272), now=1.0) is ForwardResult.SENT
+    assert transport.writes == [("b", 1.0)]
+
+
 def test_disconnected_transport_drops_instead_of_replaying():
     transport = FakeTransport(connected=False)
     relay = PedalRelay(transport, debounce_seconds=0.4)

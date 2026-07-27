@@ -33,14 +33,15 @@ class ForwardResult(Enum):
 
 
 class PedalEventFilter:
-    def __init__(self, debounce_seconds: float = 0.4):
+    def __init__(self, debounce_seconds: float = 0.4, *, event_code: int = KEY_B):
         if debounce_seconds < 0:
             raise ValueError("debounce_seconds must not be negative")
         self._debounce_seconds = debounce_seconds
+        self._event_code = event_code
         self._last_press = float("-inf")
 
     def accept(self, event, *, now: float) -> bool:
-        if event.type != EV_KEY or event.code != KEY_B or event.value != 1:
+        if event.type != EV_KEY or event.code != self._event_code or event.value != 1:
             return False
         if now - self._last_press < self._debounce_seconds:
             return False
@@ -49,9 +50,15 @@ class PedalEventFilter:
 
 
 class PedalRelay:
-    def __init__(self, transport, *, debounce_seconds: float = 0.4):
+    def __init__(
+        self,
+        transport,
+        *,
+        debounce_seconds: float = 0.4,
+        event_code: int = KEY_B,
+    ):
         self._transport = transport
-        self._filter = PedalEventFilter(debounce_seconds)
+        self._filter = PedalEventFilter(debounce_seconds, event_code=event_code)
 
     def process_event(self, event, *, now: float) -> Optional[ForwardResult]:
         if not self._filter.accept(event, now=now):

@@ -234,16 +234,20 @@ ssh eii@192.168.1.101 \
 
 安装完成时服务仍是 disabled，不会接收或转发任何脚踏事件。
 
-### 识别脚踏板并启用服务
+### 配置脚踏板并启用服务
 
-101 上有两个型号相同的 Logitech 接收器，因此必须用一次物理按压绑定稳定
-设备路径。识别时的按压不会转发到采集程序：
+101 上有两个型号相同的 Logitech 接收器。当前脚踏板已经实机确认从稳定路径
+`pci-0000:00:14.0-usb-0:8:1.1-event-mouse` 上报 `EV_KEY` 的
+`BTN_LEFT`（数值 272），桌面环境才会把它映射为字符 `b`。后台服务必须监听
+原始设备路径和原始事件码，不依赖当前焦点窗口：
 
 ```bash
-ssh -t eii@192.168.1.101 \
-  'sudo -n /usr/bin/python3 /opt/aloha-foot-pedal/scripts/foot_pedal_relay.py \
-   --enroll --timeout 30 --output /etc/aloha-foot-pedal.env'
-# 出现等待提示后踩一次脚踏板
+ssh eii@192.168.1.101 \
+  'printf "%s\n" \
+   "PEDAL_DEVICE=/dev/input/by-path/pci-0000:00:14.0-usb-0:8:1.1-event-mouse" \
+   "PEDAL_EVENT_CODE=272" | \
+   sudo -n tee /etc/aloha-foot-pedal.env >/dev/null && \
+   sudo -n chmod 0600 /etc/aloha-foot-pedal.env'
 
 ssh eii@192.168.1.101 \
   'sudo -n systemctl enable --now aloha-foot-pedal.service && \
@@ -287,8 +291,9 @@ ssh eii@192.168.1.101 \
   'sudo -n systemctl disable --now aloha-foot-pedal.service'
 ```
 
-如果更换 USB 接口或接收器，先停止服务，再重新执行识别和启用步骤。不要手工
-把两个键盘设备同时填入配置，否则普通键盘输入 `b` 也可能触发采集。
+如果更换 USB 接口或接收器，先停止服务，重新监听原始 evdev 事件，确认新的
+稳定设备路径和事件码后再修改配置并启用。不要把普通键盘设备填入配置，否则
+普通键盘输入可能触发采集。
 
 
 - Visualize episodes  #

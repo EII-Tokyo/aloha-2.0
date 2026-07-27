@@ -109,7 +109,7 @@ its socket during shutdown.
 
 The relay uses Python `evdev` and accepts exactly one enrolled device path. It:
 
-- accepts `EV_KEY`, `KEY_B`, value `1` only;
+- accepts `EV_KEY`, one configured event code, and value `1` only;
 - ignores release (`0`) and repeat (`2`);
 - applies a configurable monotonic debounce, defaulting to 400 ms;
 - writes one `b` line to a persistent SSH subprocess;
@@ -118,7 +118,10 @@ The relay uses Python `evdev` and accepts exactly one enrolled device path. It:
 - never queues or replays historical presses.
 
 The SSH destination and fixed remote command are configuration values, not
-shell fragments assembled from pedal input.
+shell fragments assembled from pedal input. The event code defaults to
+`KEY_B` for keyboard-style pedals. Physical inspection on machine 101 showed
+that the installed pedal reports `BTN_LEFT` (272) from its mouse interface, so
+that deployment configures both the stable mouse event path and code 272.
 
 ### Device enrollment and permissions
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read one enrolled USB pedal and relay KEY_B presses to machine 103."""
+"""Read one enrolled USB pedal event and relay it as b to machine 103."""
 
 from __future__ import annotations
 
@@ -105,9 +105,13 @@ def write_environment(path: Path, device: Path) -> None:
         raise
 
 
-def run_relay(device_path: Path, ssh_host: str, debounce: float) -> int:
+def run_relay(device_path: Path, ssh_host: str, debounce: float, event_code: int) -> int:
     transport = PersistentSshTransport(build_ssh_command(ssh_host))
-    relay = PedalRelay(transport, debounce_seconds=debounce)
+    relay = PedalRelay(
+        transport,
+        debounce_seconds=debounce,
+        event_code=event_code,
+    )
     device = None
     try:
         while not _STOP:
@@ -150,6 +154,7 @@ def main() -> int:
     parser.add_argument("--device", type=Path)
     parser.add_argument("--ssh-host", default="aloha")
     parser.add_argument("--debounce", type=float, default=0.4)
+    parser.add_argument("--event-code", type=int, default=ecodes.KEY_B)
     parser.add_argument("--enroll", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--timeout", type=float, default=30.0)
@@ -166,7 +171,7 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
-    return run_relay(args.device, args.ssh_host, args.debounce)
+    return run_relay(args.device, args.ssh_host, args.debounce, args.event_code)
 
 
 if __name__ == "__main__":
