@@ -25,6 +25,7 @@ from aloha.foot_pedal_relay import (
     PersistentSshTransport,
     build_ssh_command,
     deduplicate_device_paths,
+    open_input_devices,
 )
 
 
@@ -48,7 +49,8 @@ def identify_pedal(timeout: float) -> Path:
     candidates = keyboard_candidates()
     if not candidates:
         raise RuntimeError("no /dev/input/by-path keyboard devices are readable")
-    devices = {InputDevice(str(path)): path for path in candidates}
+    device_paths = open_input_devices(candidates, InputDevice)
+    devices = [device for device, _ in device_paths]
     deadline = time.monotonic() + timeout
     try:
         while time.monotonic() < deadline:
@@ -66,7 +68,11 @@ def identify_pedal(timeout: float) -> Path:
                         and event.code == ecodes.KEY_B
                         and event.value == 1
                     ):
-                        sources.add(devices[device])
+                        sources.update(
+                            path
+                            for opened_device, path in device_paths
+                            if opened_device is device
+                        )
             if len(sources) == 1:
                 return sources.pop()
             if len(sources) > 1:

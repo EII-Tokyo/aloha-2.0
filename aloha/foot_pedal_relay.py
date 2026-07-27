@@ -22,6 +22,11 @@ def deduplicate_device_paths(paths: Sequence[Path]) -> list[Path]:
     return sorted(selected.values())
 
 
+def open_input_devices(paths: Sequence[Path], factory: Callable) -> list[tuple[object, Path]]:
+    """Open paths without requiring evdev device handles to be hashable."""
+    return [(factory(str(path)), path) for path in paths]
+
+
 class ForwardResult(Enum):
     SENT = "sent"
     DROPPED = "dropped"

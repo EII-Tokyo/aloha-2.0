@@ -10,6 +10,7 @@ from aloha.foot_pedal_relay import (
     PersistentSshTransport,
     build_ssh_command,
     deduplicate_device_paths,
+    open_input_devices,
 )
 
 
@@ -176,3 +177,20 @@ def test_device_paths_are_deduplicated_by_real_event_node(tmp_path):
     usb7.symlink_to(event7)
 
     assert deduplicate_device_paths([usbv2_3, usb7, usb3]) == [usb3, usb7]
+
+
+def test_open_input_devices_supports_unhashable_handles(tmp_path):
+    class UnhashableDevice:
+        __hash__ = None
+
+        def __init__(self, path):
+            self.path = path
+
+    paths = [tmp_path / "event3", tmp_path / "event7"]
+
+    pairs = open_input_devices(paths, UnhashableDevice)
+
+    assert [(pair[0].path, pair[1]) for pair in pairs] == [
+        (str(paths[0]), paths[0]),
+        (str(paths[1]), paths[1]),
+    ]
