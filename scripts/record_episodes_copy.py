@@ -34,6 +34,7 @@ from aloha import robot_utils as _robot_utils
 from aloha.local_pedal import DEFAULT_PEDAL_PATH, FootPedalListener
 from aloha.record_trigger import RecordingEvents, RecordingTriggerController, TriggerResult
 from aloha.remote_trigger import DEFAULT_SOCKET_PATH, TriggerSocketServer
+from aloha.safe_stop import SafeStopController
 
 import cv2
 import h5py
@@ -122,6 +123,10 @@ STOP_AND_SAVE_EVENT = threading.Event()  # 保存
 SKIP_SLEEP_EVENT = threading.Event()     # ★ 跳过 sleep（'s' 或 'r' 设置）
 RETURN_TO_START_EVENT = threading.Event()  # ★ 录制中按 b 键：回到初始位置并保存
 RECORDING_STARTED_EVENT = threading.Event()  # ★ 第一次按 b 键：开始真正写入 episode 数据
+_SAFE_STOP_CONTROLLER = SafeStopController(
+    STOP_NO_SAVE_EVENT,
+    SKIP_SLEEP_EVENT,
+)
 
 # ★ 记录 robot_base（为了 sleep.py 传参）
 _GLOBAL_ROBOT_BASE = None
@@ -447,12 +452,10 @@ def _choose_episode_start_arm_pose() -> Dict[str, object]:
 
 
 def _signal_handler(sig, frame):
-    """Ctrl+C：不保存当前 episode，随后调用 sleep.py 回到初始/sleep 位（与文件头说明一致）。"""
+    """First Ctrl+C requests a safe stop; the second unwinds a blocked main thread."""
     global _CTRL_C_SAVE_DIR
     _CTRL_C_SAVE_DIR = None
-    print("\n[Ctrl+C] 不保存本段数据，随后 sleep 回到初始位...")
-    STOP_NO_SAVE_EVENT.set()
-    # 不设置 SKIP_SLEEP_EVENT：finally 中会执行 sleep.py
+    _SAFE_STOP_CONTROLLER.handle_sigint()
 
 
 def _handle_b_trigger(source: str) -> TriggerResult:
@@ -486,7 +489,7 @@ def _handle_remote_trigger(command: str) -> None:
 def _keyboard_listener():
     """终端非阻塞监听：
     - 'm' 保存并 sleep
-    - 's' 不保存、不 sleep
+    - 's' 不保存并 sleep，然后退出
     - 'r' 保存、不 sleep
     - in --start-trigger b mode, first 'b' starts recording
     - while recording, 'b' returns to start and saves; whether the return segment is saved is controlled by args
@@ -509,9 +512,12 @@ def _keyboard_listener():
                 STOP_AND_SAVE_EVENT.set()
                 break
             elif ch == 's':
-                print("\n[s] 立即停止：不保存且不回 sleep 位...")
+                _SAFE_STOP_CONTROLLER.request_from_s()
+                break
+            elif ch == 'r':
+                print("\n[r] 保存数据并退出，不回 sleep 位...")
                 SKIP_SLEEP_EVENT.set()
-                STOP_NO_SAVE_EVENT.set()
+                STOP_AND_SAVE_EVENT.set()
                 break
             elif ch == 'b':
                 result = _handle_b_trigger("keyboard")
@@ -963,7 +969,7 @@ def capture_one_episode(
     采集一条 episode。返回值：
       - "OK"：完成并保存
       - "ABORT_SAVE"：按 m/r 触发，已保存（m 会 sleep，r 不 sleep）
-      - "ABORT_NO_SAVE"：Ctrl+C 或 s 触发，不保存（Ctrl+C 会 sleep，s 不 sleep）
+      - "ABORT_NO_SAVE"：Ctrl+C 或 s 触发，不保存并 sleep
     """
     IS_MOBILE = config.get("base", False)
     DT = 1 / config.get("fps", 50)
@@ -1816,4 +1822,7 @@ if __name__ == "__main__":
         motor6_diagnostics=True,
     )
 
-    main(vars(parser.parse_args()))
+    try:
+        main(vars(parser.parse_args()))
+    except KeyboardInterrupt:
+        print("\n[shutdown] 安全停止完成。")
