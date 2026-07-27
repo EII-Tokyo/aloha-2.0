@@ -30,6 +30,9 @@ if str(_REPO_ROOT) not in sys.path:
 import dm_env
 from aloha.real_env import get_action, make_real_env
 from aloha import robot_utils as _robot_utils
+from aloha.record_trigger import RecordingEvents, RecordingTriggerController, TriggerResult
+from aloha.remote_trigger import DEFAULT_SOCKET_PATH, TriggerSocketServer
+
 import cv2
 import h5py
 from interbotix_common_modules.common_robot.robot import (
@@ -131,6 +134,7 @@ _SAVE_RETURN_TO_START_DATA_ON_B = True
 #   - gripper: 默认。opening_ceremony 中两只 leader 夹爪同时闭合后开始采集。
 #   - b: 保持按 b 开始采集、再次按 b 结束并回到初始位置。
 _START_RECORDING_TRIGGER = "gripper"
+_TRIGGER_CONTROLLER = None
 ARM_JOINT_NAMES = [
     "waist",
     "shoulder",
@@ -449,6 +453,34 @@ def _signal_handler(sig, frame):
     # 不设置 SKIP_SLEEP_EVENT：finally 中会执行 sleep.py
 
 
+def _handle_b_trigger(source: str) -> TriggerResult:
+    """Route every local or remote b command through one atomic controller."""
+    controller = _TRIGGER_CONTROLLER
+    if controller is None:
+        print(f"\n[{source}] 触发控制器尚未就绪，忽略 b。")
+        return TriggerResult.IGNORED
+
+    result = controller.handle_b()
+    if result is TriggerResult.STARTED:
+        print("\n[b] 开始采集 episode 数据。再次按 b 将结束采集并回到初始位置...")
+    elif result is TriggerResult.WRONG_START_MODE:
+        print("\n[b] 当前为双夹爪闭合开始采集模式；采集开始后按 b 才会结束并回到初始位置。")
+    elif result is TriggerResult.STOPPED:
+        if _SAVE_RETURN_TO_START_DATA_ON_B:
+            print("\n[b] 回到初始位置并保存数据（包含回到初始位置的过程）...")
+        else:
+            print("\n[b] 回到初始位置并保存数据（不保存回到初始位置的过程）...")
+    return result
+
+
+def _handle_remote_trigger(command: str) -> None:
+    if command != "b":
+        print(f"[remote-trigger] 忽略不支持的命令：{command!r}")
+        return
+    result = _handle_b_trigger("remote-trigger")
+    print(f"[remote-trigger] b -> {result.value}")
+
+
 def _keyboard_listener():
     """终端非阻塞监听：
     - 'm' 保存并 sleep
@@ -480,21 +512,9 @@ def _keyboard_listener():
                 STOP_NO_SAVE_EVENT.set()
                 break
             elif ch == 'b':
-                if not RECORDING_STARTED_EVENT.is_set():
-                    if _START_RECORDING_TRIGGER == "b":
-                        print("\n[b] 开始采集 episode 数据。再次按 b 将结束采集并回到初始位置...")
-                        RECORDING_STARTED_EVENT.set()
-                    else:
-                        print("\n[b] 当前为双夹爪闭合开始采集模式；采集开始后按 b 才会结束并回到初始位置。")
-                    continue
-                if _SAVE_RETURN_TO_START_DATA_ON_B:
-                    print("\n[b] 回到初始位置并保存数据（包含回到初始位置的过程）...")
-                else:
-                    print("\n[b] 回到初始位置并保存数据（不保存回到初始位置的过程）...")
-                RETURN_TO_START_EVENT.set()  # 按 b 始终回到初始位置
-                STOP_AND_SAVE_EVENT.set()  # 标记需要保存
-                SKIP_SLEEP_EVENT.set()  # 不执行 sleep
-                break
+                result = _handle_b_trigger("keyboard")
+                if result is TriggerResult.STOPPED:
+                    break
     except Exception as e:
         print(f"[keyboard] 监听异常：{e}")
     finally:
@@ -1594,6 +1614,7 @@ def main(args: Dict[str, any]) -> None:
     global _SAVE_RETURN_TO_START_DATA_ON_B
     global _START_RECORDING_TRIGGER
     global _FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES
+    global _TRIGGER_CONTROLLER
     torque_base = args.get("enable_base_torque", False)
     gravity_compensation = args.get("gravity_compensation", False)
     continuous_roll_joints = bool(args.get("continuous_roll_joints", True))
@@ -1611,6 +1632,17 @@ def main(args: Dict[str, any]) -> None:
     STOP_NO_SAVE_EVENT.clear()
     STOP_AND_SAVE_EVENT.clear()
     SKIP_SLEEP_EVENT.clear()
+
+    _TRIGGER_CONTROLLER = RecordingTriggerController(
+        RecordingEvents(
+            recording_started=RECORDING_STARTED_EVENT,
+            return_to_start=RETURN_TO_START_EVENT,
+            stop_and_save=STOP_AND_SAVE_EVENT,
+            stop_no_save=STOP_NO_SAVE_EVENT,
+            skip_sleep=SKIP_SLEEP_EVENT,
+        ),
+        start_trigger=_START_RECORDING_TRIGGER,
+    )
 
     base_path = Path(__file__).resolve().parent.parent / "config"
 
@@ -1646,30 +1678,34 @@ def main(args: Dict[str, any]) -> None:
     # ★ 注册 Ctrl+C 信号
     signal.signal(signal.SIGINT, _signal_handler)
 
-    # ★ 启动终端键盘监听（m/s/r）
-    kb_thread = threading.Thread(target=_keyboard_listener, daemon=True)
-    kb_thread.start()
+    trigger_socket = Path(args.get("trigger_socket", DEFAULT_SOCKET_PATH))
+    with TriggerSocketServer(trigger_socket, _handle_remote_trigger):
+        print(f"[remote-trigger] 监听 Unix socket：{trigger_socket}")
 
-    # ★ 主循环：只有在“正常完成且频率过低需要重采”时才会重试；其余两种退出都直接结束
-    while True:
-        status = capture_one_episode(
-            max_timesteps=max_timesteps,
-            dataset_dir=dataset_dir,
-            dataset_name=dataset_name,
-            overwrite=overwrite,
-            torque_base=torque_base,
-            gravity_compensation=gravity_compensation,
-            config=config,
-            continuous_roll_joints=continuous_roll_joints,
-            motor6_diagnostics=bool(args.get("motor6_diagnostics", True)),
-            motor6_diagnostics_rate_hz=float(args.get("motor6_diagnostics_rate_hz", 2.0)),
-        )
-        if status == "OK":
-            break
-        elif status == "ABORT_SAVE":
-            break
-        elif status == "ABORT_NO_SAVE":
-            break
+        # ★ 启动终端键盘监听（m/s/r）
+        kb_thread = threading.Thread(target=_keyboard_listener, daemon=True)
+        kb_thread.start()
+
+        # ★ 主循环：只有在“正常完成且频率过低需要重采”时才会重试；其余两种退出都直接结束
+        while True:
+            status = capture_one_episode(
+                max_timesteps=max_timesteps,
+                dataset_dir=dataset_dir,
+                dataset_name=dataset_name,
+                overwrite=overwrite,
+                torque_base=torque_base,
+                gravity_compensation=gravity_compensation,
+                config=config,
+                continuous_roll_joints=continuous_roll_joints,
+                motor6_diagnostics=bool(args.get("motor6_diagnostics", True)),
+                motor6_diagnostics_rate_hz=float(args.get("motor6_diagnostics_rate_hz", 2.0)),
+            )
+            if status == "OK":
+                break
+            elif status == "ABORT_SAVE":
+                break
+            elif status == "ABORT_NO_SAVE":
+                break
 
 
 if __name__ == "__main__":
@@ -1688,6 +1724,11 @@ if __name__ == "__main__":
             "'gripper' starts after both leader grippers are closed in opening_ceremony (default); "
             "'b' keeps the old first-b-to-start behavior while follower follows before recording."
         ),
+    )
+    parser.add_argument(
+        "--trigger-socket",
+        default=str(DEFAULT_SOCKET_PATH),
+        help="Private Unix socket used by the remote foot-pedal relay.",
     )
     parser.add_argument(
         "--random-start-positions",
