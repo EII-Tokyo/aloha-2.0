@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 
 class TriggerResult(Enum):
     STARTED = "started"
     STOPPED = "stopped"
+    DISCARD_STARTED = "discard_started"
+    NOT_RECORDING = "not_recording"
     WRONG_START_MODE = "wrong_start_mode"
     IGNORED = "ignored"
+
+
+class RecordingPhase(Enum):
+    WAITING_FOR_B = "waiting_for_b"
+    RECORDING = "recording"
+    RETURNING_TO_RETRY = "returning_to_retry"
+    RETURNING_TO_SAVE = "returning_to_save"
 
 
 @dataclass(frozen=True)
@@ -21,12 +30,14 @@ class RecordingEvents:
     stop_and_save: threading.Event
     stop_no_save: threading.Event
     skip_sleep: threading.Event
+    discard_and_retry: threading.Event = field(default_factory=threading.Event)
 
     @classmethod
     def create(cls) -> "RecordingEvents":
         return cls(
             recording_started=threading.Event(),
             return_to_start=threading.Event(),
+            discard_and_retry=threading.Event(),
             stop_and_save=threading.Event(),
             stop_no_save=threading.Event(),
             skip_sleep=threading.Event(),
@@ -34,7 +45,7 @@ class RecordingEvents:
 
 
 class RecordingTriggerController:
-    """Apply an atomic `b` transition to the recorder's existing events."""
+    """Apply atomic `b`/`d` transitions to the recorder's retry state machine."""
 
     def __init__(self, events: RecordingEvents, *, start_trigger: str):
         if start_trigger not in {"b", "gripper"}:
@@ -42,25 +53,75 @@ class RecordingTriggerController:
         self._events = events
         self._start_trigger = start_trigger
         self._lock = threading.Lock()
-        self._stopped = False
+        self._phase = RecordingPhase.WAITING_FOR_B
+
+    @property
+    def phase(self) -> RecordingPhase:
+        with self._lock:
+            return self._phase
+
+    def _sync_external_recording_start(self) -> None:
+        if (
+            self._phase is RecordingPhase.WAITING_FOR_B
+            and self._events.recording_started.is_set()
+        ):
+            self._phase = RecordingPhase.RECORDING
 
     def handle_b(self) -> TriggerResult:
         with self._lock:
             if (
-                self._stopped
-                or self._events.stop_and_save.is_set()
+                self._events.stop_and_save.is_set()
                 or self._events.stop_no_save.is_set()
             ):
                 return TriggerResult.IGNORED
 
-            if not self._events.recording_started.is_set():
+            self._sync_external_recording_start()
+
+            if self._phase is RecordingPhase.WAITING_FOR_B:
                 if self._start_trigger != "b":
                     return TriggerResult.WRONG_START_MODE
                 self._events.recording_started.set()
+                self._phase = RecordingPhase.RECORDING
                 return TriggerResult.STARTED
+
+            if self._phase is not RecordingPhase.RECORDING:
+                return TriggerResult.IGNORED
 
             self._events.return_to_start.set()
             self._events.stop_and_save.set()
             self._events.skip_sleep.set()
-            self._stopped = True
+            self._phase = RecordingPhase.RETURNING_TO_SAVE
             return TriggerResult.STOPPED
+
+    def handle_d(self) -> TriggerResult:
+        with self._lock:
+            if (
+                self._events.stop_and_save.is_set()
+                or self._events.stop_no_save.is_set()
+            ):
+                return TriggerResult.IGNORED
+
+            self._sync_external_recording_start()
+
+            if self._phase is RecordingPhase.WAITING_FOR_B:
+                return TriggerResult.NOT_RECORDING
+            if self._phase is not RecordingPhase.RECORDING:
+                return TriggerResult.IGNORED
+
+            self._events.return_to_start.set()
+            self._events.discard_and_retry.set()
+            self._phase = RecordingPhase.RETURNING_TO_RETRY
+            return TriggerResult.DISCARD_STARTED
+
+    def complete_retry(self) -> None:
+        with self._lock:
+            if (
+                self._phase is not RecordingPhase.RETURNING_TO_RETRY
+                or self._events.stop_and_save.is_set()
+                or self._events.stop_no_save.is_set()
+            ):
+                return
+            self._events.recording_started.clear()
+            self._events.discard_and_retry.clear()
+            self._events.return_to_start.clear()
+            self._phase = RecordingPhase.WAITING_FOR_B
