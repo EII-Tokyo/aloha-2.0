@@ -63,6 +63,11 @@ def test_installer_requires_explicit_mode():
     assert "--dry-run or --apply" in result.stderr
 
 
+def test_installer_resolves_ssh_as_service_user():
+    text = INSTALLER.read_text(encoding="utf-8")
+    assert "runuser -u eii -- ssh -G aloha" in text
+
+
 def test_runtime_paths_are_ignored():
     text = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "/.runtime/" in text

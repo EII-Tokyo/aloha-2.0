@@ -73,7 +73,7 @@ if [[ $(hostname) != "ubuntu" ]]; then
     exit 1
 fi
 
-resolved_aloha=$(ssh -G aloha 2>/dev/null | awk '$1 == "hostname" {print $2; exit}')
+resolved_aloha=$(runuser -u eii -- ssh -G aloha 2>/dev/null | awk '$1 == "hostname" {print $2; exit}')
 if [[ "$resolved_aloha" != "192.168.1.103" ]]; then
     echo "refusing to install: SSH host aloha must resolve to 192.168.1.103" >&2
     exit 1
