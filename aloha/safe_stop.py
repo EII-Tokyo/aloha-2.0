@@ -7,6 +7,16 @@ import signal
 import threading
 from typing import Callable
 
+from aloha.record_trigger import RecordingPhase
+
+
+def should_defer_s_wakeup(phase: RecordingPhase) -> bool:
+    """Keep SIGINT out of robot return phases that own a motion thread."""
+    return phase in {
+        RecordingPhase.RETURNING_TO_RETRY,
+        RecordingPhase.RETURNING_TO_SAVE,
+    }
+
 
 def send_sigint_to_process() -> None:
     """Wake the main thread with a real signal, including during blocking waits."""
@@ -22,6 +32,7 @@ class SafeStopController:
         stop_and_save: threading.Event,
         skip_sleep: threading.Event,
         *,
+        lock: threading.RLock | None = None,
         interrupt_main: Callable[[], None] = send_sigint_to_process,
         logger: Callable[[str], None] = print,
     ) -> None:
@@ -30,7 +41,7 @@ class SafeStopController:
         self._skip_sleep = skip_sleep
         self._interrupt_main = interrupt_main
         self._logger = logger
-        self._lock = threading.Lock()
+        self._lock = lock or threading.RLock()
         self._s_interrupt_sent = False
         self._cleanup_started = False
 
@@ -48,7 +59,13 @@ class SafeStopController:
                 "\n[Ctrl+C] 请求安全停止：不保存数据，随后回到 sleep 位..."
             )
 
-    def request_from_s(self) -> None:
+    def request_from_s(self, *, wake_main: bool = True) -> None:
+        """Request authoritative no-save shutdown.
+
+        ``wake_main=False`` is used while the robot is already returning. That
+        motion loop will observe the stop event itself, avoiding a SIGINT that
+        could unwind while its background move thread is active.
+        """
         with self._lock:
             if self._cleanup_started:
                 self._logger(
@@ -65,7 +82,8 @@ class SafeStopController:
             self._logger(
                 "\n[s] 请求安全停止：不保存数据，随后回到 sleep 位并退出..."
             )
-            self._interrupt_main()
+            if wake_main:
+                self._interrupt_main()
 
     def request_save(self, *, skip_sleep: bool, source: str) -> bool:
         """Request a save unless no-save shutdown or cleanup already owns the run."""
@@ -81,6 +99,14 @@ class SafeStopController:
             else:
                 self._skip_sleep.clear()
             return True
+
+    def force_no_save(self, reason: str) -> None:
+        """Make cleanup failure authoritative without interrupting cleanup."""
+        with self._lock:
+            self._skip_sleep.clear()
+            self._stop_and_save.clear()
+            self._stop_no_save.set()
+            self._logger(f"\n[cleanup] 强制不保存：{reason}")
 
     def begin_cleanup(self) -> None:
         """Prevent terminal `s` from interrupting robot sleep cleanup."""

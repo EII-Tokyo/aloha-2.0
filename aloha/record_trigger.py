@@ -47,12 +47,18 @@ class RecordingEvents:
 class RecordingTriggerController:
     """Apply atomic `b`/`d` transitions to the recorder's retry state machine."""
 
-    def __init__(self, events: RecordingEvents, *, start_trigger: str):
+    def __init__(
+        self,
+        events: RecordingEvents,
+        *,
+        start_trigger: str,
+        lock: threading.RLock | None = None,
+    ):
         if start_trigger not in {"b", "gripper"}:
             raise ValueError(f"unsupported start trigger: {start_trigger}")
         self._events = events
         self._start_trigger = start_trigger
-        self._lock = threading.Lock()
+        self._lock = lock or threading.RLock()
         self._phase = RecordingPhase.WAITING_FOR_B
 
     @property
@@ -113,15 +119,20 @@ class RecordingTriggerController:
             self._phase = RecordingPhase.RETURNING_TO_RETRY
             return TriggerResult.DISCARD_STARTED
 
-    def complete_retry(self) -> None:
+    def complete_retry(self, *, auto_start: bool = False) -> bool:
         with self._lock:
             if (
                 self._phase is not RecordingPhase.RETURNING_TO_RETRY
                 or self._events.stop_and_save.is_set()
                 or self._events.stop_no_save.is_set()
             ):
-                return
-            self._events.recording_started.clear()
+                return False
             self._events.discard_and_retry.clear()
             self._events.return_to_start.clear()
-            self._phase = RecordingPhase.WAITING_FOR_B
+            if auto_start:
+                self._events.recording_started.set()
+                self._phase = RecordingPhase.RECORDING
+            else:
+                self._events.recording_started.clear()
+                self._phase = RecordingPhase.WAITING_FOR_B
+            return True

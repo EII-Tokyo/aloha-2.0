@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from aloha.episode_attempt import AttemptArtifact
+from aloha.episode_attempt import AttemptArtifact, check_episode_index
 
 
 def test_discard_removes_owned_diagnostic_without_creating_episode_dir(tmp_path):
@@ -94,6 +94,97 @@ def test_commit_refuses_preexisting_episode_directory_without_overwriting(tmp_pa
     assert artifact.diagnostic_path.read_text(encoding="utf-8") == "new-data"
 
 
+def test_commit_can_replace_diagnostic_after_explicit_overwrite_confirmation(tmp_path):
+    episode_dir = tmp_path / "episode_4"
+    episode_dir.mkdir()
+    diagnostic = episode_dir / "motor6_diagnostics.jsonl"
+    diagnostic.write_text("old-data", encoding="utf-8")
+    neighbor = episode_dir / "operator-notes.txt"
+    neighbor.write_text("keep", encoding="utf-8")
+    artifact = AttemptArtifact.create(tmp_path, "episode_4")
+    artifact.diagnostic_path.write_text("new-data", encoding="utf-8")
+
+    committed = artifact.commit(episode_dir, allow_existing=True)
+
+    assert committed == diagnostic
+    assert diagnostic.read_text(encoding="utf-8") == "new-data"
+    assert neighbor.read_text(encoding="utf-8") == "keep"
+
+
+def test_failed_overwrite_never_removes_preexisting_episode_directory(
+    tmp_path,
+    monkeypatch,
+):
+    episode_dir = tmp_path / "episode_4"
+    episode_dir.mkdir()
+    sentinel = episode_dir / "operator-notes.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    artifact = AttemptArtifact.create(tmp_path, "episode_4")
+
+    def fail_replace(_source, _destination):
+        raise OSError("injected overwrite failure")
+
+    monkeypatch.setattr("aloha.episode_attempt.os.replace", fail_replace)
+
+    with pytest.raises(OSError, match="injected overwrite failure"):
+        artifact.commit(episode_dir, allow_existing=True)
+
+    assert episode_dir.is_dir()
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+    assert artifact.diagnostic_path.exists()
+
+
+def test_commit_into_existing_rejects_existing_diagnostic_without_authority(tmp_path):
+    episode_dir = tmp_path / "episode_4"
+    episode_dir.mkdir()
+    diagnostic = episode_dir / "motor6_diagnostics.jsonl"
+    diagnostic.write_text("prior", encoding="utf-8")
+    artifact = AttemptArtifact.create(tmp_path, "episode_4")
+    artifact.diagnostic_path.write_text("new", encoding="utf-8")
+
+    with pytest.raises(FileExistsError):
+        artifact.commit_into_existing(episode_dir)
+
+    assert diagnostic.read_text(encoding="utf-8") == "prior"
+    assert artifact.diagnostic_path.read_text(encoding="utf-8") == "new"
+
+
+def test_commit_into_existing_replaces_only_after_explicit_authority(tmp_path):
+    episode_dir = tmp_path / "episode_4"
+    episode_dir.mkdir()
+    diagnostic = episode_dir / "motor6_diagnostics.jsonl"
+    diagnostic.write_text("prior", encoding="utf-8")
+    artifact = AttemptArtifact.create(tmp_path, "episode_4")
+    artifact.diagnostic_path.write_text("new", encoding="utf-8")
+
+    committed = artifact.commit_into_existing(
+        episode_dir,
+        allow_existing_destination=True,
+    )
+
+    assert committed == diagnostic
+    assert diagnostic.read_text(encoding="utf-8") == "new"
+    assert not artifact.diagnostic_path.exists()
+
+
+def test_save_failure_before_commit_keeps_prior_diagnostic_and_discards_temp(tmp_path):
+    episode_dir = tmp_path / "episode_4"
+    episode_dir.mkdir()
+    diagnostic = episode_dir / "motor6_diagnostics.jsonl"
+    diagnostic.write_text("prior", encoding="utf-8")
+    artifact = AttemptArtifact.create(tmp_path, "episode_4")
+    temp_path = artifact.diagnostic_path
+    temp_path.write_text("new", encoding="utf-8")
+
+    try:
+        raise RuntimeError("injected HDF5 failure")
+    except RuntimeError:
+        artifact.discard()
+
+    assert diagnostic.read_text(encoding="utf-8") == "prior"
+    assert not temp_path.exists()
+
+
 def test_failed_replace_releases_claim_and_keeps_artifact_discardable(
     tmp_path,
     monkeypatch,
@@ -137,3 +228,57 @@ def test_diagnostic_path_is_read_only_and_cannot_be_retargeted(tmp_path):
 
     assert not original_path.exists()
     assert unrelated.read_text(encoding="utf-8") == "keep"
+
+
+def test_fresh_episode_path_proceeds_without_overwrite_authority(tmp_path):
+    prompts = []
+
+    decision = check_episode_index(
+        tmp_path,
+        4,
+        input_fn=lambda prompt: prompts.append(prompt) or "unexpected",
+        logger=lambda _message: None,
+    )
+
+    assert decision.proceed is True
+    assert decision.allow_existing is False
+    assert prompts == []
+
+
+def test_existing_episode_confirmed_yes_grants_overwrite_authority(tmp_path):
+    episode_dir = tmp_path / "episode_4"
+    episode_dir.mkdir()
+    prompts = []
+    logs = []
+
+    decision = check_episode_index(
+        tmp_path,
+        4,
+        input_fn=lambda prompt: prompts.append(prompt) or "y",
+        logger=logs.append,
+    )
+
+    assert decision.proceed is True
+    assert decision.allow_existing is True
+    assert prompts == [
+        f"Episode path '{episode_dir}' already exists. "
+        "Do you want to overwrite it? (y/n): "
+    ]
+    assert logs == ["Overwriting episode 4."]
+
+
+def test_existing_episode_rejected_returns_no_authority(tmp_path):
+    episode_dir = tmp_path / "episode_4"
+    episode_dir.mkdir()
+    logs = []
+
+    decision = check_episode_index(
+        tmp_path,
+        4,
+        input_fn=lambda _prompt: "n",
+        logger=logs.append,
+    )
+
+    assert decision.proceed is False
+    assert decision.allow_existing is False
+    assert logs == ["Not overwriting the file. Operation aborted."]

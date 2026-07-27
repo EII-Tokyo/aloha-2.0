@@ -118,6 +118,19 @@ def test_complete_retry_resets_attempt_state_and_allows_another_b():
     assert controller.phase is RecordingPhase.RECORDING
 
 
+def test_complete_retry_can_auto_start_gripper_attempt():
+    events, controller = make_controller(start_trigger="gripper")
+    events.recording_started.set()
+    assert controller.handle_d() is TriggerResult.DISCARD_STARTED
+
+    controller.complete_retry(auto_start=True)
+
+    assert controller.phase is RecordingPhase.RECORDING
+    assert events.recording_started.is_set()
+    assert not events.discard_and_retry.is_set()
+    assert not events.return_to_start.is_set()
+
+
 def test_complete_retry_preserves_retry_state_after_process_stop():
     for stop_event_name in ("stop_no_save", "stop_and_save"):
         events, controller = make_controller()
@@ -125,7 +138,7 @@ def test_complete_retry_preserves_retry_state_after_process_stop():
         controller.handle_d()
         getattr(events, stop_event_name).set()
 
-        controller.complete_retry()
+        assert controller.complete_retry() is False
 
         assert controller.phase is RecordingPhase.RETURNING_TO_RETRY
         assert events.recording_started.is_set()

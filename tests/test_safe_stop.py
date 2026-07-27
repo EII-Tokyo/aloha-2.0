@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from aloha.safe_stop import SafeStopController
+from aloha.record_trigger import RecordingPhase
+from aloha.safe_stop import SafeStopController, should_defer_s_wakeup
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +80,71 @@ def test_s_cancels_a_pending_save_request():
     assert interrupts == ["interrupt"]
 
 
+def test_deferred_s_dominates_pending_save_without_interrupting_main():
+    controller, stop_no_save, stop_and_save, skip_sleep, interrupts, logs = make_controller()
+    stop_and_save.set()
+    skip_sleep.set()
+
+    controller.request_from_s(wake_main=False)
+
+    assert stop_no_save.is_set()
+    assert not stop_and_save.is_set()
+    assert not skip_sleep.is_set()
+    assert interrupts == []
+    assert any("安全停止" in message for message in logs)
+
+
+def test_deferred_s_is_idempotent_and_later_calls_do_not_wake_main():
+    controller, stop_no_save, stop_and_save, skip_sleep, interrupts, logs = make_controller()
+
+    controller.request_from_s(wake_main=False)
+    controller.request_from_s(wake_main=False)
+    controller.request_from_s()
+
+    assert stop_no_save.is_set()
+    assert not stop_and_save.is_set()
+    assert not skip_sleep.is_set()
+    assert interrupts == []
+    assert sum("安全停止已在进行" in message for message in logs) == 2
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        RecordingPhase.RETURNING_TO_RETRY,
+        RecordingPhase.RETURNING_TO_SAVE,
+    ],
+)
+def test_s_during_either_return_phase_is_authoritative_without_interrupt(phase):
+    controller, stop_no_save, stop_and_save, skip_sleep, interrupts, _ = make_controller()
+    stop_and_save.set()
+    skip_sleep.set()
+
+    controller.request_from_s(wake_main=not should_defer_s_wakeup(phase))
+
+    assert stop_no_save.is_set()
+    assert not stop_and_save.is_set()
+    assert not skip_sleep.is_set()
+    assert interrupts == []
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        RecordingPhase.WAITING_FOR_B,
+        RecordingPhase.RECORDING,
+    ],
+)
+def test_s_outside_return_phase_still_wakes_main(phase):
+    controller, stop_no_save, _, skip_sleep, interrupts, _ = make_controller()
+
+    controller.request_from_s(wake_main=not should_defer_s_wakeup(phase))
+
+    assert stop_no_save.is_set()
+    assert not skip_sleep.is_set()
+    assert interrupts == ["interrupt"]
+
+
 def test_save_commands_cannot_override_an_s_request():
     controller, _, stop_and_save, skip_sleep, _, _ = make_controller()
     controller.request_from_s()
@@ -87,6 +153,21 @@ def test_save_commands_cannot_override_an_s_request():
     assert not controller.request_save(skip_sleep=False, source="m")
     assert not stop_and_save.is_set()
     assert not skip_sleep.is_set()
+
+
+def test_force_no_save_during_cleanup_clears_save_and_skip_atomically():
+    controller, stop_no_save, stop_and_save, skip_sleep, interrupts, logs = make_controller()
+    stop_and_save.set()
+    skip_sleep.set()
+    controller.begin_cleanup()
+
+    controller.force_no_save("attempt cleanup failed")
+
+    assert stop_no_save.is_set()
+    assert not stop_and_save.is_set()
+    assert not skip_sleep.is_set()
+    assert interrupts == []
+    assert any("attempt cleanup failed" in message for message in logs)
 
 
 def test_s_during_cleanup_does_not_interrupt_sleep():
@@ -153,10 +234,10 @@ def test_recorder_routes_s_and_sigint_through_safe_stop_controller():
     )[0]
 
     assert "_SAFE_STOP_CONTROLLER.handle_sigint()" in source
-    assert "_SAFE_STOP_CONTROLLER.request_from_s()" in s_handler
+    assert "coordinator.request_no_save_from_s()" in s_handler
     assert "SKIP_SLEEP_EVENT.set()" not in s_handler
     assert "STOP_NO_SAVE_EVENT.set()" not in s_handler
-    assert "_SAFE_STOP_CONTROLLER.request_save(" in r_handler
+    assert "coordinator.request_save(" in r_handler
     assert "except KeyboardInterrupt:" in source
     assert "[shutdown] 安全停止完成" in source
     assert "if STOP_NO_SAVE_EVENT.is_set():" in source
@@ -200,7 +281,7 @@ def test_recorder_wires_discard_retry_event_and_keyboard_d():
         1,
     )[0]
 
-    assert "controller.handle_d()" in d_handler
+    assert "coordinator.handle_d()" in d_handler
     assert "TriggerResult.DISCARD_STARTED" in d_handler
     assert "TriggerResult.NOT_RECORDING" in d_handler
     assert "'d' 放弃当前 attempt" in keyboard_handler
@@ -220,6 +301,81 @@ def test_main_stops_and_joins_keyboard_listener_on_program_exit():
     assert "PROGRAM_EXIT_EVENT.set()" in main_source
     assert "kb_thread.join(" in main_source
     assert "kb_thread.is_alive()" in main_source
+
+
+def test_capture_cleanup_blocks_new_s_before_attempt_cleanup_and_always_shutdowns():
+    source = RECORDER.read_text(encoding="utf-8")
+    capture = source.split("def capture_one_episode(", 1)[1].split(
+        "def check_episode_index(",
+        1,
+    )[0]
+
+    begin = capture.index("_SAFE_STOP_CONTROLLER.begin_cleanup()")
+    attempt_cleanup = capture.index("discard_attempt(unfinished_attempt)", begin)
+    sleep = capture.index("_run_sleep_pose()", attempt_cleanup)
+    shutdown = capture.index("robot_shutdown()", sleep)
+
+    assert begin < attempt_cleanup < sleep < shutdown
+    assert "finally:" in capture[attempt_cleanup:shutdown]
+    assert "_SAFE_STOP_CONTROLLER.force_no_save(" in capture[attempt_cleanup:sleep]
+
+
+def test_main_wires_proceed_separately_from_confirmed_overwrite_authority():
+    source = RECORDER.read_text(encoding="utf-8")
+    main_source = source.split("def main(args:", 1)[1].split(
+        'if __name__ == "__main__":',
+        1,
+    )[0]
+    capture = source.split("def capture_one_episode(", 1)[1].split(
+        "def get_auto_index(",
+        1,
+    )[0]
+
+    assert "episode_decision = check_episode_index(" in main_source
+    assert "if not episode_decision.proceed:" in main_source
+    assert "allow_existing=episode_decision.allow_existing" in main_source
+    assert "allow_existing_destination=allow_existing" in capture
+    assert "overwrite=overwrite" not in main_source
+
+
+def test_script_wires_one_shared_command_lock_and_post_save_diagnostic_commit():
+    source = RECORDER.read_text(encoding="utf-8")
+    capture = source.split("def capture_one_episode(", 1)[1].split(
+        "def get_auto_index(",
+        1,
+    )[0]
+
+    assert "_COMMAND_LOCK = threading.RLock()" in source
+    assert "lock=_COMMAND_LOCK" in source
+    assert "RecorderCommandCoordinator(" in source
+    assert "daemon=False" in source
+    assert "join_motion_thread_safely(" in source
+    assert "restore_teleop_modes(" in capture
+    retry_restore = capture.index("retry teleop mode restoration failed")
+    retry_force_no_save = capture.index(
+        "_SAFE_STOP_CONTROLLER.force_no_save(",
+        retry_restore - 300,
+    )
+    assert retry_force_no_save > 0
+    hdf5_validation = capture.index("HDF5 文件已确认存在")
+    diagnostic_commit = capture.index("artifact.commit_into_existing(")
+    assert hdf5_validation < diagnostic_commit
+
+    diagnostic_worker = source.split(
+        "def _motor6_diagnostics_worker(",
+        1,
+    )[1].split("def _run_sleep_pose(", 1)[0]
+    assert "wait_for_diagnostic_interval(" in diagnostic_worker
+    assert "time.sleep(" not in diagnostic_worker
+    assert diagnostic_worker.count("if stop_event.is_set():") >= 4
+    assert "stop_event=stop_event" in diagnostic_worker
+
+    diagnostic_sample = source.split(
+        "def _sample_motor6_diag(",
+        1,
+    )[1].split("def _motor6_diagnostics_worker(", 1)[0]
+    assert "sample_registers_interruptibly(" in diagnostic_sample
+    assert "stop_event=stop_event" in diagnostic_sample
 
 
 def test_s_interrupts_a_blocked_main_thread_in_a_real_process():

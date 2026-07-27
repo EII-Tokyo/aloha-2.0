@@ -32,8 +32,22 @@ import dm_env
 from aloha.real_env import get_action, make_real_env
 from aloha import robot_utils as _robot_utils
 from aloha.keyboard_commands import RecorderKeyRouter
+from aloha.command_coordinator import RecorderCommandCoordinator
 from aloha.local_pedal import DEFAULT_PEDAL_PATH, FootPedalListener
 from aloha.keyboard_listener import run_keyboard_listener
+from aloha.episode_attempt import (
+    AttemptArtifact,
+    AttemptDecision,
+    AttemptOutcome,
+    EpisodeAttemptRunner,
+    check_episode_index,
+    cleanup_attempt_artifact,
+    join_motion_thread_safely,
+    restore_teleop_modes,
+    sample_registers_interruptibly,
+    stop_diagnostic_worker,
+    wait_for_diagnostic_interval,
+)
 from aloha.record_trigger import (
     RecordingEvents,
     RecordingTriggerController,
@@ -148,7 +162,9 @@ _SAVE_RETURN_TO_START_DATA_ON_B = True
 #   - b: 保持按 b 开始采集、再次按 b 结束并回到初始位置。
 _START_RECORDING_TRIGGER = "gripper"
 _TRIGGER_CONTROLLER = None
+_COMMAND_COORDINATOR = None
 _KEY_ROUTER = None
+_COMMAND_LOCK = threading.RLock()
 ARM_JOINT_NAMES = [
     "waist",
     "shoulder",
@@ -261,52 +277,106 @@ def _decode_register_values(reg: str, values):
     return decoded
 
 
-def _read_control_modes(robot) -> Dict[str, object]:
-    modes = {}
-    for joint in MOTOR_DIAG_JOINTS:
+def _read_control_modes(
+    robot,
+    stop_event: threading.Event = None,
+) -> Dict[str, object]:
+    def read_mode(joint):
         try:
             values = _robot_get_motor_registers_timeout(
                 robot, "single", joint, "Operating_Mode", timeout_sec=0.02
             )
-            modes[joint] = {
+            return {
                 "Operating_Mode": values,
                 "Operating_Mode_decoded": _decode_register_values(
                     "Operating_Mode", values
                 ),
             }
         except Exception as e:
-            modes[joint] = {"error": f"{type(e).__name__}: {e}"}
+            return {"error": f"{type(e).__name__}: {e}"}
+
+    results, interrupted = sample_registers_interruptibly(
+        list(MOTOR_DIAG_JOINTS),
+        read_register=read_mode,
+        stop_event=stop_event,
+    )
+    modes = {joint: value for joint, value in results}
+    if interrupted:
+        modes["_interrupted"] = True
     return modes
 
 
-def _sample_motor6_diag(robot) -> Dict[str, object]:
+def _sample_motor6_diag(
+    robot,
+    stop_event: threading.Event = None,
+) -> Dict[str, object]:
     sample = {
         "robot": robot.core.robot_name,
         "target_motor": {"id": 6, "joint": "wrist_rotate"},
-        "all_motor_control_modes": _read_control_modes(robot),
+        "all_motor_control_modes": {},
         "joint_states": {
-            "wrist_rotate": _get_joint_entry(robot, "wrist_rotate"),
-            "gripper": _get_joint_entry(robot, "gripper"),
+            "wrist_rotate": None,
+            "gripper": None,
         },
         "registers": {
             "wrist_rotate": {},
             "gripper": {},
         },
     }
-    for joint in ("wrist_rotate", "gripper"):
-        for reg in MOTOR6_DIAG_REGISTERS:
-            try:
-                values = _robot_get_motor_registers_timeout(
-                    robot, "single", joint, reg, timeout_sec=0.02
-                )
-                sample["registers"][joint][reg] = values
-                decoded = _decode_register_values(reg, values)
-                if decoded is not None:
-                    sample["registers"][joint][f"{reg}_decoded"] = decoded
-            except Exception as e:
-                sample["registers"][joint][reg] = {
-                    "error": f"{type(e).__name__}: {e}"
-                }
+    if stop_event is not None and stop_event.is_set():
+        sample["interrupted"] = True
+        return sample
+
+    sample["all_motor_control_modes"] = _read_control_modes(
+        robot,
+        stop_event=stop_event,
+    )
+    if stop_event is not None and stop_event.is_set():
+        sample["interrupted"] = True
+        return sample
+
+    sample["joint_states"] = {
+        "wrist_rotate": _get_joint_entry(robot, "wrist_rotate"),
+        "gripper": _get_joint_entry(robot, "gripper"),
+    }
+
+    requests = [
+        (joint, reg)
+        for joint in ("wrist_rotate", "gripper")
+        for reg in MOTOR6_DIAG_REGISTERS
+    ]
+
+    def read_register(request):
+        joint, reg = request
+        try:
+            values = _robot_get_motor_registers_timeout(
+                robot,
+                "single",
+                joint,
+                reg,
+                timeout_sec=0.02,
+            )
+            return {
+                "value": values,
+                "decoded": _decode_register_values(reg, values),
+            }
+        except Exception as e:
+            return {"error": f"{type(e).__name__}: {e}"}
+
+    register_results, interrupted = sample_registers_interruptibly(
+        requests,
+        read_register=read_register,
+        stop_event=stop_event,
+    )
+    for (joint, reg), result in register_results:
+        if "error" in result:
+            sample["registers"][joint][reg] = {"error": result["error"]}
+            continue
+        sample["registers"][joint][reg] = result["value"]
+        if result["decoded"] is not None:
+            sample["registers"][joint][f"{reg}_decoded"] = result["decoded"]
+    if interrupted:
+        sample["interrupted"] = True
     return sample
 
 
@@ -335,25 +405,42 @@ def _motor6_diagnostics_worker(
         }
         f.write(json.dumps(metadata, ensure_ascii=False, sort_keys=True) + "\n")
         for name in robot_names:
+            if stop_event.is_set():
+                break
             mode_snapshot = {
                 "kind": "control_mode_snapshot",
                 "ts": time.time(),
-                "sample": _sample_motor6_diag(robots[name]),
+                "sample": _sample_motor6_diag(
+                    robots[name],
+                    stop_event=stop_event,
+                ),
             }
             f.write(json.dumps(_jsonable(mode_snapshot), ensure_ascii=False, sort_keys=True) + "\n")
+            if stop_event.is_set():
+                break
         f.flush()
 
         while not stop_event.is_set():
             started = time.time()
             for name in robot_names:
+                if stop_event.is_set():
+                    break
                 item = {
                     "kind": "sample",
                     "ts": time.time(),
-                    "sample": _sample_motor6_diag(robots[name]),
+                    "sample": _sample_motor6_diag(
+                        robots[name],
+                        stop_event=stop_event,
+                    ),
                 }
                 f.write(json.dumps(_jsonable(item), ensure_ascii=False, sort_keys=True) + "\n")
+                if stop_event.is_set():
+                    break
             f.flush()
-            time.sleep(max(0.0, interval - (time.time() - started)))
+            wait_for_diagnostic_interval(
+                stop_event,
+                max(0.0, interval - (time.time() - started)),
+            )
 
 
 def _run_sleep_pose():
@@ -467,12 +554,12 @@ def _signal_handler(sig, frame):
 
 def _handle_b_trigger(source: str) -> TriggerResult:
     """Route every local or remote b command through one atomic controller."""
-    controller = _TRIGGER_CONTROLLER
-    if controller is None:
+    coordinator = _COMMAND_COORDINATOR
+    if coordinator is None:
         print(f"\n[{source}] 触发控制器尚未就绪，忽略 b。")
         return TriggerResult.IGNORED
 
-    result = controller.handle_b()
+    result = coordinator.handle_b()
     if result is TriggerResult.STARTED:
         print("\n[b] 开始采集 episode 数据。再次按 b 将结束采集并回到初始位置...")
     elif result is TriggerResult.WRONG_START_MODE:
@@ -487,12 +574,12 @@ def _handle_b_trigger(source: str) -> TriggerResult:
 
 def _handle_d_trigger(source: str) -> TriggerResult:
     """Discard the active attempt and request a return to the retry position."""
-    controller = _TRIGGER_CONTROLLER
-    if controller is None:
+    coordinator = _COMMAND_COORDINATOR
+    if coordinator is None:
         print(f"\n[{source}] 触发控制器尚未就绪，忽略 d。")
         return TriggerResult.IGNORED
 
-    result = controller.handle_d()
+    result = coordinator.handle_d()
     if result is TriggerResult.DISCARD_STARTED:
         print("\n[d] 放弃当前 attempt，回到初始位置后重新等待 b...")
     elif result is TriggerResult.NOT_RECORDING:
@@ -511,16 +598,26 @@ def _handle_remote_trigger(command: str) -> None:
 
 
 def _handle_m_trigger() -> None:
-    if _SAFE_STOP_CONTROLLER.request_save(skip_sleep=False, source="m"):
+    coordinator = _COMMAND_COORDINATOR
+    if coordinator is not None and coordinator.request_save(
+        skip_sleep=False,
+        source="m",
+    ):
         print("\n[m] 保存数据、回到 sleep 位并退出...")
 
 
 def _handle_s_trigger() -> None:
-    _SAFE_STOP_CONTROLLER.request_from_s()
+    coordinator = _COMMAND_COORDINATOR
+    if coordinator is not None:
+        coordinator.request_no_save_from_s()
 
 
 def _handle_r_trigger() -> None:
-    if _SAFE_STOP_CONTROLLER.request_save(skip_sleep=True, source="r"):
+    coordinator = _COMMAND_COORDINATOR
+    if coordinator is not None and coordinator.request_save(
+        skip_sleep=True,
+        source="r",
+    ):
         print("\n[r] 保存数据并退出，不回 sleep 位...")
 
 
@@ -608,8 +705,8 @@ def _return_to_start_position(
     return_to_start_timesteps = []
     return_to_start_actions = []
 
-    # 结束采集时固定回到默认初始臂位姿，不跟随本条 episode 的随机起始位姿。
-    selected_start_pose = {
+    # Retry and accepted-save returns both target this session's selected pose.
+    selected_start_pose = start_arm_pose or {
         "left_arm": DEFAULT_START_ARM_POSE[0][:6],
         "right_arm": DEFAULT_START_ARM_POSE[1][:6],
     }
@@ -650,7 +747,8 @@ def _return_to_start_position(
                 dt=dt,
             )
             # ★ 手臂回到初始位置后，leader 夹爪先张开，再移动到完全随机状态；
-            # follower 会在主线程 env.step 中跟随。这里不复用 episode 开始时的随机夹爪状态。
+            # follower 会在主线程 env.step 中跟随。复用本 session 选定的夹爪状态，
+            # 使 discard 后的下一次 attempt 从完全相同的起始位姿开始。
             print(f"[回到初始位置] 张开 {len(leader_bots)} 个 leader 夹爪...")
             move_grippers(
                 list(leader_bots.values()),
@@ -662,7 +760,7 @@ def _return_to_start_position(
             leader_random_targets = []
             for name, leader_bot in leader_bots.items():
                 suffix = name.split('_', 1)[1]
-                normalized = random.random()
+                normalized = float(selected_start_pose.get(f"{suffix}_gripper", 0.5))
                 random_gripper_normalized_by_suffix[suffix] = normalized
                 target = (
                     LEADER_GRIPPER_JOINT_CLOSE
@@ -684,34 +782,48 @@ def _return_to_start_position(
             move_complete.set()
 
     # 启动移动线程
-    move_thread = threading.Thread(target=move_leader_thread, daemon=True)
+    move_thread = threading.Thread(target=move_leader_thread, daemon=False)
     move_thread.start()
 
     # ★ 在主循环中：读取 leader 位置，让 follower 跟随
     num_steps = int((moving_time + gripper_moving_time * 2) / dt)  # 总步数（包括张开和随机夹爪移动）
-    for step in range(num_steps):
-        if move_complete.is_set():
-            break
+    pending_error = None
+    try:
+        for step in range(num_steps):
+            if move_complete.is_set():
+                break
 
-        t0 = time.time()
-        # ★ 获取当前 action（leader 的位置）
-        action = get_action(
-            robots,
-            joint_unwrapper=joint_unwrapper,
-            use_continuous_joints=continuous_roll_joints,
-        )
-        # ★ 关键：使用 env.step 让 follower 跟随 leader
-        ts = env.step(action, get_obs=True)
+            t0 = time.time()
+            # ★ 获取当前 action（leader 的位置）
+            action = get_action(
+                robots,
+                joint_unwrapper=joint_unwrapper,
+                use_continuous_joints=continuous_roll_joints,
+            )
+            # ★ 关键：使用 env.step 让 follower 跟随 leader
+            ts = env.step(action, get_obs=True)
 
-        return_to_start_timesteps.append(ts)
-        return_to_start_actions.append(action)
+            return_to_start_timesteps.append(ts)
+            return_to_start_actions.append(action)
 
-        time.sleep(max(0, dt - (time.time() - t0)))
+            time.sleep(max(0, dt - (time.time() - t0)))
+    except BaseException as exc:
+        pending_error = exc
+    finally:
+        try:
+            join_motion_thread_safely(
+                move_thread,
+                nominal_timeout=moving_time + gripper_moving_time * 2 + 1.0,
+                logger=print,
+            )
+        except BaseException as exc:
+            if pending_error is None:
+                pending_error = exc
 
-    # 等待移动完成
-    move_thread.join(timeout=moving_time + gripper_moving_time * 2 + 1.0)
+    if pending_error is not None:
+        raise pending_error
     if move_error[0]:
-        print(f"[回到初始位置] 移动过程中出现错误: {move_error[0]}")
+        raise RuntimeError(f"回到初始位置失败: {move_error[0]}")
 
     # ★ move_complete 置位后主循环可能立刻退出，补发几帧最终随机状态，确保 follower 收到随机夹爪命令。
     settle_steps = max(3, int(0.3 / dt))
@@ -884,12 +996,15 @@ def opening_ceremony(
             break
         time.sleep(dt / 10)
 
-    # 根据是否开启重力补偿来设置 leader 的力学状态
-    for leader_bot in leader_bots.values():
-        if gravity_compensation:
-            enable_gravity_compensation(leader_bot)
-        else:
-            torque_off(leader_bot)
+    restore_teleop_modes(
+        robots,
+        gravity_compensation=gravity_compensation,
+        continuous_roll_joints=continuous_roll_joints,
+        set_follower_arm_mode=set_follower_arm_operating_mode,
+        torque_on=torque_on,
+        torque_off=torque_off,
+        enable_gravity_compensation=enable_gravity_compensation,
+    )
 
     print("Started!")
 
@@ -978,7 +1093,7 @@ def capture_one_episode(
     max_timesteps: int,
     dataset_dir: str,
     dataset_name: str,
-    overwrite: bool,
+    allow_existing: bool,
     torque_base: bool = False,
     gravity_compensation: bool = False,
     config: Dict = None,
@@ -1075,7 +1190,7 @@ def capture_one_episode(
             # ★ Ctrl+C 触发时，在该目录下自动生成索引
             auto_episode_idx = get_auto_index(dataset_dir)
             dataset_name = f"episode_{auto_episode_idx}"
-            overwrite = True  # Ctrl+C 保存时自动覆盖检查，使用自动生成的索引
+            allow_existing = False  # 自动索引是新路径，不授予覆盖已有目录的权限
             print(f"[路径准备] Ctrl+C 保存：自动生成索引 {auto_episode_idx}，目录名: {dataset_name}")
 
         # ★ 确保目录存在（无论是否使用 Ctrl+C 路径）
@@ -1091,8 +1206,8 @@ def capture_one_episode(
         dataset_path = os.path.join(episode_dir, "episode.hdf5")
         print(f"[路径准备] 最终数据目录: {episode_dir}")
         print(f"[路径准备] 最终 HDF5 路径: {dataset_path}")
-        if (os.path.isdir(episode_dir) or os.path.isfile(dataset_path)) and not overwrite:
-            print(f"Dataset already exists at {episode_dir}\nHint: Set overwrite to True.")
+        if (os.path.isdir(episode_dir) or os.path.isfile(dataset_path)) and not allow_existing:
+            print(f"Dataset already exists at {episode_dir}\nHint: Confirm overwrite first.")
             return "ABORT_NO_SAVE"
 
         # ====== 开场流程 ======
@@ -1162,10 +1277,14 @@ def capture_one_episode(
         else:
             print("[采集] 准备完成。follower 已进入跟随状态，但尚未写入 episode 数据。")
             print("[采集] 请调整 leader 到采集起点，然后按 b 开始采集；再次按 b 结束采集。")
+
+        accepted_attempt = {}
+        active_attempt = {"value": None}
+
+        def wait_for_attempt_start(_attempt):
             while not RECORDING_STARTED_EVENT.is_set():
                 if STOP_NO_SAVE_EVENT.is_set() or STOP_AND_SAVE_EVENT.is_set():
-                    print("\n[采集] 开始前接收到停止请求，退出。")
-                    return "ABORT_NO_SAVE" if STOP_NO_SAVE_EVENT.is_set() else "ABORT_SAVE"
+                    return
                 t0 = time.time()
                 action = get_action(
                     env.robots,
@@ -1175,44 +1294,50 @@ def capture_one_episode(
                 env.step(action, get_obs=False)
                 time.sleep(max(0, DT - (time.time() - t0)))
 
-        ts = env.get_observation()
-        ts = dm_env.TimeStep(
-            step_type=dm_env.StepType.FIRST,
-            reward=env.get_reward(),
-            discount=None,
-            observation=ts,
-        )
-        timesteps = [ts]
-        actions = []
-        actual_dt_history = []
-        start_time = time.time()
-        motor6_diag_stop_event = None
-        motor6_diag_thread = None
-        motor6_diag_path = None
+        def stop_attempt_diagnostics(attempt):
+            stop_diagnostic_worker(attempt, timeout=2.0)
 
-        if motor6_diagnostics:
-            motor6_diag_path = os.path.join(episode_dir, "motor6_diagnostics.jsonl")
-            motor6_diag_stop_event = threading.Event()
-            motor6_diag_thread = threading.Thread(
-                target=_motor6_diagnostics_worker,
-                args=(
-                    env.robots,
-                    motor6_diag_path,
-                    motor6_diag_stop_event,
-                    motor6_diagnostics_rate_hz,
-                ),
-                daemon=True,
+        def collect_attempt(attempt):
+            active_attempt["value"] = attempt
+            ts = env.get_observation()
+            ts = dm_env.TimeStep(
+                step_type=dm_env.StepType.FIRST,
+                reward=env.get_reward(),
+                discount=None,
+                observation=ts,
             )
-            motor6_diag_thread.start()
-            print(
-                f"[motor6诊断] 已开启 leader/follower 四臂 6号电机/夹爪诊断: {motor6_diag_path} "
-                f"@ {motor6_diagnostics_rate_hz:.1f}Hz"
-            )
+            attempt.timesteps.append(ts)
+            attempt.resources["start_time"] = time.time()
 
-        try:
-            for t in tqdm(range(max_timesteps)):
-                if STOP_NO_SAVE_EVENT.is_set() or (STOP_AND_SAVE_EVENT.is_set() and not RETURN_TO_START_EVENT.is_set()):
-                    print("\n[采集] 接收到停止请求，提前结束采集循环。")
+            if motor6_diagnostics:
+                artifact = AttemptArtifact.create(dataset_dir, dataset_name)
+                stop_event = threading.Event()
+                diag_thread = threading.Thread(
+                    target=_motor6_diagnostics_worker,
+                    args=(
+                        env.robots,
+                        str(artifact.diagnostic_path),
+                        stop_event,
+                        motor6_diagnostics_rate_hz,
+                    ),
+                    daemon=True,
+                )
+                attempt.resources["artifact"] = artifact
+                attempt.resources["diagnostic_stop_event"] = stop_event
+                attempt.resources["diagnostic_thread"] = diag_thread
+                diag_thread.start()
+                print(
+                    "[motor6诊断] 已开启 leader/follower 四臂 6号电机/夹爪诊断: "
+                    f"{artifact.diagnostic_path} @ {motor6_diagnostics_rate_hz:.1f}Hz"
+                )
+
+            for _ in tqdm(range(max_timesteps)):
+                if STOP_NO_SAVE_EVENT.is_set():
+                    break
+                if RETURN_TO_START_EVENT.is_set() or (
+                    STOP_AND_SAVE_EVENT.is_set()
+                    and not RETURN_TO_START_EVENT.is_set()
+                ):
                     break
                 t0 = time.time()
                 action = get_action(
@@ -1223,45 +1348,130 @@ def capture_one_episode(
                 t1 = time.time()
                 ts = env.step(action)
                 t2 = time.time()
-                timesteps.append(ts)
-                actions.append(action)
-                actual_dt_history.append([t0, t1, t2])
+                attempt.timesteps.append(ts)
+                attempt.actions.append(action)
+                attempt.dt_history.append([t0, t1, t2])
                 time.sleep(max(0, DT - (time.time() - t0)))
 
-                # ★ 如果按了 b 键，需要回到初始位置；是否记录回程数据由参数控制
-                if RETURN_TO_START_EVENT.is_set():
-                    if _SAVE_RETURN_TO_START_DATA_ON_B:
-                        print("\n[b键] 开始回到初始位置，并记录过程数据...")
-                    else:
-                        print("\n[b键] 开始回到初始位置，回程过程不写入 episode...")
-                    print(f"[b键] 当前已记录 {len(actions)} 个操纵数据时间步")
-                    collected_action_count = len(actions)
-                    return_to_start_timesteps, return_to_start_actions = _return_to_start_position(
-                        env,
+            if STOP_NO_SAVE_EVENT.is_set():
+                return AttemptDecision.EXIT_NO_SAVE
+            if DISCARD_AND_RETRY_EVENT.is_set():
+                return AttemptDecision.DISCARD
+            return AttemptDecision.SAVE
+
+        def return_attempt_to_start(attempt, decision):
+            stop_attempt_diagnostics(attempt)
+            if not RETURN_TO_START_EVENT.is_set():
+                return True
+
+            label = "d键" if decision is AttemptDecision.DISCARD else "b键"
+            save_return_data = (
+                decision is AttemptDecision.SAVE
+                and _SAVE_RETURN_TO_START_DATA_ON_B
+            )
+            print(f"\n[{label}] 开始回到本轮选定的初始位置...")
+            if decision is AttemptDecision.SAVE:
+                print(f"[{label}] 当前已记录 {len(attempt.actions)} 个操纵数据时间步")
+            try:
+                return_timesteps, return_actions = _return_to_start_position(
+                    env,
+                    env.robots,
+                    DT,
+                    config,
+                    start_arm_pose=attempt.start_pose,
+                    continuous_roll_joints=continuous_roll_joints,
+                    joint_unwrapper=joint_unwrapper,
+                )
+            except Exception as exc:
+                print(f"[{label}] 回到初始位置失败，将不保存并进入安全清理: {exc}")
+                _SAFE_STOP_CONTROLLER.force_no_save(
+                    f"{label} return-to-start failed"
+                )
+                return False
+
+            if decision is AttemptDecision.DISCARD:
+                try:
+                    restore_teleop_modes(
                         env.robots,
-                        DT,
-                        config,
-                        start_arm_pose=episode_start_arm_pose,
+                        gravity_compensation=gravity_compensation,
                         continuous_roll_joints=continuous_roll_joints,
-                        joint_unwrapper=joint_unwrapper,
+                        set_follower_arm_mode=set_follower_arm_operating_mode,
+                        torque_on=torque_on,
+                        torque_off=torque_off,
+                        enable_gravity_compensation=enable_gravity_compensation,
                     )
-                    if _SAVE_RETURN_TO_START_DATA_ON_B:
-                        # 将回到初始位置的数据追加到现有数据中
-                        timesteps.extend(return_to_start_timesteps)
-                        actions.extend(return_to_start_actions)
-                        print(f"[b键] 回到初始位置完成，额外记录了 {len(return_to_start_timesteps)} 个时间步")
-                        print(f"[b键] 总计数据: {len(actions)} 个时间步（{collected_action_count} 个操纵 + {len(return_to_start_timesteps)} 个回到初始位置）")
-                    else:
-                        print(f"[b键] 回到初始位置完成，丢弃回程 {len(return_to_start_timesteps)} 个时间步")
-                        print(f"[b键] 保存数据: {len(actions)} 个时间步（仅采集部分）")
-                    break
-        finally:
-            if motor6_diag_stop_event is not None:
-                motor6_diag_stop_event.set()
-            if motor6_diag_thread is not None:
-                motor6_diag_thread.join(timeout=2.0)
-            if motor6_diag_path is not None:
-                print(f"[motor6诊断] 日志已写入: {motor6_diag_path}")
+                except Exception as exc:
+                    print(f"[{label}] 恢复 teleop 模式失败，将安全退出: {exc}")
+                    _SAFE_STOP_CONTROLLER.force_no_save(
+                        "retry teleop mode restoration failed"
+                    )
+                    return False
+
+            if save_return_data:
+                collected_action_count = len(attempt.actions)
+                attempt.timesteps.extend(return_timesteps)
+                attempt.actions.extend(return_actions)
+                print(f"[{label}] 回到初始位置完成，额外记录了 {len(return_timesteps)} 个时间步")
+                print(
+                    f"[{label}] 总计数据: {len(attempt.actions)} 个时间步"
+                    f"（{collected_action_count} 个操纵 + {len(return_timesteps)} 个回到初始位置）"
+                )
+            elif decision is AttemptDecision.SAVE:
+                print(f"[{label}] 回到初始位置完成，丢弃回程 {len(return_timesteps)} 个时间步")
+            else:
+                print(f"[{label}] 已放弃当前 attempt；回位数据未进入下一次 attempt。")
+            return True
+
+        def discard_attempt(attempt):
+            cleaned = cleanup_attempt_artifact(
+                attempt,
+                stop_diagnostics=stop_attempt_diagnostics,
+                force_no_save=_SAFE_STOP_CONTROLLER.force_no_save,
+                logger=print,
+            )
+            attempt.timesteps.clear()
+            attempt.actions.clear()
+            attempt.dt_history.clear()
+            return cleaned
+
+        def commit_attempt(attempt):
+            if not attempt.resources.get("diagnostics_stopped"):
+                stop_attempt_diagnostics(attempt)
+            accepted_attempt["value"] = attempt
+
+        def reset_after_retry():
+            env.reset(fake=True)
+            print("[d] 当前 attempt 已放弃，已回到同一初始位置；等待下一次 b 开始采集。")
+
+        def complete_retry(*, auto_start):
+            if _TRIGGER_CONTROLLER is None:
+                raise RuntimeError("触发控制器未初始化，无法完成 retry")
+            return _TRIGGER_CONTROLLER.complete_retry(auto_start=auto_start)
+
+        runner = EpisodeAttemptRunner(
+            dataset_name=dataset_name,
+            start_pose=episode_start_arm_pose,
+            wait_for_start=wait_for_attempt_start,
+            collect=collect_attempt,
+            return_to_start=return_attempt_to_start,
+            discard_attempt=discard_attempt,
+            commit_attempt=commit_attempt,
+            complete_retry=complete_retry,
+            reset_timestep=reset_after_retry,
+            is_exit_requested=STOP_NO_SAVE_EVENT.is_set,
+            auto_start_after_retry=_START_RECORDING_TRIGGER == "gripper",
+        )
+        attempt_outcome = runner.run()
+
+        if attempt_outcome is AttemptOutcome.EXIT_NO_SAVE:
+            print("\n[退出] 不保存数据。")
+            return "ABORT_NO_SAVE"
+
+        attempt = accepted_attempt["value"]
+        timesteps = attempt.timesteps
+        actions = attempt.actions
+        actual_dt_history = attempt.dt_history
+        start_time = attempt.resources["start_time"]
 
 
         print(f"Avg fps: { (len(actions)) / max(1e-6, (time.time() - start_time)) }")
@@ -1531,78 +1741,94 @@ def capture_one_episode(
             for cam_name, mp4_path in mp4_paths.items():
                 exists = os.path.isfile(mp4_path)
                 print(f"[保存] {'✓' if exists else '✗'} {cam_name}: {mp4_path}")
+                if not exists:
+                    raise RuntimeError(f"视频保存后验证失败: {mp4_path}")
         else:
-            print(f"[保存] ✗ 警告：文件保存后验证失败: {dataset_path}")
+            raise RuntimeError(f"HDF5 保存后验证失败: {dataset_path}")
+
+        artifact = attempt.resources.get("artifact")
+        if artifact is not None:
+            committed_path = artifact.commit_into_existing(
+                episode_dir,
+                allow_existing_destination=allow_existing,
+            )
+            print(f"[motor6诊断] 日志已提交: {committed_path}")
+        active_attempt["value"] = None
 
         return "ABORT_SAVE" if STOP_AND_SAVE_EVENT.is_set() else "OK"
 
     finally:
         _SAFE_STOP_CONTROLLER.begin_cleanup()
-        # ====== 兜底：在真正调用 sleep.py 之前，再确保一次姿态控制的前置条件 ======
         try:
-            if not SKIP_SLEEP_EVENT.is_set():
-                # ★兜底：如果前面遗漏，最后再确保一次 leader/follower 都在 position 模式并上扭矩
-                try:
-                    # 安全地获取机器人对象
-                    all_robots = {}
-                    try:
-                        if 'env' in locals() and env is not None and hasattr(env, 'robots'):
-                            all_robots = env.robots
-                    except (NameError, AttributeError):
-                        pass
-                    for name, bot in all_robots.items():
-                        try:
-                            bot.core.robot_set_operating_modes("group", "arm", "position")
-                        except Exception:
-                            pass
-                        try:
-                            bot.core.robot_set_operating_modes("single", "gripper", "position")
-                        except Exception:
-                            pass
-                        try:
-                            torque_on(bot)
-                        except Exception:
-                            pass
-                except Exception as e:
-                    print(f"[pre-sleep guard] fallback prepare failed: {e}")
-
-                time.sleep(0.2)  # 给固件/模式切换一个稳定时间
-
-                # 调用 sleep.py 回到 sleep 位
-                _run_sleep_pose()
-            else:
-                print("[skip-sleep] 已按键选择跳过 sleep 流程。")
-        except Exception as e:
-            print(f"[sleep] 回到 sleep 位时出现异常：{e}")
-        finally:
-            # ★ 安全地关闭 ROS2：如果 sleep.py 已经关闭了上下文，捕获异常
+            # Any not-yet-committed artifact must be stopped before unlinking.
+            attempt_state = locals().get("active_attempt")
+            if attempt_state:
+                unfinished_attempt = attempt_state.get("value")
+                if unfinished_attempt is not None:
+                    discard_attempt(unfinished_attempt)
+        except BaseException as cleanup_error:
+            unfinished_path = "<no diagnostic artifact>"
             try:
-                robot_shutdown()
-            except Exception as e:
-                error_msg = str(e)
-                # sleep.py 可能已经关闭了 ROS2 上下文，这是正常的
-                if "already called" in error_msg or "not valid" in error_msg or "rcl_shutdown" in error_msg:
-                    print("[shutdown] ROS2 上下文已由 sleep.py 关闭，跳过重复关闭（这是正常的）")
-                else:
-                    # 其他错误仍然打印，但不影响程序退出
-                    print(f"[shutdown] 关闭时出现异常（已忽略）: {e}")
+                unfinished_artifact = unfinished_attempt.resources.get("artifact")
+                if unfinished_artifact is not None:
+                    unfinished_path = str(unfinished_artifact.diagnostic_path)
+            except BaseException:
+                pass
+            print(
+                f"[attempt-cleanup] {unfinished_path}: "
+                f"unexpected cleanup failure: {cleanup_error}"
+            )
+            _SAFE_STOP_CONTROLLER.force_no_save("attempt cleanup failed")
+        finally:
+            try:
+                # ====== 兜底：在真正调用 sleep.py 之前，再确保一次姿态控制的前置条件 ======
+                try:
+                    if not SKIP_SLEEP_EVENT.is_set():
+                        # ★兜底：如果前面遗漏，最后再确保一次 leader/follower 都在 position 模式并上扭矩
+                        try:
+                            # 安全地获取机器人对象
+                            all_robots = {}
+                            try:
+                                if 'env' in locals() and env is not None and hasattr(env, 'robots'):
+                                    all_robots = env.robots
+                            except (NameError, AttributeError):
+                                pass
+                            for name, bot in all_robots.items():
+                                try:
+                                    bot.core.robot_set_operating_modes("group", "arm", "position")
+                                except Exception:
+                                    pass
+                                try:
+                                    bot.core.robot_set_operating_modes("single", "gripper", "position")
+                                except Exception:
+                                    pass
+                                try:
+                                    torque_on(bot)
+                                except Exception:
+                                    pass
+                        except Exception as e:
+                            print(f"[pre-sleep guard] fallback prepare failed: {e}")
 
+                        time.sleep(0.2)  # 给固件/模式切换一个稳定时间
 
-def check_episode_index(dataset_dir: str, episode_idx: int, data_suffix: str = "hdf5") -> bool:
-    episode_dir = os.path.join(dataset_dir, f"episode_{episode_idx}")
-    legacy_episode_file = os.path.join(dataset_dir, f"episode_{episode_idx}.{data_suffix}")
-    if os.path.isdir(episode_dir) or os.path.isfile(legacy_episode_file):
-        existing_path = episode_dir if os.path.isdir(episode_dir) else legacy_episode_file
-        user_input = input(
-            f"Episode path '{existing_path}' already exists. Do you want to overwrite it? (y/n): "
-        ).strip().lower()
-        if user_input == "y":
-            print(f"Overwriting episode {episode_idx}.")
-            return True
-        else:
-            print("Not overwriting the file. Operation aborted.")
-            return False
-    return True
+                        # 调用 sleep.py 回到 sleep 位
+                        _run_sleep_pose()
+                    else:
+                        print("[skip-sleep] 已按键选择跳过 sleep 流程。")
+                except Exception as e:
+                    print(f"[sleep] 回到 sleep 位时出现异常：{e}")
+            finally:
+                # ★ 安全地关闭 ROS2：如果 sleep.py 已经关闭了上下文，捕获异常
+                try:
+                    robot_shutdown()
+                except Exception as e:
+                    error_msg = str(e)
+                    # sleep.py 可能已经关闭了 ROS2 上下文，这是正常的
+                    if "already called" in error_msg or "not valid" in error_msg or "rcl_shutdown" in error_msg:
+                        print("[shutdown] ROS2 上下文已由 sleep.py 关闭，跳过重复关闭（这是正常的）")
+                    else:
+                        # 其他错误仍然打印，但不影响程序退出
+                        print(f"[shutdown] 关闭时出现异常（已忽略）: {e}")
 
 
 def get_auto_index(dataset_dir: str, dataset_name_prefix: str = "", data_suffix: str = "hdf5") -> int:
@@ -1645,6 +1871,7 @@ def main(args: Dict[str, any]) -> None:
     global _START_RECORDING_TRIGGER
     global _FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES
     global _TRIGGER_CONTROLLER
+    global _COMMAND_COORDINATOR
     global _KEY_ROUTER
     global _SAFE_STOP_CONTROLLER
     torque_base = args.get("enable_base_torque", False)
@@ -1671,6 +1898,7 @@ def main(args: Dict[str, any]) -> None:
         STOP_NO_SAVE_EVENT,
         STOP_AND_SAVE_EVENT,
         SKIP_SLEEP_EVENT,
+        lock=_COMMAND_LOCK,
     )
     _TRIGGER_CONTROLLER = RecordingTriggerController(
         RecordingEvents(
@@ -1682,6 +1910,12 @@ def main(args: Dict[str, any]) -> None:
             skip_sleep=SKIP_SLEEP_EVENT,
         ),
         start_trigger=_START_RECORDING_TRIGGER,
+        lock=_COMMAND_LOCK,
+    )
+    _COMMAND_COORDINATOR = RecorderCommandCoordinator(
+        _TRIGGER_CONTROLLER,
+        _SAFE_STOP_CONTROLLER,
+        lock=_COMMAND_LOCK,
     )
     _KEY_ROUTER = RecorderKeyRouter(
         get_phase=lambda: _TRIGGER_CONTROLLER.phase,
@@ -1707,8 +1941,11 @@ def main(args: Dict[str, any]) -> None:
     else:
         episode_idx = get_auto_index(dataset_dir)
 
-    overwrite = check_episode_index(dataset_dir=dataset_dir, episode_idx=episode_idx)
-    if not overwrite:
+    episode_decision = check_episode_index(
+        dataset_dir=dataset_dir,
+        episode_idx=episode_idx,
+    )
+    if not episode_decision.proceed:
         return
 
     dataset_name = f"episode_{episode_idx}"
@@ -1751,7 +1988,7 @@ def main(args: Dict[str, any]) -> None:
                     max_timesteps=max_timesteps,
                     dataset_dir=dataset_dir,
                     dataset_name=dataset_name,
-                    overwrite=overwrite,
+                    allow_existing=episode_decision.allow_existing,
                     torque_base=torque_base,
                     gravity_compensation=gravity_compensation,
                     config=config,
