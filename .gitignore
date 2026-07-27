@@ -45,3 +45,7 @@ aloha_data/
 /scripts/record_copy.py
 /scripts/test_record.py
 /config/load_yaml_file_test.yaml
+
+# Remote foot-pedal runtime state
+/.runtime/
+/deploy/foot_pedal/foot-pedal.env
