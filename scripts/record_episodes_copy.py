@@ -42,7 +42,6 @@ from aloha.episode_attempt import (
     EpisodeAttemptRunner,
     check_episode_index,
     cleanup_attempt_artifact,
-    find_next_available_episode_index,
     join_motion_thread_safely,
     prepare_return_modes,
     restore_teleop_modes,
@@ -1236,7 +1235,6 @@ def capture_one_episode(
         continuous_roll_joints=continuous_roll_joints,
     )
     robot_startup(node)
-    continue_session_after_save = False
 
     try:
         # ====== 数据文件路径准备 ======
@@ -1836,8 +1834,6 @@ def capture_one_episode(
                 allow_existing_destination=allow_existing,
             )
             print(f"[motor6诊断] 日志已提交: {committed_path}")
-        if not STOP_AND_SAVE_EVENT.is_set():
-            continue_session_after_save = True
         active_attempt["value"] = None
 
         return "ABORT_SAVE" if STOP_AND_SAVE_EVENT.is_set() else "OK"
@@ -1868,7 +1864,7 @@ def capture_one_episode(
             try:
                 # ====== 兜底：在真正调用 sleep.py 之前，再确保一次姿态控制的前置条件 ======
                 try:
-                    if not SKIP_SLEEP_EVENT.is_set() and not continue_session_after_save:
+                    if not SKIP_SLEEP_EVENT.is_set():
                         # ★兜底：如果前面遗漏，最后再确保一次 leader/follower 都在 position 模式并上扭矩
                         try:
                             # 安全地获取机器人对象
@@ -1905,8 +1901,6 @@ def capture_one_episode(
 
                         # 调用 sleep.py 回到 sleep 位
                         _run_sleep_pose()
-                    elif continue_session_after_save:
-                        print("[连续采集] 正常保存已验证，保持机器人状态并继续会话。")
                     else:
                         print("[skip-sleep] 已按键选择跳过 sleep 流程。")
                 except Exception as e:
@@ -2042,7 +2036,6 @@ def main(args: Dict[str, any]) -> None:
     if not episode_decision.proceed:
         return
 
-    allow_existing = episode_decision.allow_existing
     dataset_name = f"episode_{episode_idx}"
     print(f"{dataset_name}\n")
     print("[运行参数]")
@@ -2076,14 +2069,14 @@ def main(args: Dict[str, any]) -> None:
         kb_thread = threading.Thread(target=_keyboard_listener, daemon=True)
         kb_thread.start()
 
-        # ★ 主循环：正常保存后等待下一次 b；m/r/s 等显式退出状态仍直接结束。
+        # ★ 主循环：只有在“正常完成且频率过低需要重采”时才会重试；其余两种退出都直接结束
         try:
             while True:
                 status = capture_one_episode(
                     max_timesteps=max_timesteps,
                     dataset_dir=dataset_dir,
                     dataset_name=dataset_name,
-                    allow_existing=allow_existing,
+                    allow_existing=episode_decision.allow_existing,
                     torque_base=torque_base,
                     gravity_compensation=gravity_compensation,
                     config=config,
@@ -2092,18 +2085,7 @@ def main(args: Dict[str, any]) -> None:
                     motor6_diagnostics_rate_hz=float(args.get("motor6_diagnostics_rate_hz", 0.5)),
                 )
                 if status == "OK":
-                    if not _TRIGGER_CONTROLLER.complete_save():
-                        print("[安全退出] 保存完成，但无法重置触发状态；安全退出。")
-                        break
-                    episode_idx = find_next_available_episode_index(
-                        dataset_dir,
-                        start_index=episode_idx + 1,
-                    )
-                    dataset_name = f"episode_{episode_idx}"
-                    allow_existing = False
-                    print(f"[连续采集] 下一条 episode: {dataset_name}")
-                    print("[连续采集] 等待按 b 开始下一条。")
-                    continue
+                    break
                 elif status == "ABORT_SAVE":
                     break
                 elif status == "ABORT_NO_SAVE":
