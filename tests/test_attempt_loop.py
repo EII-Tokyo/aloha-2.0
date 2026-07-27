@@ -9,12 +9,37 @@ from aloha.episode_attempt import (
     EpisodeAttempt,
     EpisodeAttemptRunner,
     cleanup_attempt_artifact,
+    prepare_return_modes,
     restore_teleop_modes,
     run_motion_worker_safely,
     sample_registers_interruptibly,
     stop_diagnostic_worker,
     wait_for_diagnostic_interval,
 )
+
+
+def test_return_mode_timeout_fails_before_torque_followers_or_motion_setup():
+    calls = []
+    leader = object()
+    follower = object()
+
+    def set_operating_modes(*args):
+        calls.append(("mode", args))
+        raise TimeoutError("leader_left arm operating mode timed out")
+
+    with pytest.raises(TimeoutError, match="leader_left arm operating mode"):
+        prepare_return_modes(
+            {"leader_left": leader},
+            {"follower_left": follower},
+            continuous_roll_joints=False,
+            set_operating_modes=set_operating_modes,
+            set_follower_arm_mode=lambda *args, **kwargs: calls.append(
+                ("follower", args, kwargs)
+            ),
+            torque_on=lambda *args: calls.append(("torque", args)),
+        )
+
+    assert calls == [("mode", (leader, "group", "arm", "position"))]
 
 
 def make_runner(
@@ -310,6 +335,12 @@ def test_restore_teleop_modes_restores_followers_and_leaders(gravity_compensatio
         set_follower_arm_mode=lambda bot, **kwargs: calls.append(
             ("follower_arm", bot, kwargs)
         ),
+        set_operating_modes=lambda bot, *args: calls.append(
+            ("mode", bot, args)
+        ),
+        torque_enable=lambda bot, *args: calls.append(
+            ("torque_enable", bot, args)
+        ),
         torque_on=lambda bot: calls.append(("torque_on", bot)),
         torque_off=lambda bot: calls.append(("torque_off", bot)),
         enable_gravity_compensation=lambda bot: calls.append(
@@ -320,9 +351,13 @@ def test_restore_teleop_modes_restores_followers_and_leaders(gravity_compensatio
     follower = robots["follower_left"]
     leader = robots["leader_left"]
     assert ("follower_arm", follower, {"continuous_roll_joints": True}) in calls
-    assert ("mode", ("single", "gripper", "current_based_position")) in calls
+    assert (
+        "mode",
+        follower,
+        ("single", "gripper", "current_based_position"),
+    ) in calls
     assert ("torque_on", follower) in calls
-    assert ("torque_enable", ("single", "gripper", False)) in calls
+    assert ("torque_enable", leader, ("single", "gripper", False)) in calls
     if gravity_compensation:
         assert ("gravity", leader) in calls
         assert ("torque_off", leader) not in calls

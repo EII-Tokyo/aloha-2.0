@@ -155,12 +155,42 @@ def run_motion_worker_safely(
     )
 
 
+def prepare_return_modes(
+    leader_bots: dict[str, Any],
+    follower_bots: dict[str, Any],
+    *,
+    continuous_roll_joints: bool,
+    set_operating_modes: Callable[..., None],
+    set_follower_arm_mode: Callable[..., None],
+    torque_on: Callable[[Any], None],
+) -> None:
+    """Prepare every robot for return motion, failing before motion on error."""
+    for leader in leader_bots.values():
+        set_operating_modes(leader, "group", "arm", "position")
+        set_operating_modes(leader, "single", "gripper", "position")
+        torque_on(leader)
+    for follower in follower_bots.values():
+        set_follower_arm_mode(
+            follower,
+            continuous_roll_joints=continuous_roll_joints,
+        )
+        set_operating_modes(
+            follower,
+            "single",
+            "gripper",
+            "current_based_position",
+        )
+        torque_on(follower)
+
+
 def restore_teleop_modes(
     robots: dict[str, Any],
     *,
     gravity_compensation: bool,
     continuous_roll_joints: bool,
     set_follower_arm_mode: Callable[..., None],
+    set_operating_modes: Callable[..., None],
+    torque_enable: Callable[..., None],
     torque_on: Callable[[Any], None],
     torque_off: Callable[[Any], None],
     enable_gravity_compensation: Callable[[Any], None],
@@ -177,7 +207,8 @@ def restore_teleop_modes(
             follower,
             continuous_roll_joints=continuous_roll_joints,
         )
-        follower.core.robot_set_operating_modes(
+        set_operating_modes(
+            follower,
             "single",
             "gripper",
             "current_based_position",
@@ -185,7 +216,7 @@ def restore_teleop_modes(
         torque_on(follower)
 
     for leader in leader_bots.values():
-        leader.core.robot_torque_enable("single", "gripper", False)
+        torque_enable(leader, "single", "gripper", False)
         if gravity_compensation:
             enable_gravity_compensation(leader)
         else:

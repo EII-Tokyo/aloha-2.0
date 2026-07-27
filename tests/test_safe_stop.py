@@ -378,6 +378,22 @@ def test_script_wires_one_shared_command_lock_and_post_save_diagnostic_commit():
     assert "stop_event=stop_event" in diagnostic_sample
 
 
+def test_discard_return_preparation_uses_bounded_fail_closed_services():
+    source = RECORDER.read_text(encoding="utf-8")
+    return_to_start = source.split(
+        "def _return_to_start_position(",
+        1,
+    )[1].split("def opening_ceremony(", 1)[0]
+
+    assert "from aloha.interbotix_service import (" in source
+    assert "prepare_return_modes(" in return_to_start
+    assert "set_operating_modes=_set_operating_modes_bounded" in return_to_start
+    assert "torque_on=_torque_on_bounded" in return_to_start
+    assert "leader {name} 准备失败" not in return_to_start
+    assert "follower {name} 准备失败" not in return_to_start
+    assert "robot_set_operating_modes" not in return_to_start
+
+
 def test_s_interrupts_a_blocked_main_thread_in_a_real_process():
     program = textwrap.dedent(
         """

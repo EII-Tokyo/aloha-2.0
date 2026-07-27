@@ -43,10 +43,15 @@ from aloha.episode_attempt import (
     check_episode_index,
     cleanup_attempt_artifact,
     join_motion_thread_safely,
+    prepare_return_modes,
     restore_teleop_modes,
     sample_registers_interruptibly,
     stop_diagnostic_worker,
     wait_for_diagnostic_interval,
+)
+from aloha.interbotix_service import (
+    set_operating_modes_with_timeout,
+    torque_enable_with_timeout,
 )
 from aloha.record_trigger import (
     RecordingEvents,
@@ -165,6 +170,7 @@ _TRIGGER_CONTROLLER = None
 _COMMAND_COORDINATOR = None
 _KEY_ROUTER = None
 _COMMAND_LOCK = threading.RLock()
+INTERBOTIX_RETURN_SERVICE_TIMEOUT_SEC = 2.0
 ARM_JOINT_NAMES = [
     "waist",
     "shoulder",
@@ -181,6 +187,62 @@ DEFAULT_START_ARM_POSE = [
 RANDOM_START_POSITIONS_PATH = Path(__file__).resolve().parent.parent / "config" / "sampled_start_positions_1000_structured.json"
 _ENABLE_RANDOM_START_POSITIONS = False
 _RANDOM_START_POSITION_CACHE = None
+
+
+def _set_operating_modes_bounded(
+    bot,
+    cmd_type: str,
+    name: str,
+    mode: str,
+) -> None:
+    set_operating_modes_with_timeout(
+        bot,
+        cmd_type,
+        name,
+        mode,
+        timeout_sec=INTERBOTIX_RETURN_SERVICE_TIMEOUT_SEC,
+    )
+
+
+def _torque_enable_bounded(
+    bot,
+    cmd_type: str,
+    name: str,
+    enable: bool,
+) -> None:
+    torque_enable_with_timeout(
+        bot,
+        cmd_type,
+        name,
+        enable,
+        timeout_sec=INTERBOTIX_RETURN_SERVICE_TIMEOUT_SEC,
+    )
+
+
+def _torque_on_bounded(bot) -> None:
+    _torque_enable_bounded(bot, "group", "arm", True)
+    _torque_enable_bounded(bot, "single", "gripper", True)
+
+
+def _torque_off_bounded(bot) -> None:
+    _torque_enable_bounded(bot, "group", "arm", False)
+    _torque_enable_bounded(bot, "single", "gripper", False)
+
+
+def _set_follower_arm_mode_bounded(
+    bot,
+    continuous_roll_joints: bool = False,
+) -> None:
+    _set_operating_modes_bounded(bot, "group", "arm", "position")
+    if continuous_roll_joints:
+        for joint_name in ("forearm_roll", "wrist_rotate"):
+            _torque_enable_bounded(bot, "single", joint_name, False)
+            _set_operating_modes_bounded(
+                bot,
+                "single",
+                joint_name,
+                "ext_position",
+            )
 
 
 def _sampled_qpos_gripper_to_follower_joint(value: float) -> float:
@@ -677,29 +739,16 @@ def _return_to_start_position(
             follower_bot = follower_suffixes.pop(suffix)
             pairs.append((suffix, leader_bot, follower_bot))
 
-    # 准备回到初始位置
+    # 准备回到初始位置。任何模式/扭矩服务超时都必须在运动线程启动前失败。
     print("[回到初始位置] 准备机器人...")
-    # ★ 只准备 leader，让 leader 可以移动到初始位置
-    for name, robot in leader_bots.items():
-        try:
-            robot.core.robot_set_operating_modes("group", "arm", "position")
-            robot.core.robot_set_operating_modes("single", "gripper", "position")
-            torque_on(robot)
-        except Exception as e:
-            print(f"[回到初始位置] leader {name} 准备失败: {e}")
-
-    # ★ follower 保持跟随阶段的 arm 模式，通过 env.step 跟随 leader。
-    # 开启连续关节时，第 4/6 关节会保持 ext_position，避免回程跨圈时跳变。
-    for name, bot in follower_bots.items():
-        try:
-            set_follower_arm_operating_mode(
-                bot,
-                continuous_roll_joints=continuous_roll_joints,
-            )
-            bot.core.robot_set_operating_modes("single", "gripper", "current_based_position")
-            torque_on(bot)
-        except Exception as e:
-            print(f"[回到初始位置] follower {name} 准备失败: {e}")
+    prepare_return_modes(
+        leader_bots,
+        follower_bots,
+        continuous_roll_joints=continuous_roll_joints,
+        set_operating_modes=_set_operating_modes_bounded,
+        set_follower_arm_mode=_set_follower_arm_mode_bounded,
+        torque_on=_torque_on_bounded,
+    )
 
     # 记录回到初始位置的数据
     return_to_start_timesteps = []
@@ -840,27 +889,27 @@ def _return_to_start_position(
         time.sleep(max(0, dt - (time.time() - t0)))
 
     # ★ 最后再直接设置 follower 到同一个随机夹爪状态，避免后续保持在未完全到位的位置。
-    try:
-        follower_gripper_bots = []
-        follower_gripper_targets = []
-        for name, bot in follower_bots.items():
-            try:
-                bot.core.robot_set_operating_modes("single", "gripper", "position")
-            except Exception as e:
-                print(f"[回到初始位置] follower {name} gripper->position 失败: {e}")
-            suffix = name.split('_', 1)[1]
-            normalized = random_gripper_normalized_by_suffix.get(suffix, 0.5)
-            follower_gripper_bots.append(bot)
-            follower_gripper_targets.append(float(FOLLOWER_GRIPPER_JOINT_UNNORMALIZE_FN(normalized)))
-        move_grippers(
-            follower_gripper_bots,
-            follower_gripper_targets,
-            moving_time=0.5,
-            dt=dt,
+    # 模式切换失败必须传播到上层 no-save 清理，不能宣告 retry 已就绪。
+    follower_gripper_bots = []
+    follower_gripper_targets = []
+    for name, bot in follower_bots.items():
+        _set_operating_modes_bounded(bot, "single", "gripper", "position")
+        suffix = name.split('_', 1)[1]
+        normalized = random_gripper_normalized_by_suffix.get(suffix, 0.5)
+        follower_gripper_bots.append(bot)
+        follower_gripper_targets.append(
+            float(FOLLOWER_GRIPPER_JOINT_UNNORMALIZE_FN(normalized))
         )
-        print(f"[回到初始位置] follower 夹爪已最终移动到随机状态: {follower_gripper_targets}")
-    except Exception as e:
-        print(f"[回到初始位置] follower 夹爪最终随机状态设置失败: {e}")
+    move_grippers(
+        follower_gripper_bots,
+        follower_gripper_targets,
+        moving_time=0.5,
+        dt=dt,
+    )
+    print(
+        "[回到初始位置] follower 夹爪已最终移动到随机状态: "
+        f"{follower_gripper_targets}"
+    )
 
     print(f"[回到初始位置] 完成，共记录 {len(return_to_start_timesteps)} 个时间步")
     return return_to_start_timesteps, return_to_start_actions
@@ -1000,9 +1049,11 @@ def opening_ceremony(
         robots,
         gravity_compensation=gravity_compensation,
         continuous_roll_joints=continuous_roll_joints,
-        set_follower_arm_mode=set_follower_arm_operating_mode,
-        torque_on=torque_on,
-        torque_off=torque_off,
+        set_follower_arm_mode=_set_follower_arm_mode_bounded,
+        set_operating_modes=_set_operating_modes_bounded,
+        torque_enable=_torque_enable_bounded,
+        torque_on=_torque_on_bounded,
+        torque_off=_torque_off_bounded,
         enable_gravity_compensation=enable_gravity_compensation,
     )
 
@@ -1395,9 +1446,11 @@ def capture_one_episode(
                         env.robots,
                         gravity_compensation=gravity_compensation,
                         continuous_roll_joints=continuous_roll_joints,
-                        set_follower_arm_mode=set_follower_arm_operating_mode,
-                        torque_on=torque_on,
-                        torque_off=torque_off,
+                        set_follower_arm_mode=_set_follower_arm_mode_bounded,
+                        set_operating_modes=_set_operating_modes_bounded,
+                        torque_enable=_torque_enable_bounded,
+                        torque_on=_torque_on_bounded,
+                        torque_off=_torque_off_bounded,
                         enable_gravity_compensation=enable_gravity_compensation,
                     )
                 except Exception as exc:
