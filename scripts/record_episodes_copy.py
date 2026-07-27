@@ -34,6 +34,14 @@ from aloha.real_env import get_action, make_real_env
 from aloha import robot_utils as _robot_utils
 from aloha.keyboard_commands import RecorderKeyRouter
 from aloha.command_coordinator import RecorderCommandCoordinator
+from aloha.continuous_recorder import (
+    EpisodeFinalizer,
+    SessionOutcome,
+    finalize_staged_episode,
+    run_continuous_session,
+)
+from aloha.episode_storage import EpisodeClaimCollision, StagedEpisode
+from aloha.episode_validation import validate_episode_outputs
 from aloha.local_pedal import DEFAULT_PEDAL_PATH, FootPedalListener
 from aloha.keyboard_listener import run_keyboard_listener
 from aloha.episode_attempt import (
@@ -43,6 +51,7 @@ from aloha.episode_attempt import (
     EpisodeAttemptRunner,
     check_episode_index,
     cleanup_attempt_artifact,
+    find_next_available_episode_index,
     join_motion_thread_safely,
     prepare_return_modes,
     restore_teleop_modes,
@@ -1254,9 +1263,10 @@ def finalize_recorder_runtime(
 
 def capture_one_episode(
     runtime: RecorderRuntime,
+    finalizer: EpisodeFinalizer,
+    episode_idx: int,
     max_timesteps: int,
     dataset_dir: str,
-    dataset_name: str,
     allow_existing: bool,
     torque_base: bool = False,
     gravity_compensation: bool = False,
@@ -1264,13 +1274,8 @@ def capture_one_episode(
     continuous_roll_joints: bool = False,
     motor6_diagnostics: bool = False,
     motor6_diagnostics_rate_hz: float = 0.5,
-) -> str:
-    """
-    采集一条 episode。返回值：
-      - "OK"：完成并保存
-      - "ABORT_SAVE"：按 m/r 触发，已保存（m 会 sleep，r 不 sleep）
-      - "ABORT_NO_SAVE"：Ctrl+C 或 s 触发，不保存并 sleep
-    """
+) -> SessionOutcome:
+    """使用进程级运行时采集、验证并原子完成一条 episode。"""
     IS_MOBILE = config.get("base", False)
     DT = 1 / config.get("fps", 50)
     joint_unwrapper = (
@@ -1279,6 +1284,7 @@ def capture_one_episode(
         else None
     )
     env = runtime.env
+    staged = None
 
     # ====== 生成保存用的相机名称（将 camera_ 改为 cam_） ======
     # YAML 中的 name 保持不变（用于 ROS namespace），但保存到 HDF5 时自动转换
@@ -1317,51 +1323,30 @@ def capture_one_episode(
     #         print(f"    * {cam_name} -> {topic}")
 
     try:
-        # ====== 数据文件路径准备 ======
-        # ★ 声明全局变量（在函数开始处统一声明）
-        global _CTRL_C_SAVE_DIR
-
-        # ★ 如果 Ctrl+C 触发，使用特殊保存路径（优先级最高）
-        if _CTRL_C_SAVE_DIR is not None:
-            dataset_dir = _CTRL_C_SAVE_DIR
-            print(f"[路径准备] Ctrl+C 已触发，使用特殊保存路径: {dataset_dir}")
-            # ★ 确保目录存在，如果不存在则创建
+        os.makedirs(dataset_dir, exist_ok=True, mode=0o755)
+        requested_episode_idx = episode_idx
+        while True:
             try:
-                os.makedirs(dataset_dir, exist_ok=True, mode=0o755)
-                # 验证目录是否创建成功
-                if os.path.isdir(dataset_dir):
-                    print(f"[路径准备] ✓ 目录已确认存在: {dataset_dir}")
-                else:
-                    print(f"[路径准备] ✗ 警告：目录创建后验证失败: {dataset_dir}")
-            except Exception as e:
-                print(f"[路径准备] ✗ 警告：无法创建保存目录 {dataset_dir}: {e}")
-                print(f"[路径准备] 错误类型: {type(e).__name__}")
-                import traceback
-                print(f"[路径准备] 堆栈跟踪:\n{traceback.format_exc()}")
-                # 如果创建失败，会在下面的检查中再次尝试
+                staged = StagedEpisode.create(dataset_dir, episode_idx)
+                break
+            except EpisodeClaimCollision:
+                print(
+                    f"[episode-claim] episode_{episode_idx} 已被其他采集进程占用，"
+                    "选择下一个可用索引。"
+                )
+                episode_idx = find_next_available_episode_index(
+                    dataset_dir,
+                    start_index=episode_idx + 1,
+                )
+        if episode_idx != requested_episode_idx:
+            allow_existing = False
 
-            # ★ Ctrl+C 触发时，在该目录下自动生成索引
-            auto_episode_idx = get_auto_index(dataset_dir)
-            dataset_name = f"episode_{auto_episode_idx}"
-            allow_existing = False  # 自动索引是新路径，不授予覆盖已有目录的权限
-            print(f"[路径准备] Ctrl+C 保存：自动生成索引 {auto_episode_idx}，目录名: {dataset_name}")
-
-        # ★ 确保目录存在（无论是否使用 Ctrl+C 路径）
-        if not os.path.isdir(dataset_dir):
-            try:
-                os.makedirs(dataset_dir, exist_ok=True, mode=0o755)
-                print(f"[路径准备] ✓ 创建数据目录: {dataset_dir}")
-            except Exception as e:
-                print(f"[路径准备] ✗ 错误：无法创建数据目录 {dataset_dir}: {e}")
-                return "ABORT_NO_SAVE"
-
-        episode_dir = os.path.join(dataset_dir, dataset_name)
+        dataset_name = f"episode_{episode_idx}"
+        episode_dir = str(staged.staging_path)
         dataset_path = os.path.join(episode_dir, "episode.hdf5")
-        print(f"[路径准备] 最终数据目录: {episode_dir}")
-        print(f"[路径准备] 最终 HDF5 路径: {dataset_path}")
-        if (os.path.isdir(episode_dir) or os.path.isfile(dataset_path)) and not allow_existing:
-            print(f"Dataset already exists at {episode_dir}\nHint: Confirm overwrite first.")
-            return "ABORT_NO_SAVE"
+        print(f"[路径准备] episode: {dataset_name}")
+        print(f"[路径准备] 独占 staging 目录: {episode_dir}")
+        print(f"[路径准备] staging HDF5 路径: {dataset_path}")
 
         # ====== 开场流程 ======
         episode_start_arm_pose = _choose_episode_start_arm_pose()
@@ -1484,6 +1469,7 @@ def capture_one_episode(
                     f"{artifact.diagnostic_path} @ {motor6_diagnostics_rate_hz:.1f}Hz"
                 )
 
+            attempt.resources["max_timesteps_reached"] = False
             for _ in tqdm(range(max_timesteps)):
                 if STOP_NO_SAVE_EVENT.is_set():
                     break
@@ -1505,6 +1491,8 @@ def capture_one_episode(
                 attempt.actions.append(action)
                 attempt.dt_history.append([t0, t1, t2])
                 time.sleep(max(0, DT - (time.time() - t0)))
+            else:
+                attempt.resources["max_timesteps_reached"] = True
 
             if STOP_NO_SAVE_EVENT.is_set():
                 return AttemptDecision.EXIT_NO_SAVE
@@ -1620,7 +1608,7 @@ def capture_one_episode(
 
         if attempt_outcome is AttemptOutcome.EXIT_NO_SAVE:
             print("\n[退出] 不保存数据。")
-            return "ABORT_NO_SAVE"
+            return SessionOutcome.EXIT_DISCARD_AND_SLEEP
 
         attempt = accepted_attempt["value"]
         timesteps = attempt.timesteps
@@ -1683,41 +1671,12 @@ def capture_one_episode(
         # Ctrl+C / 's'：STOP_NO_SAVE_EVENT；两者都执行 sleep
         if STOP_NO_SAVE_EVENT.is_set():
             print("\n[退出] 不保存数据。")
-            return "ABORT_NO_SAVE"
-
-        # ★ 关键：如果 Ctrl+C 在采集过程中触发，必须在保存前更新保存路径并重新计算索引
-        if _CTRL_C_SAVE_DIR is not None:
-            dataset_dir = _CTRL_C_SAVE_DIR
-            # ★ 重新计算自动索引（确保使用最新的索引）
-            auto_episode_idx = get_auto_index(dataset_dir)
-            dataset_name = f"episode_{auto_episode_idx}"
-            episode_dir = os.path.join(dataset_dir, dataset_name)
-            dataset_path = os.path.join(episode_dir, "episode.hdf5")
-            # ★ 确保目录存在，如果不存在则创建
-            try:
-                os.makedirs(dataset_dir, exist_ok=True, mode=0o755)
-                # 验证目录是否创建成功
-                if os.path.isdir(dataset_dir):
-                    print(f"\n[Ctrl+C保存] ✓ 使用特殊保存路径: {dataset_dir}")
-                    print(f"[Ctrl+C保存] ✓ 目录已确认存在: {dataset_dir}")
-                    print(f"[Ctrl+C保存] ✓ 自动生成索引: {auto_episode_idx}")
-                    print(f"[Ctrl+C保存] ✓ 保存目录路径: {episode_dir}")
-                    print(f"[Ctrl+C保存] ✓ 保存文件路径: {dataset_path}")
-                else:
-                    print(f"[Ctrl+C保存] ✗ 错误：目录创建后验证失败: {dataset_dir}")
-                    raise OSError(f"目录 {dataset_dir} 不存在且无法创建")
-            except Exception as e:
-                print(f"[错误] ✗ 无法创建 Ctrl+C 保存目录 {dataset_dir}: {e}")
-                print(f"[错误] 错误类型: {type(e).__name__}")
-                import traceback
-                print(f"[错误] 堆栈跟踪:\n{traceback.format_exc()}")
-                # 如果创建失败，使用原定路径（不更新 dataset_dir 和 dataset_path）
-                print(f"[警告] ⚠ 将使用原定保存路径: {dataset_dir}")
+            return SessionOutcome.EXIT_DISCARD_AND_SLEEP
 
         freq_mean = print_dt_diagnosis(actual_dt_history) if actual_dt_history else 0.0
         if not STOP_AND_SAVE_EVENT.is_set() and freq_mean < MIN_FPS_THRESHOLD and len(actions) >= 10:
-            print(f"\n\nfreq_mean is {freq_mean}, lower than 30, re-collecting...\n\n")
-            return "ABORT_NO_SAVE"
+            print(f"\n\nfreq_mean is {freq_mean}, lower than 30; discarding and exiting safely.\n\n")
+            return SessionOutcome.EXIT_FAILURE_AND_SLEEP
 
         # ====== 组装数据字典并同步写视频 ======
         data_dict = {
@@ -1837,21 +1796,6 @@ def capture_one_episode(
         T = len(data_dict["/action"])
         total_size = 7 * len(follower_bots)
 
-        # ★ 保存前再次确认路径（防止 Ctrl+C 触发后路径未更新）
-        if _CTRL_C_SAVE_DIR is not None:
-            dataset_dir = _CTRL_C_SAVE_DIR
-            # ★ 再次确认使用自动生成的索引
-            auto_episode_idx = get_auto_index(dataset_dir)
-            dataset_name = f"episode_{auto_episode_idx}"
-            episode_dir = os.path.join(dataset_dir, dataset_name)
-            dataset_path = os.path.join(episode_dir, "episode.hdf5")
-            # 最后一次确保目录存在
-            os.makedirs(dataset_dir, exist_ok=True, mode=0o755)
-            print(f"[保存前检查] 最终保存目录: {episode_dir}")
-            print(f"[保存前检查] 最终保存路径: {dataset_path}")
-            print(f"[保存前检查] 自动生成索引: {auto_episode_idx}")
-            print(f"[保存前检查] 目录存在: {os.path.isdir(dataset_dir)}")
-
         t0 = time.time()
         print(f"\n{'='*80}")
         print(f"[保存] 开始保存数据到目录: {episode_dir}")
@@ -1911,12 +1855,30 @@ def capture_one_episode(
         if artifact is not None:
             committed_path = artifact.commit_into_existing(
                 episode_dir,
-                allow_existing_destination=allow_existing,
+                allow_existing_destination=False,
             )
-            print(f"[motor6诊断] 日志已提交: {committed_path}")
+            print(f"[motor6诊断] 日志已移入 staging: {committed_path}")
         active_attempt["value"] = None
 
-        return "ABORT_SAVE" if STOP_AND_SAVE_EVENT.is_set() else "OK"
+        max_timesteps_reached = bool(
+            attempt.resources.get("max_timesteps_reached")
+        )
+        outcome = finalize_staged_episode(
+            staged=staged,
+            validate=lambda: validate_episode_outputs(
+                staged.staging_path,
+                expected_timesteps=T,
+                camera_file_names=camera_map.values(),
+            ),
+            finalizer=finalizer,
+            allow_existing_destination=allow_existing,
+            continue_after_save=not max_timesteps_reached,
+        )
+        if outcome is SessionOutcome.CONTINUE_NEXT_EPISODE:
+            print(f"[保存] ✓ {dataset_name} 已原子发布；等待下一次 b。")
+        elif max_timesteps_reached and outcome is SessionOutcome.EXIT_SAVE_AND_SLEEP:
+            print(f"[保存] ✓ {dataset_name} 达到最大时间步，保存后安全退出。")
+        return outcome
 
     finally:
         try:
@@ -1939,6 +1901,18 @@ def capture_one_episode(
                 f"unexpected cleanup failure: {cleanup_error}"
             )
             _SAFE_STOP_CONTROLLER.force_no_save("attempt cleanup failed")
+        finally:
+            if staged is not None:
+                try:
+                    staged.discard()
+                except BaseException as staging_cleanup_error:
+                    print(
+                        "[episode-cleanup] staging 清理失败，将强制不保存并退出: "
+                        f"{staging_cleanup_error}"
+                    )
+                    _SAFE_STOP_CONTROLLER.force_no_save(
+                        "episode staging cleanup failed"
+                    )
 
 
 def get_auto_index(dataset_dir: str, dataset_name_prefix: str = "", data_suffix: str = "hdf5") -> int:
@@ -2049,7 +2023,10 @@ def main(args: Dict[str, any]) -> None:
     if args["episode_idx"] is not None:
         episode_idx = args["episode_idx"]
     else:
-        episode_idx = get_auto_index(dataset_dir)
+        episode_idx = find_next_available_episode_index(
+            dataset_dir,
+            start_index=0,
+        )
 
     episode_decision = check_episode_index(
         dataset_dir=dataset_dir,
@@ -2058,8 +2035,8 @@ def main(args: Dict[str, any]) -> None:
     if not episode_decision.proceed:
         return
 
-    dataset_name = f"episode_{episode_idx}"
-    print(f"{dataset_name}\n")
+    initial_episode_idx = episode_idx
+    print(f"episode_{initial_episode_idx}\n")
     print("[运行参数]")
     print(f"  - start_trigger={_START_RECORDING_TRIGGER}")
     print(f"  - pedal_device={args.get('pedal_device', DEFAULT_PEDAL_PATH)}")
@@ -2070,7 +2047,7 @@ def main(args: Dict[str, any]) -> None:
     print(f"  - motor6_diagnostics_rate_hz={float(args.get('motor6_diagnostics_rate_hz', 0.5))}")
     print(f"  - follower_gripper_current_limits={_FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES}")
     print(f"  - dataset_dir={dataset_dir}")
-    print(f"  - episode_idx={episode_idx}")
+    print(f"  - episode_idx={initial_episode_idx}")
 
     # ★ 注册 Ctrl+C 信号
     signal.signal(signal.SIGINT, _signal_handler)
@@ -2084,49 +2061,61 @@ def main(args: Dict[str, any]) -> None:
         if _START_RECORDING_TRIGGER == "b"
         else nullcontext()
     )
-    runtime = create_recorder_runtime(
-        config=config,
-        torque_base=torque_base,
-        continuous_roll_joints=continuous_roll_joints,
+    episode_finalizer = EpisodeFinalizer(
+        lock=_COMMAND_LOCK,
+        stop_no_save=STOP_NO_SAVE_EVENT,
+        stop_and_save=STOP_AND_SAVE_EVENT,
+        skip_sleep=SKIP_SLEEP_EVENT,
+        complete_save=_TRIGGER_CONTROLLER.complete_save,
     )
     kb_thread = threading.Thread(target=_keyboard_listener, daemon=True)
     kb_thread.start()
     try:
         with TriggerSocketServer(trigger_socket, _handle_remote_trigger), pedal_context:
             print(f"[remote-trigger] 监听 Unix socket：{trigger_socket}")
-
-            # ★ 主循环：只有在“正常完成且频率过低需要重采”时才会重试；其余两种退出都直接结束
-            while True:
-                status = capture_one_episode(
+            outcome = run_continuous_session(
+                create_runtime=lambda: create_recorder_runtime(
+                    config=config,
+                    torque_base=torque_base,
+                    continuous_roll_joints=continuous_roll_joints,
+                ),
+                capture_episode=lambda runtime, index: capture_one_episode(
                     runtime=runtime,
+                    finalizer=episode_finalizer,
+                    episode_idx=index,
                     max_timesteps=max_timesteps,
                     dataset_dir=dataset_dir,
-                    dataset_name=dataset_name,
-                    allow_existing=episode_decision.allow_existing,
+                    allow_existing=index == initial_episode_idx
+                    and episode_decision.allow_existing,
                     torque_base=torque_base,
                     gravity_compensation=gravity_compensation,
                     config=config,
                     continuous_roll_joints=continuous_roll_joints,
-                    motor6_diagnostics=bool(args.get("motor6_diagnostics", False)),
-                    motor6_diagnostics_rate_hz=float(args.get("motor6_diagnostics_rate_hz", 0.5)),
-                )
-                if status == "OK":
-                    break
-                elif status == "ABORT_SAVE":
-                    break
-                elif status == "ABORT_NO_SAVE":
-                    break
+                    motor6_diagnostics=bool(
+                        args.get("motor6_diagnostics", False)
+                    ),
+                    motor6_diagnostics_rate_hz=float(
+                        args.get("motor6_diagnostics_rate_hz", 0.5)
+                    ),
+                ),
+                next_index=lambda index: find_next_available_episode_index(
+                    dataset_dir,
+                    start_index=index + 1,
+                ),
+                initial_index=initial_episode_idx,
+                final_cleanup=lambda runtime, sleep_required: (
+                    finalize_recorder_runtime(
+                        runtime,
+                        sleep_required=sleep_required,
+                    )
+                ),
+            )
+            print(f"[session] 采集会话结束: {outcome.value}")
     finally:
         PROGRAM_EXIT_EVENT.set()
-        try:
-            finalize_recorder_runtime(
-                runtime,
-                sleep_required=not SKIP_SLEEP_EVENT.is_set(),
-            )
-        finally:
-            kb_thread.join(timeout=1.0)
-            if kb_thread.is_alive():
-                print("[keyboard] 警告：监听线程未在 1 秒内退出。")
+        kb_thread.join(timeout=1.0)
+        if kb_thread.is_alive():
+            print("[keyboard] 警告：监听线程未在 1 秒内退出。")
 
 
 if __name__ == "__main__":

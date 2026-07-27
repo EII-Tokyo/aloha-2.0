@@ -5,6 +5,7 @@ import pytest
 from aloha.continuous_recorder import (
     EpisodeFinalizer,
     SessionOutcome,
+    finalize_staged_episode,
     run_continuous_session,
 )
 
@@ -584,3 +585,120 @@ def test_logger_failure_does_not_mask_active_capture_exception():
             final_cleanup=failing_cleanup,
             logger=failing_logger,
         )
+
+
+class FakeStagedEpisode:
+    def __init__(self):
+        self.calls = []
+
+    def publish(self, *, allow_existing_destination=False):
+        self.calls.append(("publish", allow_existing_destination))
+
+    def discard(self):
+        self.calls.append(("discard",))
+
+
+def test_staged_episode_validates_publishes_and_continues():
+    harness = FinalizerHarness()
+    staged = FakeStagedEpisode()
+    calls = []
+
+    outcome = finalize_staged_episode(
+        staged=staged,
+        validate=lambda: calls.append("validate"),
+        finalizer=harness.finalizer,
+        allow_existing_destination=True,
+    )
+
+    assert outcome is SessionOutcome.CONTINUE_NEXT_EPISODE
+    assert calls == ["validate"]
+    assert staged.calls == [("publish", True)]
+    assert harness.calls == ["complete_save"]
+
+
+def test_staged_episode_validation_failure_discards_and_never_advances():
+    harness = FinalizerHarness()
+    staged = FakeStagedEpisode()
+    logs = []
+
+    def fail_validation():
+        raise RuntimeError("bad staged outputs")
+
+    outcome = finalize_staged_episode(
+        staged=staged,
+        validate=fail_validation,
+        finalizer=harness.finalizer,
+        logger=logs.append,
+    )
+
+    assert outcome is SessionOutcome.EXIT_FAILURE_AND_SLEEP
+    assert staged.calls == [("discard",)]
+    assert harness.calls == []
+    assert any("bad staged outputs" in message for message in logs)
+
+
+@pytest.mark.parametrize(
+    ("stop_no_save", "stop_and_save", "skip_sleep", "expected", "calls"),
+    [
+        (
+            True,
+            False,
+            False,
+            SessionOutcome.EXIT_DISCARD_AND_SLEEP,
+            [("discard",)],
+        ),
+        (
+            False,
+            True,
+            False,
+            SessionOutcome.EXIT_SAVE_AND_SLEEP,
+            [("publish", False)],
+        ),
+        (
+            False,
+            True,
+            True,
+            SessionOutcome.EXIT_SAVE_WITHOUT_SLEEP,
+            [("publish", False)],
+        ),
+    ],
+)
+def test_staged_episode_preserves_s_m_r_finalization(
+    stop_no_save,
+    stop_and_save,
+    skip_sleep,
+    expected,
+    calls,
+):
+    harness = FinalizerHarness(
+        stop_no_save=stop_no_save,
+        stop_and_save=stop_and_save,
+        skip_sleep=skip_sleep,
+    )
+    staged = FakeStagedEpisode()
+
+    outcome = finalize_staged_episode(
+        staged=staged,
+        validate=lambda: None,
+        finalizer=harness.finalizer,
+    )
+
+    assert outcome is expected
+    assert staged.calls == calls
+    assert harness.calls == []
+
+
+def test_max_timestep_episode_publishes_and_exits_without_trigger_completion():
+    harness = FinalizerHarness()
+    staged = FakeStagedEpisode()
+
+    outcome = finalize_staged_episode(
+        staged=staged,
+        validate=lambda: None,
+        finalizer=harness.finalizer,
+        continue_after_save=False,
+    )
+
+    assert outcome is SessionOutcome.EXIT_SAVE_AND_SLEEP
+    assert staged.calls == [("publish", False)]
+    assert harness.calls == []

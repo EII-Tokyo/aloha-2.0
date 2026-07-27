@@ -344,7 +344,8 @@ def test_main_wires_proceed_separately_from_confirmed_overwrite_authority():
 
     assert "episode_decision = check_episode_index(" in main_source
     assert "if not episode_decision.proceed:" in main_source
-    assert "allow_existing=episode_decision.allow_existing" in main_source
+    assert "allow_existing=index == initial_episode_idx" in main_source
+    assert "and episode_decision.allow_existing" in main_source
     assert "allow_existing_destination=allow_existing" in capture
     assert "overwrite=overwrite" not in main_source
 
@@ -518,3 +519,28 @@ def test_robot_runtime_lifecycle_is_process_scoped():
 
     assert main.count("create_recorder_runtime(") == 1
     assert main.count("finalize_recorder_runtime(") == 1
+
+
+def test_recorder_wires_staging_validation_and_continuous_session():
+    source = RECORDER.read_text(encoding="utf-8")
+    capture = source.split(
+        "def capture_one_episode(",
+        1,
+    )[1].split("def get_auto_index(", 1)[0]
+    main = source.split("def main(", 1)[1].split(
+        'if __name__ == "__main__":',
+        1,
+    )[0]
+
+    assert "StagedEpisode.create(" in capture
+    assert "staged.staging_path" in capture
+    assert "validate_episode_outputs(" in capture
+    assert "finalize_staged_episode(" in capture
+    assert "SessionOutcome.EXIT_DISCARD_AND_SLEEP" in capture
+    assert 'return "OK"' not in capture
+    assert 'return "ABORT_SAVE"' not in capture
+    assert 'return "ABORT_NO_SAVE"' not in capture
+
+    assert "run_continuous_session(" in main
+    assert "find_next_available_episode_index(" in main
+    assert "allow_existing=index == initial_episode_idx" in main

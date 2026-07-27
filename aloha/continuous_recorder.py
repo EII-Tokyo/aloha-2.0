@@ -84,6 +84,8 @@ class EpisodeFinalizer:
         self,
         publish: Callable[[], Any],
         discard: Callable[[], Any],
+        *,
+        continue_after_save: bool = True,
     ) -> SessionOutcome:
         """Finalize one validated episode while holding the shared lock."""
 
@@ -107,6 +109,9 @@ class EpisodeFinalizer:
             if not self._publish_or_discard(publish, discard):
                 return SessionOutcome.EXIT_FAILURE_AND_SLEEP
 
+            if not continue_after_save:
+                return SessionOutcome.EXIT_SAVE_AND_SLEEP
+
             try:
                 completed = self._complete_save()
             except BaseException as exc:
@@ -118,6 +123,40 @@ class EpisodeFinalizer:
                 return SessionOutcome.EXIT_FAILURE_AND_SLEEP
 
             return SessionOutcome.CONTINUE_NEXT_EPISODE
+
+    def finalize_invalid(
+        self,
+        discard: Callable[[], Any],
+    ) -> SessionOutcome:
+        """Discard invalid staged data under the shared command lock."""
+        with self._lock:
+            self._discard_best_effort(discard)
+            return SessionOutcome.EXIT_FAILURE_AND_SLEEP
+
+
+def finalize_staged_episode(
+    *,
+    staged: Any,
+    validate: Callable[[], Any],
+    finalizer: EpisodeFinalizer,
+    allow_existing_destination: bool = False,
+    continue_after_save: bool = True,
+    logger: Logger = print,
+) -> SessionOutcome:
+    """Validate one owned staging directory and finalize it atomically."""
+    try:
+        validate()
+    except BaseException as exc:
+        _best_effort_log(logger, f"Episode validation failed: {exc!r}")
+        return finalizer.finalize_invalid(staged.discard)
+
+    return finalizer.finalize_validated(
+        publish=lambda: staged.publish(
+            allow_existing_destination=allow_existing_destination,
+        ),
+        discard=staged.discard,
+        continue_after_save=continue_after_save,
+    )
 
 
 def run_continuous_session(
