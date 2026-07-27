@@ -199,6 +199,97 @@ codex --sandbox danger-full-access --ask-for-approval never
 - `-b` 或 `--enable_base_torque`：移动底盘场景使用，开启 base torque。
 - `-g` 或 `--gravity_compensation`：启动时开启 leader 重力补偿。
 
+## 101 USB 脚踏板远程控制 103
+
+脚踏板后台中继只发送 `b`，不负责启动 ROS、Docker、机器人或采集程序。
+它通过 101→103 的现有 SSH 连接进入 `aloha2-collect`，再使用容器内权限为
+`0600` 的 Unix socket 通知采集脚本，不开放新的网络端口。
+
+### 首次安装（在 103 上操作）
+
+先把当前 `hxz` 仓库中的安装包复制到 101 的临时目录，再预览安装动作：
+
+```bash
+cd /home/eii/aloha-2.0
+tar --exclude=.git -czf /tmp/aloha-foot-pedal-hxz.tar.gz \
+  aloha/__init__.py \
+  aloha/foot_pedal_relay.py \
+  scripts/foot_pedal_relay.py \
+  scripts/install_foot_pedal_relay.sh \
+  deploy/foot_pedal
+scp /tmp/aloha-foot-pedal-hxz.tar.gz eii@192.168.1.101:/tmp/
+ssh eii@192.168.1.101 \
+  'rm -rf /tmp/aloha-foot-pedal-hxz && mkdir /tmp/aloha-foot-pedal-hxz && \
+   tar -xzf /tmp/aloha-foot-pedal-hxz.tar.gz -C /tmp/aloha-foot-pedal-hxz && \
+   /tmp/aloha-foot-pedal-hxz/scripts/install_foot_pedal_relay.sh --dry-run'
+```
+
+确认预览只包含 `/opt/aloha-foot-pedal`、udev 规则、systemd unit 和
+`/etc/aloha-foot-pedal.env` 后应用：
+
+```bash
+ssh eii@192.168.1.101 \
+  'sudo -n /tmp/aloha-foot-pedal-hxz/scripts/install_foot_pedal_relay.sh --apply'
+```
+
+安装完成时服务仍是 disabled，不会接收或转发任何脚踏事件。
+
+### 识别脚踏板并启用服务
+
+101 上有两个型号相同的 Logitech 接收器，因此必须用一次物理按压绑定稳定
+设备路径。识别时的按压不会转发到采集程序：
+
+```bash
+ssh -t eii@192.168.1.101 \
+  'sudo -n /usr/bin/python3 /opt/aloha-foot-pedal/scripts/foot_pedal_relay.py \
+   --enroll --timeout 30 --output /etc/aloha-foot-pedal.env'
+# 出现等待提示后踩一次脚踏板
+
+ssh eii@192.168.1.101 \
+  'sudo -n systemctl enable --now aloha-foot-pedal.service && \
+   systemctl --no-pager --full status aloha-foot-pedal.service'
+```
+
+### 采集
+
+在 103 的 `aloha2-collect` 容器中启动：
+
+```bash
+cd /root/interbotix_ws/src/aloha/scripts/
+python3 record_episodes_copy.py \
+  --task_name aloha_stationary \
+  --robot aloha_stationary \
+  --start-trigger b
+```
+
+看到 `[remote-trigger] 监听 Unix socket` 后：
+
+1. 第一次踩踏：输出 `[b] 开始采集 episode 数据`。
+2. 第二次踩踏：输出回到初始位置并保存数据的信息。
+
+脚踏板松开、按住产生的 repeat，以及 400 ms 内的机械抖动不会再次触发。
+SSH、容器或 socket 不可用时，当前按压会被丢弃，恢复后不会补发旧按压。
+
+### 状态、日志和恢复
+
+```bash
+# 101：服务与日志
+ssh eii@192.168.1.101 \
+  'systemctl is-active aloha-foot-pedal.service; \
+   journalctl -u aloha-foot-pedal.service -n 50 --no-pager'
+
+# 103：确认采集进程和 socket
+docker exec aloha2-collect pgrep -af record_episodes_copy.py
+docker exec aloha2-collect stat -c '%a %U %G %n' /tmp/aloha-record-trigger.sock
+
+# 暂停脚踏板中继（不会停止采集程序）
+ssh eii@192.168.1.101 \
+  'sudo -n systemctl disable --now aloha-foot-pedal.service'
+```
+
+如果更换 USB 接口或接收器，先停止服务，再重新执行识别和启用步骤。不要手工
+把两个键盘设备同时填入配置，否则普通键盘输入 `b` 也可能触发采集。
+
 
 - Visualize episodes  #
 ```bash
