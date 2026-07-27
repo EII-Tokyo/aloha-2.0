@@ -1,5 +1,10 @@
 # 101 → 103 Remote Foot Pedal Design
 
+> Superseded on 2026-07-27 by
+> `2026-07-27-local-103-foot-pedal-design.md` after physical inspection
+> confirmed that the PCsensor foot switch is connected directly to machine
+> 103, not machine 101.
+
 ## Purpose
 
 Allow a USB foot pedal physically connected to machine 101 to control an
