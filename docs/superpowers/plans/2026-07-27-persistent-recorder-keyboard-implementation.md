@@ -37,6 +37,12 @@ Add an `_s_interrupt_sent` flag protected by the existing lock. The first `s`
 sets no-save, clears skip-sleep and sends the wake-up signal. Later `s` calls log
 that shutdown is already in progress and return without sending another signal.
 
+Also make the controller own the pending-save event and cleanup phase. No-save
+clears pending save, `request_save()` rejects `m/r` after no-save, and
+`begin_cleanup()` makes `s` a no-op while robot sleep is running. Keep wake-up
+authorization and signal sending inside the controller lock so cleanup cannot
+overtake an accepted `s`; cover that boundary with a blocking interrupt-hook test.
+
 - [ ] **Step 4: Run the focused test and verify GREEN**
 
 Run the same pytest command and expect one passing test.
@@ -44,15 +50,17 @@ Run the same pytest command and expect one passing test.
 ### Task 2: Keep the keyboard listener alive until process exit
 
 **Files:**
+- Create: `aloha/keyboard_listener.py`
+- Create: `tests/test_keyboard_listener.py`
 - Modify: `tests/test_safe_stop.py`
 - Modify: `scripts/record_episodes_copy.py`
 
 - [ ] **Step 1: Write the failing source-contract tests**
 
-Assert that the recorder defines and clears `PROGRAM_EXIT_EVENT`, uses
-`while not PROGRAM_EXIT_EVENT.is_set():`, contains no `break` in any individual
-`m`, `s`, `r`, or `b` key branch, and sets the exit event plus joins `kb_thread`
-inside a `finally` block.
+Use a real pseudo-terminal to prove the listener consumes `b` and then `s`, exits
+only after `PROGRAM_EXIT_EVENT`, and restores the original termios state. Assert
+that the recorder integrates that listener and sets the exit event plus joins
+`kb_thread` inside a `finally` block.
 
 - [ ] **Step 2: Run the focused tests and verify RED**
 
@@ -67,11 +75,11 @@ does not have a program-lifetime event.
 
 - [ ] **Step 3: Implement the listener lifecycle**
 
-Define `PROGRAM_EXIT_EVENT`, clear it during `main()` initialization, and change
-the keyboard loop condition to use only that event. Remove command-level
-`break` statements. Wrap the capture loop in `try/finally`; in `finally`, set
-`PROGRAM_EXIT_EVENT`, join `kb_thread` with a bounded timeout, and warn if it
-remains alive.
+Define `run_keyboard_listener()` in a ROS-independent module. Define
+`PROGRAM_EXIT_EVENT`, clear it during `main()` initialization, and route terminal
+keys through the persistent listener. Wrap the capture loop in `try/finally`; in
+`finally`, set `PROGRAM_EXIT_EVENT`, join `kb_thread` with a bounded timeout, and
+warn if it remains alive.
 
 - [ ] **Step 4: Run the focused tests and verify GREEN**
 

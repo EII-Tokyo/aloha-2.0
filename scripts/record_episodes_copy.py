@@ -32,6 +32,7 @@ import dm_env
 from aloha.real_env import get_action, make_real_env
 from aloha import robot_utils as _robot_utils
 from aloha.local_pedal import DEFAULT_PEDAL_PATH, FootPedalListener
+from aloha.keyboard_listener import run_keyboard_listener
 from aloha.record_trigger import RecordingEvents, RecordingTriggerController, TriggerResult
 from aloha.remote_trigger import DEFAULT_SOCKET_PATH, TriggerSocketServer
 from aloha.safe_stop import SafeStopController
@@ -57,9 +58,6 @@ from tqdm import tqdm
 # ★ 新增：信号、键盘、线程、子进程支持
 import signal
 import threading
-import select
-import termios
-import tty
 import subprocess
 
 disable_gravity_compensation = _robot_utils.disable_gravity_compensation
@@ -120,11 +118,13 @@ def set_follower_arm_operating_mode(
 # ★ 退出事件
 STOP_NO_SAVE_EVENT = threading.Event()   # 不保存
 STOP_AND_SAVE_EVENT = threading.Event()  # 保存
-SKIP_SLEEP_EVENT = threading.Event()     # ★ 跳过 sleep（'s' 或 'r' 设置）
+SKIP_SLEEP_EVENT = threading.Event()     # ★ 跳过 sleep（仅 'r' 设置，安全停止会清除）
 RETURN_TO_START_EVENT = threading.Event()  # ★ 录制中按 b 键：回到初始位置并保存
 RECORDING_STARTED_EVENT = threading.Event()  # ★ 第一次按 b 键：开始真正写入 episode 数据
+PROGRAM_EXIT_EVENT = threading.Event()  # 主程序退出时才结束终端键盘监听
 _SAFE_STOP_CONTROLLER = SafeStopController(
     STOP_NO_SAVE_EVENT,
+    STOP_AND_SAVE_EVENT,
     SKIP_SLEEP_EVENT,
 )
 
@@ -486,47 +486,30 @@ def _handle_remote_trigger(command: str) -> None:
     print(f"[remote-trigger] b -> {result.value}")
 
 
-def _keyboard_listener():
-    """终端非阻塞监听：
+def _handle_keyboard_key(ch: str) -> None:
+    """Route one terminal key without owning the listener lifetime.
+
     - 'm' 保存并 sleep
     - 's' 不保存并 sleep，然后退出
     - 'r' 保存、不 sleep
     - in --start-trigger b mode, first 'b' starts recording
     - while recording, 'b' returns to start and saves; whether the return segment is saved is controlled by args
     """
-    if not sys.stdin.isatty():
-        print("[keyboard] stdin is not a TTY; keyboard hotkeys disabled for this run.")
-        return
+    if ch == 'm':
+        if _SAFE_STOP_CONTROLLER.request_save(skip_sleep=False, source="m"):
+            print("\n[m] 保存数据、回到 sleep 位并退出...")
+    elif ch == 's':
+        _SAFE_STOP_CONTROLLER.request_from_s()
+    elif ch == 'r':
+        if _SAFE_STOP_CONTROLLER.request_save(skip_sleep=True, source="r"):
+            print("\n[r] 保存数据并退出，不回 sleep 位...")
+    elif ch == 'b':
+        _handle_b_trigger("keyboard")
 
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
-    try:
-        tty.setcbreak(fd)  # 单字符读取，无需回车
-        while not STOP_NO_SAVE_EVENT.is_set() and not STOP_AND_SAVE_EVENT.is_set():
-            r, _, _ = select.select([sys.stdin], [], [], 0.1)
-            if not r:
-                continue
-            ch = sys.stdin.read(1).lower()
-            if ch == 'm':
-                print("\n[m] 保存数据、回到 sleep 位并退出...")
-                STOP_AND_SAVE_EVENT.set()
-                break
-            elif ch == 's':
-                _SAFE_STOP_CONTROLLER.request_from_s()
-                break
-            elif ch == 'r':
-                print("\n[r] 保存数据并退出，不回 sleep 位...")
-                SKIP_SLEEP_EVENT.set()
-                STOP_AND_SAVE_EVENT.set()
-                break
-            elif ch == 'b':
-                result = _handle_b_trigger("keyboard")
-                if result is TriggerResult.STOPPED:
-                    break
-    except Exception as e:
-        print(f"[keyboard] 监听异常：{e}")
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+def _keyboard_listener():
+    """Keep terminal hotkeys active until the recorder process exits."""
+    run_keyboard_listener(PROGRAM_EXIT_EVENT, _handle_keyboard_key)
 
 
 def _return_to_start_position(
@@ -1144,7 +1127,7 @@ def capture_one_episode(
             while not RECORDING_STARTED_EVENT.is_set():
                 if STOP_NO_SAVE_EVENT.is_set() or STOP_AND_SAVE_EVENT.is_set():
                     print("\n[采集] 开始前接收到停止请求，退出。")
-                    return "ABORT_SAVE" if STOP_AND_SAVE_EVENT.is_set() else "ABORT_NO_SAVE"
+                    return "ABORT_NO_SAVE" if STOP_NO_SAVE_EVENT.is_set() else "ABORT_SAVE"
                 t0 = time.time()
                 action = get_action(
                     env.robots,
@@ -1288,8 +1271,8 @@ def capture_one_episode(
                 print(f"[follower] move_grippers(open) failed: {e}")
 
         # ====== 保存策略 ======
-        # Ctrl+C / 's'：STOP_NO_SAVE_EVENT；其中 Ctrl+C 仍会 sleep，'s' 会 SKIP_SLEEP
-        if STOP_NO_SAVE_EVENT.is_set() and not STOP_AND_SAVE_EVENT.is_set():
+        # Ctrl+C / 's'：STOP_NO_SAVE_EVENT；两者都执行 sleep
+        if STOP_NO_SAVE_EVENT.is_set():
             print("\n[退出] 不保存数据。")
             return "ABORT_NO_SAVE"
 
@@ -1516,6 +1499,7 @@ def capture_one_episode(
         return "ABORT_SAVE" if STOP_AND_SAVE_EVENT.is_set() else "OK"
 
     finally:
+        _SAFE_STOP_CONTROLLER.begin_cleanup()
         # ====== 兜底：在真正调用 sleep.py 之前，再确保一次姿态控制的前置条件 ======
         try:
             if not SKIP_SLEEP_EVENT.is_set():
@@ -1623,6 +1607,7 @@ def main(args: Dict[str, any]) -> None:
     global _START_RECORDING_TRIGGER
     global _FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES
     global _TRIGGER_CONTROLLER
+    global _SAFE_STOP_CONTROLLER
     torque_base = args.get("enable_base_torque", False)
     gravity_compensation = args.get("gravity_compensation", False)
     continuous_roll_joints = bool(args.get("continuous_roll_joints", True))
@@ -1640,7 +1625,13 @@ def main(args: Dict[str, any]) -> None:
     STOP_NO_SAVE_EVENT.clear()
     STOP_AND_SAVE_EVENT.clear()
     SKIP_SLEEP_EVENT.clear()
+    PROGRAM_EXIT_EVENT.clear()
 
+    _SAFE_STOP_CONTROLLER = SafeStopController(
+        STOP_NO_SAVE_EVENT,
+        STOP_AND_SAVE_EVENT,
+        SKIP_SLEEP_EVENT,
+    )
     _TRIGGER_CONTROLLER = RecordingTriggerController(
         RecordingEvents(
             recording_started=RECORDING_STARTED_EVENT,
@@ -1704,25 +1695,31 @@ def main(args: Dict[str, any]) -> None:
         kb_thread.start()
 
         # ★ 主循环：只有在“正常完成且频率过低需要重采”时才会重试；其余两种退出都直接结束
-        while True:
-            status = capture_one_episode(
-                max_timesteps=max_timesteps,
-                dataset_dir=dataset_dir,
-                dataset_name=dataset_name,
-                overwrite=overwrite,
-                torque_base=torque_base,
-                gravity_compensation=gravity_compensation,
-                config=config,
-                continuous_roll_joints=continuous_roll_joints,
-                motor6_diagnostics=bool(args.get("motor6_diagnostics", True)),
-                motor6_diagnostics_rate_hz=float(args.get("motor6_diagnostics_rate_hz", 2.0)),
-            )
-            if status == "OK":
-                break
-            elif status == "ABORT_SAVE":
-                break
-            elif status == "ABORT_NO_SAVE":
-                break
+        try:
+            while True:
+                status = capture_one_episode(
+                    max_timesteps=max_timesteps,
+                    dataset_dir=dataset_dir,
+                    dataset_name=dataset_name,
+                    overwrite=overwrite,
+                    torque_base=torque_base,
+                    gravity_compensation=gravity_compensation,
+                    config=config,
+                    continuous_roll_joints=continuous_roll_joints,
+                    motor6_diagnostics=bool(args.get("motor6_diagnostics", True)),
+                    motor6_diagnostics_rate_hz=float(args.get("motor6_diagnostics_rate_hz", 2.0)),
+                )
+                if status == "OK":
+                    break
+                elif status == "ABORT_SAVE":
+                    break
+                elif status == "ABORT_NO_SAVE":
+                    break
+        finally:
+            PROGRAM_EXIT_EVENT.set()
+            kb_thread.join(timeout=1.0)
+            if kb_thread.is_alive():
+                print("[keyboard] 警告：监听线程未在 1 秒内退出。")
 
 
 if __name__ == "__main__":
