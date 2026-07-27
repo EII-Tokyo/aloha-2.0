@@ -54,6 +54,11 @@ def test_s_phase_snapshot_and_deferred_request_share_one_lock():
     events, trigger, _, coordinator, interrupts = make_coordinator()
     assert coordinator.handle_b() is TriggerResult.STARTED
     assert coordinator.handle_b() is TriggerResult.STOPPED
+    assert trigger.phase is RecordingPhase.RETURNING_TO_SAVE
+    assert events.return_to_start.is_set()
+    assert not events.stop_no_save.is_set()
+    assert not events.stop_and_save.is_set()
+    assert not events.skip_sleep.is_set()
 
     coordinator.request_no_save_from_s()
 

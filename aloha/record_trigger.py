@@ -94,8 +94,6 @@ class RecordingTriggerController:
                 return TriggerResult.IGNORED
 
             self._events.return_to_start.set()
-            self._events.stop_and_save.set()
-            self._events.skip_sleep.set()
             self._phase = RecordingPhase.RETURNING_TO_SAVE
             return TriggerResult.STOPPED
 
@@ -118,6 +116,19 @@ class RecordingTriggerController:
             self._events.discard_and_retry.set()
             self._phase = RecordingPhase.RETURNING_TO_RETRY
             return TriggerResult.DISCARD_STARTED
+
+    def complete_save(self) -> bool:
+        with self._lock:
+            if (
+                self._phase is not RecordingPhase.RETURNING_TO_SAVE
+                or self._events.stop_and_save.is_set()
+                or self._events.stop_no_save.is_set()
+            ):
+                return False
+            self._events.return_to_start.clear()
+            self._events.recording_started.clear()
+            self._phase = RecordingPhase.WAITING_FOR_B
+            return True
 
     def complete_retry(self, *, auto_start: bool = False) -> bool:
         with self._lock:

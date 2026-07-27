@@ -38,8 +38,9 @@ def test_two_b_presses_start_then_stop():
     assert controller.handle_b() is TriggerResult.STOPPED
     assert controller.phase is RecordingPhase.RETURNING_TO_SAVE
     assert events.return_to_start.is_set()
-    assert events.stop_and_save.is_set()
-    assert events.skip_sleep.is_set()
+    assert not events.stop_and_save.is_set()
+    assert not events.stop_no_save.is_set()
+    assert not events.skip_sleep.is_set()
 
 
 def test_b_before_recording_is_rejected_in_gripper_mode():
@@ -55,7 +56,11 @@ def test_b_stops_after_gripper_started_recording():
     events.recording_started.set()
 
     assert controller.handle_b() is TriggerResult.STOPPED
-    assert events.stop_and_save.is_set()
+    assert controller.phase is RecordingPhase.RETURNING_TO_SAVE
+    assert events.return_to_start.is_set()
+    assert not events.stop_and_save.is_set()
+    assert not events.stop_no_save.is_set()
+    assert not events.skip_sleep.is_set()
 
 
 def test_commands_after_stop_are_ignored():
@@ -146,6 +151,35 @@ def test_complete_retry_preserves_retry_state_after_process_stop():
         assert events.return_to_start.is_set()
 
 
+def test_complete_save_resets_state_and_allows_another_b():
+    events, controller = make_controller()
+    assert controller.handle_b() is TriggerResult.STARTED
+    assert controller.handle_b() is TriggerResult.STOPPED
+
+    assert controller.complete_save() is True
+
+    assert controller.phase is RecordingPhase.WAITING_FOR_B
+    assert not events.recording_started.is_set()
+    assert not events.return_to_start.is_set()
+    assert controller.handle_b() is TriggerResult.STARTED
+    assert controller.phase is RecordingPhase.RECORDING
+
+
+def test_complete_save_preserves_return_state_when_process_stop_wins():
+    for stop_event_name in ("stop_no_save", "stop_and_save"):
+        events, controller = make_controller()
+        controller.handle_b()
+        controller.handle_b()
+        getattr(events, stop_event_name).set()
+
+        assert controller.complete_save() is False
+
+        assert controller.phase is RecordingPhase.RETURNING_TO_SAVE
+        assert events.recording_started.is_set()
+        assert events.return_to_start.is_set()
+        assert getattr(events, stop_event_name).is_set()
+
+
 def test_external_process_stop_events_reject_d():
     for stop_event_name in ("stop_no_save", "stop_and_save"):
         events, controller = make_controller()
@@ -191,13 +225,19 @@ def test_concurrent_b_and_d_choose_exactly_one_return_transition():
     ]
     assert len(committed) == 1
     assert results.count(TriggerResult.IGNORED) == 7
-    assert events.stop_and_save.is_set() != events.discard_and_retry.is_set()
+    assert events.return_to_start.is_set()
     expected_phase = (
         RecordingPhase.RETURNING_TO_SAVE
-        if events.stop_and_save.is_set()
+        if committed[0] is TriggerResult.STOPPED
         else RecordingPhase.RETURNING_TO_RETRY
     )
     assert controller.phase is expected_phase
+    assert events.discard_and_retry.is_set() is (
+        expected_phase is RecordingPhase.RETURNING_TO_RETRY
+    )
+    assert not events.stop_and_save.is_set()
+    assert not events.stop_no_save.is_set()
+    assert not events.skip_sleep.is_set()
 
 
 def test_concurrent_second_press_stops_once():
@@ -214,4 +254,8 @@ def test_concurrent_second_press_stops_once():
 
     assert results.count(TriggerResult.STOPPED) == 1
     assert results.count(TriggerResult.IGNORED) == 7
-    assert events.stop_and_save.is_set()
+    assert events.return_to_start.is_set()
+    assert controller.phase is RecordingPhase.RETURNING_TO_SAVE
+    assert not events.stop_and_save.is_set()
+    assert not events.stop_no_save.is_set()
+    assert not events.skip_sleep.is_set()
