@@ -195,11 +195,12 @@ ARM_JOINT_NAMES = [
     "wrist_angle",
     "wrist_rotate",
 ]
-# 常量定义
-DEFAULT_START_ARM_POSE = [
-    [0.0, -0.96, 1.16, 1.57, -0.0, -1.57, 0.02239, -0.02239],
-    [0.0, -0.96, 1.16, 0.0, -0.0, 0.0, 0.02239, -0.02239]
-]
+# 使用 ALOHA 官方起始臂位姿，并用命名键避免左右顺序再次翻转。
+OFFICIAL_START_ARM_QPOS = [float(value) for value in START_ARM_POSE[:6]]
+DEFAULT_START_ARM_POSE = {
+    "left_arm": list(OFFICIAL_START_ARM_QPOS),
+    "right_arm": list(OFFICIAL_START_ARM_QPOS),
+}
 RANDOM_START_POSITIONS_PATH = Path(__file__).resolve().parent.parent / "config" / "sampled_start_positions_1000_structured.json"
 _ENABLE_RANDOM_START_POSITIONS = False
 _RANDOM_START_POSITION_CACHE = None
@@ -582,8 +583,8 @@ def _load_random_start_positions() -> List[Dict[str, object]]:
         return _RANDOM_START_POSITION_CACHE
 
     fallback_pose = [{
-        "left_arm": [float(v) for v in DEFAULT_START_ARM_POSE[0][:6]],
-        "right_arm": [float(v) for v in DEFAULT_START_ARM_POSE[1][:6]],
+        "left_arm": [float(v) for v in DEFAULT_START_ARM_POSE["left_arm"]],
+        "right_arm": [float(v) for v in DEFAULT_START_ARM_POSE["right_arm"]],
         "left_gripper": float(LEADER_GRIPPER_JOINT_MID),
         "right_gripper": float(LEADER_GRIPPER_JOINT_MID),
     }]
@@ -637,8 +638,8 @@ def _choose_episode_start_arm_pose() -> Dict[str, object]:
             f"随机夹爪: left={left_gripper:.3f}, right={right_gripper:.3f}"
         )
         return {
-            "left_arm": [float(v) for v in DEFAULT_START_ARM_POSE[0][:6]],
-            "right_arm": [float(v) for v in DEFAULT_START_ARM_POSE[1][:6]],
+            "left_arm": [float(v) for v in DEFAULT_START_ARM_POSE["left_arm"]],
+            "right_arm": [float(v) for v in DEFAULT_START_ARM_POSE["right_arm"]],
             "left_gripper": left_gripper,
             "right_gripper": right_gripper,
         }
@@ -808,8 +809,8 @@ def _return_to_start_position(
 
     # Retry and accepted-save returns both target this session's selected pose.
     selected_start_pose = start_arm_pose or {
-        "left_arm": DEFAULT_START_ARM_POSE[0][:6],
-        "right_arm": DEFAULT_START_ARM_POSE[1][:6],
+        "left_arm": DEFAULT_START_ARM_POSE["left_arm"][:],
+        "right_arm": DEFAULT_START_ARM_POSE["right_arm"][:],
     }
     print(
         "[回到初始位置] 目标臂位姿: "
@@ -1050,8 +1051,8 @@ def opening_ceremony(
 
         # 起始位
         selected_start_pose = start_arm_pose or {
-            "left_arm": DEFAULT_START_ARM_POSE[0][:6],
-            "right_arm": DEFAULT_START_ARM_POSE[1][:6],
+            "left_arm": DEFAULT_START_ARM_POSE["left_arm"][:],
+            "right_arm": DEFAULT_START_ARM_POSE["right_arm"][:],
             "left_gripper": LEADER_GRIPPER_JOINT_MID,
             "right_gripper": LEADER_GRIPPER_JOINT_MID,
         }
