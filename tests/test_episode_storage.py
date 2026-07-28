@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import stat
 import threading
 
 import pytest
@@ -134,6 +135,28 @@ def test_publish_success_renames_staging_and_releases_claim(tmp_path):
     assert not staged.claim.claim_path.exists()
     staged.discard()
     assert published.is_dir()
+
+
+def test_publish_changes_private_staging_to_traversable_completed_directory(
+    tmp_path,
+):
+    staged = StagedEpisode.create(tmp_path, 4)
+
+    assert stat.S_IMODE(staged.staging_path.stat().st_mode) == 0o700
+
+    published = staged.publish()
+
+    assert stat.S_IMODE(published.stat().st_mode) == 0o755
+
+
+def test_confirmed_overwrite_publishes_traversable_directory(tmp_path):
+    destination = tmp_path / "episode_4"
+    destination.mkdir()
+    staged = StagedEpisode.create(tmp_path, 4)
+
+    published = staged.publish(allow_existing_destination=True)
+
+    assert stat.S_IMODE(published.stat().st_mode) == 0o755
 
 
 @pytest.mark.parametrize(

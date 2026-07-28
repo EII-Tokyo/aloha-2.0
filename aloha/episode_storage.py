@@ -215,7 +215,8 @@ class StagedEpisode:
                 raise EpisodePublishCollision(
                     f"legacy episode destination exists: {legacy_path}"
                 )
-            if _path_entry_exists(final_path):
+            final_exists = _path_entry_exists(final_path)
+            if final_exists:
                 if (
                     not allow_existing_destination
                     or final_path.is_symlink()
@@ -224,6 +225,8 @@ class StagedEpisode:
                     raise EpisodePublishCollision(
                         f"episode destination exists: {final_path}"
                     )
+            os.chmod(self.staging_path, 0o755)
+            if final_exists:
                 self._replace_existing_directory(final_path)
             else:
                 os.rename(self.staging_path, final_path)
