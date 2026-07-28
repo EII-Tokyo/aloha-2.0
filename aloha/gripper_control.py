@@ -37,3 +37,24 @@ def configure_follower_gripper_mode(
         profile_velocity=profile_velocity,
         profile_acceleration=profile_acceleration,
     )
+
+
+def restore_gripper_idle_modes(
+    robots: dict[str, Any],
+    *,
+    configure_follower_gripper: Callable[[str, Any], None],
+    torque_enable: Callable[[Any, str, str, bool], None],
+    logger: Callable[[str], None] = print,
+) -> None:
+    """Best-effort restoration of post-session gripper modes and torque."""
+    for robot_name, robot in robots.items():
+        try:
+            if robot_name.startswith("leader_"):
+                torque_enable(robot, "single", "gripper", False)
+            elif robot_name.startswith("follower_"):
+                configure_follower_gripper(robot_name, robot)
+                torque_enable(robot, "single", "gripper", True)
+        except Exception as exc:
+            logger(
+                f"[gripper-idle] {robot_name} restoration failed: {exc}"
+            )

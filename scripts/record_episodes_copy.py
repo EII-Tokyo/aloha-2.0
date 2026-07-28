@@ -59,7 +59,10 @@ from aloha.episode_attempt import (
     stop_diagnostic_worker,
     wait_for_diagnostic_interval,
 )
-from aloha.gripper_control import configure_follower_gripper_mode
+from aloha.gripper_control import (
+    configure_follower_gripper_mode,
+    restore_gripper_idle_modes,
+)
 from aloha.interbotix_service import (
     set_gravity_compensation_with_timeout,
     set_operating_modes_with_timeout,
@@ -259,6 +262,15 @@ def _torque_enable_bounded(
         name,
         enable,
         timeout_sec=INTERBOTIX_RETURN_SERVICE_TIMEOUT_SEC,
+    )
+
+
+def _restore_post_session_gripper_idle_modes(robots) -> None:
+    restore_gripper_idle_modes(
+        robots,
+        configure_follower_gripper=_configure_follower_gripper_mode_bounded,
+        torque_enable=_torque_enable_bounded,
+        logger=print,
     )
 
 
@@ -1252,10 +1264,10 @@ def finalize_recorder_runtime(
 ) -> None:
     """停止接收命令后，将进程级机器人运行时安全地清理一次。"""
     _SAFE_STOP_CONTROLLER.begin_cleanup()
+    all_robots = getattr(runtime.env, "robots", {})
     try:
         if sleep_required:
             try:
-                all_robots = getattr(runtime.env, "robots", {})
                 for name, bot in all_robots.items():
                     try:
                         _set_operating_modes_bounded(
@@ -1287,6 +1299,7 @@ def finalize_recorder_runtime(
         else:
             print("[skip-sleep] 已按键选择跳过 sleep 流程。")
     finally:
+        _restore_post_session_gripper_idle_modes(all_robots)
         try:
             robot_shutdown()
         except Exception as exc:

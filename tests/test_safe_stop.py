@@ -322,8 +322,12 @@ def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
 
     begin = finalizer.index("_SAFE_STOP_CONTROLLER.begin_cleanup()")
     sleep = finalizer.index("_run_sleep_pose()", begin)
+    restore_idle = finalizer.index(
+        "_restore_post_session_gripper_idle_modes(",
+        sleep,
+    )
     shutdown = finalizer.index("robot_shutdown()", sleep)
-    assert begin < sleep < shutdown
+    assert begin < sleep < restore_idle < shutdown
     assert "finally:" in finalizer[sleep:shutdown]
     pre_sleep_fallback = finalizer[begin:sleep]
     assert "robot_set_operating_modes" not in pre_sleep_fallback

@@ -10,9 +10,9 @@ groups:
 
 singles:
   gripper:
-    operating_mode: position
+    operating_mode: current_based_position
     profile_type: velocity
-    profile_velocity: 0
-    profile_acceleration: 0
-    current_limit: 500
+    profile_velocity: 50
+    profile_acceleration: 10
+    current_limit: 300
     torque_enable: true
