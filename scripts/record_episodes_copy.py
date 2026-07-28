@@ -195,10 +195,18 @@ ARM_JOINT_NAMES = [
     "wrist_angle",
     "wrist_rotate",
 ]
-# 使用 ALOHA 官方起始臂位姿，并用命名键避免左右顺序再次翻转。
+# 左臂使用经确认的采集专用位姿；右臂保持 ALOHA 官方位姿。
 OFFICIAL_START_ARM_QPOS = [float(value) for value in START_ARM_POSE[:6]]
+LEFT_ACQUISITION_START_ARM_QPOS = [
+    0.0,
+    -0.96,
+    1.16,
+    1.57,
+    0.0,
+    -1.57,
+]
 DEFAULT_START_ARM_POSE = {
-    "left_arm": list(OFFICIAL_START_ARM_QPOS),
+    "left_arm": list(LEFT_ACQUISITION_START_ARM_QPOS),
     "right_arm": list(OFFICIAL_START_ARM_QPOS),
 }
 RANDOM_START_POSITIONS_PATH = Path(__file__).resolve().parent.parent / "config" / "sampled_start_positions_1000_structured.json"
