@@ -4,7 +4,7 @@
 
 **Goal:** Apply a finite `50/10` velocity profile only to `follower_left` while preserving the existing right-gripper `0/0` request through every recorder mode transition.
 
-**Architecture:** A small pure policy module maps follower names to mode-profile requests. Recorder lifecycle helpers accept a named gripper-configurator callback so opening, return, and retry paths cannot silently reset the left profile.
+**Architecture:** A small pure policy module maps follower names to mode-profile requests. Recorder lifecycle helpers accept a named gripper-configurator callback so return and retry paths cannot silently reset the left profile; the opening ceremony applies the callback only to the left follower and preserves the existing direct right-follower call.
 
 **Tech Stack:** Python 3, pytest, ROS 2 Interbotix service request wrappers.
 
@@ -171,8 +171,8 @@ the recorder bounded wrapper does not forward profile values.
 
 - [ ] **Step 3: Implement the minimal lifecycle routing**
 
-Change follower loops from `.values()` to `.items()` and replace direct
-follower-gripper mode calls with:
+Change return/restore follower loops from `.values()` to `.items()` and replace
+their direct follower-gripper mode calls with:
 
 ```python
 configure_follower_gripper(follower_name, follower)
@@ -180,8 +180,9 @@ configure_follower_gripper(follower_name, follower)
 
 Extend `_set_operating_modes_bounded` with defaulted profile arguments and
 forward them to `set_operating_modes_with_timeout`. Define one recorder callback
-that binds the pure policy to this bounded wrapper, then pass it to opening,
-return, and restore paths.
+that binds the pure policy to this bounded wrapper. Apply it to the left follower
+in opening and pass it to return/restore helpers. Keep opening's existing direct
+SDK call for the right follower.
 
 - [ ] **Step 4: Run focused tests and verify GREEN**
 

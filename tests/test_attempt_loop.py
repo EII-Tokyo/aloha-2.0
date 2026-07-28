@@ -36,10 +36,39 @@ def test_return_mode_timeout_fails_before_torque_followers_or_motion_setup():
             set_follower_arm_mode=lambda *args, **kwargs: calls.append(
                 ("follower", args, kwargs)
             ),
+            configure_follower_gripper=lambda *args: calls.append(
+                ("gripper", args)
+            ),
             torque_on=lambda *args: calls.append(("torque", args)),
         )
 
     assert calls == [("mode", (leader, "group", "arm", "position"))]
+
+
+def test_prepare_return_modes_configures_each_named_follower():
+    calls = []
+    followers = {
+        "follower_left": object(),
+        "follower_right": object(),
+    }
+
+    prepare_return_modes(
+        {},
+        followers,
+        continuous_roll_joints=False,
+        set_operating_modes=lambda *args: calls.append(("mode", args)),
+        set_follower_arm_mode=lambda bot, **kwargs: calls.append(
+            ("follower_arm", bot, kwargs)
+        ),
+        configure_follower_gripper=lambda name, bot: calls.append(
+            ("follower_gripper", name, bot)
+        ),
+        torque_on=lambda bot: calls.append(("torque_on", bot)),
+    )
+
+    for name, follower in followers.items():
+        assert ("follower_gripper", name, follower) in calls
+        assert ("torque_on", follower) in calls
 
 
 def make_runner(
@@ -326,6 +355,7 @@ def test_restore_teleop_modes_restores_followers_and_leaders(gravity_compensatio
     robots = {
         "leader_left": FakeRobot(calls),
         "follower_left": FakeRobot(calls),
+        "follower_right": FakeRobot(calls),
     }
 
     restore_teleop_modes(
@@ -338,6 +368,9 @@ def test_restore_teleop_modes_restores_followers_and_leaders(gravity_compensatio
         set_operating_modes=lambda bot, *args: calls.append(
             ("mode", bot, args)
         ),
+        configure_follower_gripper=lambda name, bot: calls.append(
+            ("follower_gripper", name, bot)
+        ),
         torque_enable=lambda bot, *args: calls.append(
             ("torque_enable", bot, args)
         ),
@@ -349,14 +382,21 @@ def test_restore_teleop_modes_restores_followers_and_leaders(gravity_compensatio
     )
 
     follower = robots["follower_left"]
+    follower_right = robots["follower_right"]
     leader = robots["leader_left"]
     assert ("follower_arm", follower, {"continuous_roll_joints": True}) in calls
     assert (
-        "mode",
+        "follower_gripper",
+        "follower_left",
         follower,
-        ("single", "gripper", "current_based_position"),
+    ) in calls
+    assert (
+        "follower_gripper",
+        "follower_right",
+        follower_right,
     ) in calls
     assert ("torque_on", follower) in calls
+    assert ("torque_on", follower_right) in calls
     assert ("torque_enable", leader, ("single", "gripper", False)) in calls
     if gravity_compensation:
         assert ("gravity", leader) in calls

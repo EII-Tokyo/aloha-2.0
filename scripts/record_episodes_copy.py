@@ -59,6 +59,7 @@ from aloha.episode_attempt import (
     stop_diagnostic_worker,
     wait_for_diagnostic_interval,
 )
+from aloha.gripper_control import configure_follower_gripper_mode
 from aloha.interbotix_service import (
     set_gravity_compensation_with_timeout,
     set_operating_modes_with_timeout,
@@ -209,6 +210,10 @@ def _set_operating_modes_bounded(
     cmd_type: str,
     name: str,
     mode: str,
+    *,
+    profile_type: str = "velocity",
+    profile_velocity: int = 0,
+    profile_acceleration: int = 0,
 ) -> None:
     set_operating_modes_with_timeout(
         bot,
@@ -216,6 +221,20 @@ def _set_operating_modes_bounded(
         name,
         mode,
         timeout_sec=INTERBOTIX_RETURN_SERVICE_TIMEOUT_SEC,
+        profile_type=profile_type,
+        profile_velocity=profile_velocity,
+        profile_acceleration=profile_acceleration,
+    )
+
+
+def _configure_follower_gripper_mode_bounded(
+    follower_name: str,
+    follower,
+) -> None:
+    configure_follower_gripper_mode(
+        follower_name,
+        follower,
+        set_operating_modes=_set_operating_modes_bounded,
     )
 
 
@@ -779,6 +798,7 @@ def _return_to_start_position(
         continuous_roll_joints=continuous_roll_joints,
         set_operating_modes=_set_operating_modes_bounded,
         set_follower_arm_mode=_set_follower_arm_mode_bounded,
+        configure_follower_gripper=_configure_follower_gripper_mode_bounded,
         torque_on=_torque_on_bounded,
     )
 
@@ -1005,7 +1025,17 @@ def opening_ceremony(
             follower_bot,
             continuous_roll_joints=continuous_roll_joints,
         )
-        follower_bot.core.robot_set_operating_modes("single", "gripper", "current_based_position")
+        if suffix == "left":
+            _configure_follower_gripper_mode_bounded(
+                "follower_left",
+                follower_bot,
+            )
+        else:
+            follower_bot.core.robot_set_operating_modes(
+                "single",
+                "gripper",
+                "current_based_position",
+            )
         # follower_bot.core.robot_set_motor_registers('single', 'gripper', 'Position_P_Gain', 800)
         # follower_bot.core.robot_set_motor_registers('single', 'gripper', 'Position_I_Gain', 5000)
 
@@ -1083,6 +1113,7 @@ def opening_ceremony(
         continuous_roll_joints=continuous_roll_joints,
         set_follower_arm_mode=_set_follower_arm_mode_bounded,
         set_operating_modes=_set_operating_modes_bounded,
+        configure_follower_gripper=_configure_follower_gripper_mode_bounded,
         torque_enable=_torque_enable_bounded,
         torque_on=_torque_on_bounded,
         torque_off=_torque_off_bounded,
@@ -1538,6 +1569,9 @@ def capture_one_episode(
                         continuous_roll_joints=continuous_roll_joints,
                         set_follower_arm_mode=_set_follower_arm_mode_bounded,
                         set_operating_modes=_set_operating_modes_bounded,
+                        configure_follower_gripper=(
+                            _configure_follower_gripper_mode_bounded
+                        ),
                         torque_enable=_torque_enable_bounded,
                         torque_on=_torque_on_bounded,
                         torque_off=_torque_off_bounded,

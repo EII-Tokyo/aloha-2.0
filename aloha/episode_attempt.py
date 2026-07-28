@@ -199,6 +199,7 @@ def prepare_return_modes(
     continuous_roll_joints: bool,
     set_operating_modes: Callable[..., None],
     set_follower_arm_mode: Callable[..., None],
+    configure_follower_gripper: Callable[[str, Any], None],
     torque_on: Callable[[Any], None],
 ) -> None:
     """Prepare every robot for return motion, failing before motion on error."""
@@ -206,17 +207,12 @@ def prepare_return_modes(
         set_operating_modes(leader, "group", "arm", "position")
         set_operating_modes(leader, "single", "gripper", "position")
         torque_on(leader)
-    for follower in follower_bots.values():
+    for follower_name, follower in follower_bots.items():
         set_follower_arm_mode(
             follower,
             continuous_roll_joints=continuous_roll_joints,
         )
-        set_operating_modes(
-            follower,
-            "single",
-            "gripper",
-            "current_based_position",
-        )
+        configure_follower_gripper(follower_name, follower)
         torque_on(follower)
 
 
@@ -227,6 +223,7 @@ def restore_teleop_modes(
     continuous_roll_joints: bool,
     set_follower_arm_mode: Callable[..., None],
     set_operating_modes: Callable[..., None],
+    configure_follower_gripper: Callable[[str, Any], None],
     torque_enable: Callable[..., None],
     torque_on: Callable[[Any], None],
     torque_off: Callable[[Any], None],
@@ -239,17 +236,12 @@ def restore_teleop_modes(
     leader_bots = {
         name: bot for name, bot in robots.items() if "leader" in name
     }
-    for follower in follower_bots.values():
+    for follower_name, follower in follower_bots.items():
         set_follower_arm_mode(
             follower,
             continuous_roll_joints=continuous_roll_joints,
         )
-        set_operating_modes(
-            follower,
-            "single",
-            "gripper",
-            "current_based_position",
-        )
+        configure_follower_gripper(follower_name, follower)
         torque_on(follower)
 
     for leader in leader_bots.values():

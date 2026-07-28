@@ -195,6 +195,11 @@ def test_bounded_operating_mode_and_torque_calls_build_expected_requests():
         "arm",
         "position",
     )
+    assert (
+        mode_request.profile_type,
+        mode_request.profile_velocity,
+        mode_request.profile_acceleration,
+    ) == ("velocity", 0, 0)
     torque_request = robot.core.srv_torque.requests[0]
     assert (
         torque_request.cmd_type,
@@ -226,6 +231,41 @@ def test_gravity_compensation_service_availability_and_future_are_bounded():
     assert node.client.requests[0].data is False
     assert node.calls == [(future, 0.5)]
     assert node.destroyed == [node.client]
+
+
+def test_bounded_operating_mode_forwards_explicit_gripper_profile():
+    response = object()
+    future = CompletedFuture(result=response)
+    robot = FakeRobot(future)
+
+    assert set_operating_modes_with_timeout(
+        robot,
+        "single",
+        "gripper",
+        "current_based_position",
+        timeout_sec=0.5,
+        profile_type="velocity",
+        profile_velocity=50,
+        profile_acceleration=10,
+        request_factory=SimpleNamespace,
+    ) is response
+
+    request = robot.core.srv_set_op_modes.requests[0]
+    assert (
+        request.cmd_type,
+        request.name,
+        request.mode,
+        request.profile_type,
+        request.profile_velocity,
+        request.profile_acceleration,
+    ) == (
+        "single",
+        "gripper",
+        "current_based_position",
+        "velocity",
+        50,
+        10,
+    )
 
 
 def test_gravity_compensation_client_is_destroyed_when_service_is_unavailable():
