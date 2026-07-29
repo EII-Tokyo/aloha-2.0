@@ -52,3 +52,6 @@ aloha_data/
 
 # Temporary isolated development worktrees
 /.worktrees/
+
+# Project-local Python development environment
+/.venv/

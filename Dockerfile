@@ -21,6 +21,7 @@ RUN source /opt/ros/humble/setup.bash #补充命令：source 命令用于在当�
 RUN apt update && apt install -y \
     python3-pip \
     python3-rosdep \
+    python3-serial \
     python3-colcon-common-extensions
 
 # Initialize rosdep if not already done
