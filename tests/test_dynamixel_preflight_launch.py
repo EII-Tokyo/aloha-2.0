@@ -130,3 +130,14 @@ def test_runtime_declares_python_serial_and_dynamixel_sdk():
     assert "python3-serial" in dockerfile
     assert "<exec_depend>python3-serial</exec_depend>" in package_xml
     assert "<exec_depend>dynamixel_sdk</exec_depend>" in package_xml
+
+
+def test_dockerfile_does_not_source_ros_in_a_transient_default_shell_layer():
+    dockerfile_lines = (ROOT / "Dockerfile").read_text(
+        encoding="utf-8"
+    ).splitlines()
+
+    assert not any(
+        line.strip().startswith("RUN source /opt/ros/")
+        for line in dockerfile_lines
+    )
