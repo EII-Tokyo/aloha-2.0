@@ -15,11 +15,12 @@ COPY . .
 # Change to interbotix_ws directory and run rosdep with error handling
 WORKDIR /root/interbotix_ws
 
+RUN source /opt/ros/humble/setup.bash #补充命令：source 命令用于在当前 shell 中执行指定文件中的命令。
+
 # Update package lists and install missing dependencies
 RUN apt update && apt install -y \
     python3-pip \
     python3-rosdep \
-    python3-serial \
     python3-colcon-common-extensions
 
 # Initialize rosdep if not already done
