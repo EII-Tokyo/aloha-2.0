@@ -12,6 +12,7 @@ from aloha.safe_stop import SafeStopController, should_defer_s_wakeup
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORDER = ROOT / "scripts/record_episodes_copy.py"
+SERIALIZER = ROOT / "aloha/episode_serialization.py"
 
 
 def make_controller():
@@ -337,6 +338,7 @@ def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
 
 def test_main_wires_proceed_separately_from_confirmed_overwrite_authority():
     source = RECORDER.read_text(encoding="utf-8")
+    serializer = SERIALIZER.read_text(encoding="utf-8")
     main_source = source.split("def main(args:", 1)[1].split(
         'if __name__ == "__main__":',
         1,
@@ -350,12 +352,17 @@ def test_main_wires_proceed_separately_from_confirmed_overwrite_authority():
     assert "if not episode_decision.proceed:" in main_source
     assert "allow_existing=index == initial_episode_idx" in main_source
     assert "and episode_decision.allow_existing" in main_source
-    assert "allow_existing_destination=allow_existing" in capture
+    assert "allow_existing=allow_existing" in capture
+    assert (
+        "allow_existing_destination=payload.allow_existing"
+        in serializer
+    )
     assert "overwrite=overwrite" not in main_source
 
 
 def test_script_wires_one_shared_command_lock_and_post_save_diagnostic_commit():
     source = RECORDER.read_text(encoding="utf-8")
+    serializer = SERIALIZER.read_text(encoding="utf-8")
     capture = source.split("def capture_one_episode(", 1)[1].split(
         "def get_auto_index(",
         1,
@@ -373,9 +380,12 @@ def test_script_wires_one_shared_command_lock_and_post_save_diagnostic_commit():
         retry_restore - 300,
     )
     assert retry_force_no_save > 0
-    hdf5_validation = capture.index("HDF5 文件已确认存在")
-    diagnostic_commit = capture.index("artifact.commit_into_existing(")
-    assert hdf5_validation < diagnostic_commit
+    hdf5_write = serializer.index("_write_hdf5(")
+    diagnostic_commit = serializer.index(
+        "payload.artifact.commit_into_existing("
+    )
+    validation = serializer.index("validate_outputs(")
+    assert hdf5_write < diagnostic_commit < validation
 
     diagnostic_worker = source.split(
         "def _motor6_diagnostics_worker(",
@@ -527,6 +537,7 @@ def test_robot_runtime_lifecycle_is_process_scoped():
 
 def test_recorder_wires_staging_validation_and_continuous_session():
     source = RECORDER.read_text(encoding="utf-8")
+    serializer = SERIALIZER.read_text(encoding="utf-8")
     capture = source.split(
         "def capture_one_episode(",
         1,
@@ -538,8 +549,10 @@ def test_recorder_wires_staging_validation_and_continuous_session():
 
     assert "StagedEpisode.create(" in capture
     assert "staged.staging_path" in capture
-    assert "validate_episode_outputs(" in capture
-    assert "finalize_staged_episode(" in capture
+    assert "EpisodeSavePayload(" in capture
+    assert "handoff_episode_save(" in capture
+    assert "validate_episode_outputs" in serializer
+    assert "payload.staged.publish(" in serializer
     assert "SessionOutcome.EXIT_DISCARD_AND_SLEEP" in capture
     assert 'return "OK"' not in capture
     assert 'return "ABORT_SAVE"' not in capture

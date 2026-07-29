@@ -118,6 +118,11 @@ class RecordingTriggerController:
             return TriggerResult.DISCARD_STARTED
 
     def complete_save(self) -> bool:
+        """Complete the synchronous save path after publication."""
+        return self.complete_save_handoff()
+
+    def complete_save_handoff(self) -> bool:
+        """Release recording controls after ownership moves to a save worker."""
         with self._lock:
             if (
                 self._phase is not RecordingPhase.RETURNING_TO_SAVE

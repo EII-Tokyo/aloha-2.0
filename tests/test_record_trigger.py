@@ -165,6 +165,18 @@ def test_complete_save_resets_state_and_allows_another_b():
     assert controller.phase is RecordingPhase.RECORDING
 
 
+def test_complete_save_handoff_allows_rearm_before_publication():
+    events, controller = make_controller()
+    assert controller.handle_b() is TriggerResult.STARTED
+    assert controller.handle_b() is TriggerResult.STOPPED
+
+    assert controller.complete_save_handoff() is True
+
+    assert controller.phase is RecordingPhase.WAITING_FOR_B
+    assert not events.recording_started.is_set()
+    assert not events.return_to_start.is_set()
+
+
 def test_complete_save_preserves_return_state_when_process_stop_wins():
     for stop_event_name in ("stop_no_save", "stop_and_save"):
         events, controller = make_controller()

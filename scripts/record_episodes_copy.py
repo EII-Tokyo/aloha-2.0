@@ -1,22 +1,15 @@
 #!/usr/bin/env python3
-"""
-Teleop main (leader sleep fix + 's'/'r' hotkeys) — FULL MODIFIED VERSION
-- Fixes leader arms not returning to sleep when gravity_compensation=True or False.
-- Adds hotkeys:
-  * Ctrl+C -> stop WITHOUT saving, DO sleep (original behavior)
-  * 'm'    -> stop WITH    saving, DO sleep (original behavior)
-  * 's'    -> stop WITHOUT saving, DO sleep, and safely unwind blocked waits
-  * 'r'    -> stop WITH    saving, SKIP sleep
+"""ALOHA teleoperation recorder with continuous current-pose collection.
 
-Key ideas:
-- After recording stops, ALWAYS switch leaders to POSITION mode and torque_on
-  (after disabling gravity compensation if it was enabled).
-- Before calling external sleep.py, do a final fallback that sets ALL robots to
-  position+torque_on, then call sleep.py — unless SKIP_SLEEP is set.
+Accepted episodes transfer to a bounded background saver. Four camera streams
+are encoded concurrently through FFmpeg, preferring NVENC when it is actually
+usable. After a normal pedal stop, leader and follower arms hold their current
+poses; a debounced dual-leader-gripper open-to-close gesture restores
+teleoperation without an intermediate HOME move.
 
-Notes:
-- sleep.py is assumed to live alongside this script, and controls all four arms.
-- Keyboard listener uses cbreak to capture keys without Enter.
+The existing ``s``/``m``/``r``/``Ctrl+C`` safe-stop and final sleep behavior is
+preserved. ``--return-home-between-episodes`` restores the legacy per-episode
+HOME workflow.
 """
 
 import argparse
@@ -30,18 +23,25 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 import dm_env
+from aloha.async_save_worker import SaveJob, SaveWorker
 from aloha.real_env import get_action, make_real_env
 from aloha import robot_utils as _robot_utils
 from aloha.keyboard_commands import RecorderKeyRouter
 from aloha.command_coordinator import RecorderCommandCoordinator
 from aloha.continuous_recorder import (
-    EpisodeFinalizer,
     SessionOutcome,
-    finalize_staged_episode,
     run_continuous_session,
 )
 from aloha.episode_storage import EpisodeClaimCollision, StagedEpisode
-from aloha.episode_validation import validate_episode_outputs
+from aloha.episode_serialization import (
+    EpisodeSavePayload,
+    build_camera_map,
+    save_episode,
+)
+from aloha.current_pose_rearm import (
+    hold_leader_arms_at_current_pose,
+    wait_for_safe_current_pose_rearm,
+)
 from aloha.local_pedal import DEFAULT_PEDAL_PATH, FootPedalListener
 from aloha.keyboard_listener import run_keyboard_listener
 from aloha.episode_attempt import (
@@ -80,8 +80,6 @@ from aloha.record_trigger import (
 from aloha.remote_trigger import DEFAULT_SOCKET_PATH, TriggerSocketServer
 from aloha.safe_stop import SafeStopController
 
-import cv2
-import h5py
 from interbotix_common_modules.common_robot.robot import (
     create_interbotix_global_node,
     robot_shutdown,
@@ -108,6 +106,7 @@ FOLLOWER_GRIPPER_JOINT_CLOSE = _robot_utils.FOLLOWER_GRIPPER_JOINT_CLOSE
 FOLLOWER_GRIPPER_JOINT_OPEN = _robot_utils.FOLLOWER_GRIPPER_JOINT_OPEN
 FOLLOWER_GRIPPER_JOINT_UNNORMALIZE_FN = _robot_utils.FOLLOWER_GRIPPER_JOINT_UNNORMALIZE_FN
 get_arm_gripper_positions = _robot_utils.get_arm_gripper_positions
+get_arm_joint_positions = _robot_utils.get_arm_joint_positions
 ImageRecorder = _robot_utils.ImageRecorder
 LEADER_GRIPPER_CLOSE_THRESH = _robot_utils.LEADER_GRIPPER_CLOSE_THRESH
 LEADER_GRIPPER_JOINT_CLOSE = _robot_utils.LEADER_GRIPPER_JOINT_CLOSE
@@ -117,7 +116,6 @@ LEADER_GRIPPER_JOINT_MID = _robot_utils.LEADER_GRIPPER_JOINT_MID
 load_yaml_file = _robot_utils.load_yaml_file
 move_arms = _robot_utils.move_arms
 move_grippers = _robot_utils.move_grippers
-START_ARM_POSE = _robot_utils.START_ARM_POSE
 torque_off = _robot_utils.torque_off
 torque_on = _robot_utils.torque_on
 
@@ -179,6 +177,10 @@ _CTRL_C_SAVE_DIR = None
 
 # ★ 按 b 后始终回到初始位置；此开关只控制是否把回程过程写入 episode，默认写入
 _SAVE_RETURN_TO_START_DATA_ON_B = True
+_RETURN_HOME_BETWEEN_EPISODES = False
+_VIDEO_ENCODER_BACKEND = "auto"
+_REARM_MAX_JOINT_ERROR_RAD = 0.1
+_REARM_DEBOUNCE_SAMPLES = 3
 
 # ★ 开始采集触发方式：
 #   - gripper: 默认。opening_ceremony 中两只 leader 夹爪同时闭合后开始采集。
@@ -198,8 +200,15 @@ ARM_JOINT_NAMES = [
     "wrist_angle",
     "wrist_rotate",
 ]
-# 左臂保持 ALOHA 官方位姿；右臂使用经确认的采集专用位姿。
-OFFICIAL_START_ARM_QPOS = [float(value) for value in START_ARM_POSE[:6]]
+# 左右臂均使用经确认的采集专用位姿。
+LEFT_ACQUISITION_START_ARM_QPOS = [
+    0.0,
+    -0.96,
+    1.16,
+    1.57,
+    0.0,
+    -1.57,
+]
 RIGHT_ACQUISITION_START_ARM_QPOS = [
     0.0,
     -0.96,
@@ -209,7 +218,7 @@ RIGHT_ACQUISITION_START_ARM_QPOS = [
     -1.57,
 ]
 DEFAULT_START_ARM_POSE = {
-    "left_arm": list(OFFICIAL_START_ARM_QPOS),
+    "left_arm": list(LEFT_ACQUISITION_START_ARM_QPOS),
     "right_arm": list(RIGHT_ACQUISITION_START_ARM_QPOS),
 }
 RANDOM_START_POSITIONS_PATH = Path(__file__).resolve().parent.parent / "config" / "sampled_start_positions_1000_structured.json"
@@ -320,9 +329,6 @@ def _sampled_qpos_gripper_to_follower_joint(value: float) -> float:
     """Convert a normalized sampled qpos gripper value to a follower joint target."""
     normalized_value = min(1.0, max(0.0, float(value)))
     return float(FOLLOWER_GRIPPER_JOINT_UNNORMALIZE_FN(normalized_value))
-IMAGE_RETRY_COUNT = 3
-IMAGE_RETRY_DELAY = 0.1
-JPEG_QUALITY = 100
 FOLLOWER_GRIPPER_CURRENT_LIMITS = {
     "follower_left": 300,
     "follower_right": 550,
@@ -695,11 +701,24 @@ def _handle_b_trigger(source: str) -> TriggerResult:
 
     result = coordinator.handle_b()
     if result is TriggerResult.STARTED:
-        print("\n[b] 开始采集 episode 数据。再次按 b 将结束采集并回到初始位置...")
+        if _RETURN_HOME_BETWEEN_EPISODES:
+            print(
+                "\n[b] 开始采集 episode 数据。再次按 b 将结束采集"
+                "并回到初始位置..."
+            )
+        else:
+            print(
+                "\n[b] 开始采集 episode 数据。再次按 b 将结束采集"
+                "并保持当前位置..."
+            )
     elif result is TriggerResult.WRONG_START_MODE:
-        print("\n[b] 当前为双夹爪闭合开始采集模式；采集开始后按 b 才会结束并回到初始位置。")
+        print("\n[b] 当前为双夹爪闭合开始采集模式；采集开始后按 b 才会结束。")
     elif result is TriggerResult.STOPPED:
-        if _SAVE_RETURN_TO_START_DATA_ON_B:
+        if not _RETURN_HOME_BETWEEN_EPISODES:
+            print(
+                "\n[b] 停止采集并保存数据；leader/follower 将保持当前位置..."
+            )
+        elif _SAVE_RETURN_TO_START_DATA_ON_B:
             print("\n[b] 回到初始位置并保存数据（包含回到初始位置的过程）...")
         else:
             print("\n[b] 回到初始位置并保存数据（不保存回到初始位置的过程）...")
@@ -1144,90 +1163,205 @@ def opening_ceremony(
     print("Started!")
 
 
-def _validate_and_fix_image(image, ros_name: str, yaml_name: str, frame_idx: int, env, retry_count: int = 3, retry_delay: float = 0.1) -> np.ndarray:
-    """
-    验证图像有效性，如果无效则尝试修复（重试获取）。
-
-    Args:
-        image: 要验证的图像
-        ros_name: ROS namespace 名称
-        yaml_name: YAML 配置中的名称
-        frame_idx: 帧索引
-        env: 环境对象，用于重新获取图像
-        retry_count: 重试次数
-        retry_delay: 重试间隔（秒）
-
-    Returns:
-        有效的图像数组
-
-    Raises:
-        RuntimeError: 如果图像无效且重试失败
-    """
-    # 验证图像
-    if image is None:
-        error_type = "None"
-    elif isinstance(image, np.ndarray):
-        if image.size == 0:
-            error_type = "空数组 (size=0)"
-        elif len(image.shape) != 3:
-            error_type = f"形状异常 (shape={image.shape}, 期望3维)"
-        else:
-            # 图像有效
-            return image
-    else:
-        error_type = f"类型无效 (type={type(image)})"
-
-    # 图像无效，尝试修复
-    print(f"[图像修复] 相机 {ros_name} (存储名称: {yaml_name}) 在第 {frame_idx} 帧图像无效 ({error_type})，尝试修复...")
-
-    for retry in range(retry_count):
-        print(f"[图像修复] 重试 {retry + 1}/{retry_count}...")
-        time.sleep(retry_delay)  # 等待相机更新
-
-        # 重新获取图像
-        try:
-            new_images = env.get_images()
-            new_image = new_images.get(ros_name)
-
-            # 验证新图像
-            if new_image is None:
-                continue
-            elif isinstance(new_image, np.ndarray):
-                if new_image.size == 0 or len(new_image.shape) != 3:
-                    continue
-                else:
-                    print(f"[图像修复] ✓ 修复成功！相机 {ros_name} 在第 {frame_idx} 帧图像已恢复")
-                    return new_image
-        except Exception as e:
-            print(f"[图像修复] 重试 {retry + 1} 时出现异常: {e}")
-            continue
-
-    # 所有重试都失败
-    error_msg = f"[错误] 相机 {ros_name} (存储名称: {yaml_name}) 在第 {frame_idx} 帧图像无效 ({error_type})，已重试 {retry_count} 次仍失败，停止采集"
-    print(error_msg)
-    raise RuntimeError(error_msg)
-
-
-def _open_mp4_writer(video_path: str, fps: float, frame_size: tuple[int, int]) -> cv2.VideoWriter:
-    """创建 MP4 写入器，优先尝试 avc1，失败时回退到 mp4v。"""
-    codecs_to_try = ["avc1", "mp4v"]
-    for codec in codecs_to_try:
-        writer = cv2.VideoWriter(
-            video_path,
-            cv2.VideoWriter_fourcc(*codec),
-            float(max(1, int(round(fps)))),
-            frame_size,
-        )
-        if writer.isOpened():
-            return writer
-        writer.release()
-    raise RuntimeError(f"无法创建 MP4 视频写入器: {video_path}")
-
-
-@dataclass(frozen=True)
+@dataclass
 class RecorderRuntime:
     node: object
     env: object
+    home_initialized: bool = False
+
+
+def hold_leaders_for_current_pose_rearm(
+    robots: Dict[str, object],
+    gravity_compensation: bool,
+) -> None:
+    """Hold leader arms at the pedal-stop pose while grippers remain free."""
+    leader_bots = {
+        name: robot
+        for name, robot in robots.items()
+        if name.startswith("leader_")
+    }
+    hold_leader_arms_at_current_pose(
+        leader_bots,
+        gravity_compensation=gravity_compensation,
+        read_positions=get_arm_joint_positions,
+        disable_gravity_compensation=(
+            _disable_gravity_compensation_bounded
+        ),
+        set_position_mode=lambda robot: _set_operating_modes_bounded(
+            robot,
+            "group",
+            "arm",
+            "position",
+        ),
+        command_positions=lambda robot, positions: (
+            robot.arm.set_joint_positions(
+                positions,
+                blocking=False,
+            )
+        ),
+        torque_enable=_torque_enable_bounded,
+    )
+
+
+def prepare_current_pose_save_stop(
+    attempt,
+    *,
+    robots: Dict[str, object],
+    gravity_compensation: bool,
+    force_no_save,
+    hold_leaders=hold_leaders_for_current_pose_rearm,
+    stop_diagnostics=stop_diagnostic_worker,
+    logger=print,
+) -> bool:
+    """Lock leaders before slower stop work, failing closed on any error."""
+    try:
+        hold_leaders(robots, gravity_compensation)
+    except Exception as exc:
+        logger(
+            "[current-pose hold] leader 锁定失败，将不保存并进入安全清理: "
+            f"{exc}"
+        )
+        force_no_save("leader stop-pose hold failed")
+        return False
+
+    stop_diagnostics(attempt)
+    logger(
+        "\n[b键] 已停止采集；leader/follower 保持当前位置，"
+        "episode 已准备交给后台保存。"
+    )
+    return True
+
+
+def _arm_positions_by_suffix(
+    robots: Dict[str, object],
+    *,
+    role: str,
+) -> dict[str, object]:
+    prefix = f"{role}_"
+    return {
+        name[len(prefix) :]: get_arm_joint_positions(robot)
+        for name, robot in robots.items()
+        if name.startswith(prefix)
+    }
+
+
+def rearm_current_pose(
+    *,
+    robots: Dict[str, object],
+    gravity_compensation: bool,
+    continuous_roll_joints: bool,
+    max_joint_error_rad: float = _REARM_MAX_JOINT_ERROR_RAD,
+    debounce_samples: int = _REARM_DEBOUNCE_SAMPLES,
+    abort_requested=lambda: False,
+) -> bool:
+    """Restore teleoperation only after a safe current-pose gesture."""
+    leader_bots = {
+        name: robot
+        for name, robot in robots.items()
+        if name.startswith("leader_")
+    }
+
+    return wait_for_safe_current_pose_rearm(
+        read_grippers=lambda: {
+            name.removeprefix("leader_"): get_arm_gripper_positions(robot)
+            for name, robot in leader_bots.items()
+        },
+        read_leader_positions=lambda: _arm_positions_by_suffix(
+            robots,
+            role="leader",
+        ),
+        read_follower_positions=lambda: _arm_positions_by_suffix(
+            robots,
+            role="follower",
+        ),
+        restore_teleop=lambda: restore_teleop_modes(
+            robots,
+            gravity_compensation=gravity_compensation,
+            continuous_roll_joints=continuous_roll_joints,
+            set_follower_arm_mode=_set_follower_arm_mode_bounded,
+            set_operating_modes=_set_operating_modes_bounded,
+            configure_follower_gripper=(
+                _configure_follower_gripper_mode_bounded
+            ),
+            torque_enable=_torque_enable_bounded,
+            torque_on=_torque_on_bounded,
+            torque_off=_torque_off_bounded,
+            enable_gravity_compensation=(
+                _enable_gravity_compensation_bounded
+            ),
+        ),
+        stop_requested=lambda: (
+            STOP_NO_SAVE_EVENT.is_set() or STOP_AND_SAVE_EVENT.is_set()
+            or abort_requested()
+        ),
+        max_joint_error_rad=max_joint_error_rad,
+        debounce_samples=debounce_samples,
+        sleep=time.sleep,
+    )
+
+
+def prepare_episode_start(
+    runtime: RecorderRuntime,
+    *,
+    robots: Dict[str, object],
+    gravity_compensation: bool,
+    dt: float,
+    start_arm_pose: Dict[str, object],
+    continuous_roll_joints: bool,
+    return_home_between_episodes: bool,
+    opening=opening_ceremony,
+    rearm=rearm_current_pose,
+) -> bool:
+    """Use HOME once, then rearm at the held pose for later episodes."""
+    if not runtime.home_initialized or return_home_between_episodes:
+        opening(
+            robots=robots,
+            gravity_compensation=gravity_compensation,
+            dt=dt,
+            start_arm_pose=start_arm_pose,
+            continuous_roll_joints=continuous_roll_joints,
+        )
+        runtime.home_initialized = True
+        return not (
+            STOP_NO_SAVE_EVENT.is_set() or STOP_AND_SAVE_EVENT.is_set()
+        )
+    return rearm(
+        robots=robots,
+        gravity_compensation=gravity_compensation,
+        continuous_roll_joints=continuous_roll_joints,
+    )
+
+
+def should_return_attempt_to_home(
+    decision: AttemptDecision,
+    *,
+    return_home_between_episodes: bool,
+) -> bool:
+    """Discard/retry always returns HOME; accepted saves do so only on opt-in."""
+    return (
+        decision is AttemptDecision.DISCARD
+        or (
+            decision is AttemptDecision.SAVE
+            and return_home_between_episodes
+        )
+    )
+
+
+def handoff_episode_save(
+    save_worker: SaveWorker,
+    payload: EpisodeSavePayload,
+    trigger_controller: RecordingTriggerController,
+    *,
+    save_fn=save_episode,
+) -> bool:
+    """Transfer episode ownership before releasing the next pedal cycle."""
+    save_worker.submit(
+        SaveJob(
+            payload.dataset_name,
+            lambda: save_fn(payload),
+        )
+    )
+    return trigger_controller.complete_save_handoff()
 
 
 def create_recorder_runtime(
@@ -1316,7 +1450,7 @@ def finalize_recorder_runtime(
 
 def capture_one_episode(
     runtime: RecorderRuntime,
-    finalizer: EpisodeFinalizer,
+    save_worker: SaveWorker,
     episode_idx: int,
     max_timesteps: int,
     dataset_dir: str,
@@ -1327,6 +1461,10 @@ def capture_one_episode(
     continuous_roll_joints: bool = False,
     motor6_diagnostics: bool = False,
     motor6_diagnostics_rate_hz: float = 0.5,
+    return_home_between_episodes: bool = False,
+    video_encoder_backend: str = "auto",
+    rearm_max_joint_error_rad: float = _REARM_MAX_JOINT_ERROR_RAD,
+    rearm_debounce_samples: int = _REARM_DEBOUNCE_SAMPLES,
 ) -> SessionOutcome:
     """使用进程级运行时采集、验证并原子完成一条 episode。"""
     IS_MOBILE = config.get("base", False)
@@ -1338,6 +1476,7 @@ def capture_one_episode(
     )
     env = runtime.env
     staged = None
+    save_worker.raise_if_failed()
 
     # ====== 生成保存用的相机名称（将 camera_ 改为 cam_） ======
     # YAML 中的 name 保持不变（用于 ROS namespace），但保存到 HDF5 时自动转换
@@ -1396,20 +1535,29 @@ def capture_one_episode(
 
         dataset_name = f"episode_{episode_idx}"
         episode_dir = str(staged.staging_path)
-        dataset_path = os.path.join(episode_dir, "episode.hdf5")
         print(f"[路径准备] episode: {dataset_name}")
         print(f"[路径准备] 独占 staging 目录: {episode_dir}")
-        print(f"[路径准备] staging HDF5 路径: {dataset_path}")
 
         # ====== 开场流程 ======
         episode_start_arm_pose = _choose_episode_start_arm_pose()
-        opening_ceremony(
-            env.robots,
+        episode_ready = prepare_episode_start(
+            runtime,
+            robots=env.robots,
             gravity_compensation=gravity_compensation,
             dt=DT,
             start_arm_pose=episode_start_arm_pose,
             continuous_roll_joints=continuous_roll_joints,
+            return_home_between_episodes=return_home_between_episodes,
+            rearm=lambda **kwargs: rearm_current_pose(
+                **kwargs,
+                max_joint_error_rad=rearm_max_joint_error_rad,
+                debounce_samples=rearm_debounce_samples,
+                abort_requested=lambda: save_worker.failed,
+            ),
         )
+        if not episode_ready:
+            save_worker.raise_if_failed()
+            return SessionOutcome.EXIT_DISCARD_AND_SLEEP
 
         # ====== 获取相机名称（使用 YAML 中的原始名称，不是 ROS namespace） ======
         # 注意：ImageRecorder 使用的是 ROS namespace，但我们需要使用 YAML 中的原始名称来保存数据
@@ -1474,6 +1622,7 @@ def capture_one_episode(
 
         def wait_for_attempt_start(_attempt):
             while not RECORDING_STARTED_EVENT.is_set():
+                save_worker.raise_if_failed()
                 if STOP_NO_SAVE_EVENT.is_set() or STOP_AND_SAVE_EVENT.is_set():
                     return
                 t0 = time.time()
@@ -1524,6 +1673,7 @@ def capture_one_episode(
 
             attempt.resources["max_timesteps_reached"] = False
             for _ in tqdm(range(max_timesteps)):
+                save_worker.raise_if_failed()
                 if STOP_NO_SAVE_EVENT.is_set():
                     break
                 if RETURN_TO_START_EVENT.is_set() or (
@@ -1554,8 +1704,30 @@ def capture_one_episode(
             return AttemptDecision.SAVE
 
         def return_attempt_to_start(attempt, decision):
+            if (
+                RETURN_TO_START_EVENT.is_set()
+                and not should_return_attempt_to_home(
+                    decision,
+                    return_home_between_episodes=(
+                        return_home_between_episodes
+                    ),
+                )
+            ):
+                return prepare_current_pose_save_stop(
+                    attempt,
+                    robots=env.robots,
+                    gravity_compensation=gravity_compensation,
+                    stop_diagnostics=stop_attempt_diagnostics,
+                    force_no_save=_SAFE_STOP_CONTROLLER.force_no_save,
+                )
+
             stop_attempt_diagnostics(attempt)
             if not RETURN_TO_START_EVENT.is_set():
+                return True
+            if not should_return_attempt_to_home(
+                decision,
+                return_home_between_episodes=return_home_between_episodes,
+            ):
                 return True
 
             label = "d键" if decision is AttemptDecision.DISCARD else "b键"
@@ -1675,7 +1847,15 @@ def capture_one_episode(
 
         print(f"Avg fps: { (len(actions)) / max(1e-6, (time.time() - start_time)) }")
         # ====== 采集停止后的安全处理（关键修复：确保 leader 能执行 sleep） ======
-        leaders = {name: bot for name, bot in env.robots.items() if "leader" in name}
+        leaders = (
+            {
+                name: bot
+                for name, bot in env.robots.items()
+                if "leader" in name
+            }
+            if return_home_between_episodes
+            else {}
+        )
         print("[pre-sleep] leaders detected:", list(leaders.keys()) or "<NONE>")
         for name, robot in leaders.items():
             try:
@@ -1700,8 +1880,11 @@ def capture_one_episode(
 
         # follower：普通停止时打开；按 b 回到初始位置后保持最终随机夹爪状态。
         follower_bots = {name: bot for name, bot in env.robots.items() if "follower" in name}
-        if RETURN_TO_START_EVENT.is_set():
-            print("[follower] 按 b 回到初始位置后，保持 follower 最终随机夹爪状态。")
+        if (
+            RETURN_TO_START_EVENT.is_set()
+            or not return_home_between_episodes
+        ):
+            print("[follower] follower 保持本轮结束位置。")
         else:
             for name, bot in follower_bots.items():
                 try:
@@ -1734,207 +1917,73 @@ def capture_one_episode(
             print(f"\n\nfreq_mean is {freq_mean}, lower than 30; discarding and exiting safely.\n\n")
             return SessionOutcome.EXIT_FAILURE_AND_SLEEP
 
-        # ====== 组装数据字典并同步写视频 ======
-        data_dict = {
-            "/observations/qpos": [],
-            "/observations/qvel": [],
-            "/observations/effort": [],
-            "/action": [],
-        }
-        if IS_MOBILE:
-            data_dict["/base_action"] = []
-
-        # ★ 从 YAML 配置中动态读取相机名称，并建立映射关系
-        camera_config = config.get("cameras", {}).get("camera_instances", [])
-        camera_names_yaml = [camera["name"] for camera in camera_config]
-
-        def convert_camera_name_for_save(ros_name: str) -> str:
-            """将 ROS namespace 名称转换为保存用的名称：camera_xxx -> cam_xxx"""
-            if ros_name.startswith("camera_"):
-                if ros_name == "camera_high":
-                    return "cam_high"
-                elif ros_name == "camera_low":
-                    return "cam_low"
-                elif ros_name == "camera_wrist_right":
-                    return "cam_right_wrist"
-                elif ros_name == "camera_wrist_left":
-                    return "cam_left_wrist"
-            return ros_name
-
-        camera_map = {}
-        for yaml_name in camera_names_yaml:
-            camera_map[yaml_name] = convert_camera_name_for_save(yaml_name)
-
-        if not camera_map:
-            print("[警告] 未找到任何相机配置！")
-        else:
-            print(f"\n[相机配置] 找到 {len(camera_map)} 个相机:")
-            for yaml_name, save_name in camera_map.items():
-                print(f"  - {yaml_name} (YAML) -> {save_name} (保存文件名)")
-
-        os.makedirs(episode_dir, exist_ok=True, mode=0o755)
-        mp4_paths = {}
-        mp4_writers = {}
-        mp4_shapes = {}
-        video_fps = float(config.get("fps", 50))
-
-        try:
-            data_count = 0
-            total_frames = len(actions)
-            for idx in range(total_frames):
-                action = actions[idx]
-                ts = timesteps[idx]
-
-                frame_bundle = {}
-                for cam_key, save_name in camera_map.items():
-                    image = ts.observation["images"].get(cam_key)
-
-                    if image is None:
-                        print(f"[警告] 相机 {cam_key} 在第 {data_count} 帧图像为 None，尝试修复...")
-                        image = _validate_and_fix_image(
-                            image, cam_key, save_name,
-                            data_count, env,
-                            retry_count=IMAGE_RETRY_COUNT,
-                            retry_delay=IMAGE_RETRY_DELAY
-                        )
-                    elif isinstance(image, np.ndarray) and (image.size == 0 or len(image.shape) != 3):
-                        print(f"[警告] 相机 {cam_key} 在第 {data_count} 帧图像形状异常 (shape={image.shape})，尝试修复...")
-                        image = _validate_and_fix_image(
-                            image, cam_key, save_name,
-                            data_count, env,
-                            retry_count=IMAGE_RETRY_COUNT,
-                            retry_delay=IMAGE_RETRY_DELAY
-                        )
-
-                    if not isinstance(image, np.ndarray) or image.size == 0 or len(image.shape) != 3:
-                        raise RuntimeError(f"相机 {cam_key} 第 {data_count} 帧图像无效，无法保存")
-
-                    frame_bundle[cam_key] = image
-
-                # 所有相机当前帧都准备好后，再同时写状态和视频，确保 idx 对齐。
-                data_dict["/observations/qpos"].append(ts.observation["qpos"])
-                data_dict["/observations/qvel"].append(ts.observation["qvel"])
-                data_dict["/observations/effort"].append(ts.observation["effort"])
-                data_dict["/action"].append(action)
-                if IS_MOBILE:
-                    data_dict["/base_action"].append(ts.observation.get("base_vel", [0.0, 0.0]))
-
-                for cam_key, save_name in camera_map.items():
-                    image = frame_bundle[cam_key]
-                    image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-                    height, width = image_bgr.shape[:2]
-                    shape_hw = (height, width)
-                    frame_size = (width, height)
-
-                    if save_name not in mp4_writers:
-                        mp4_path = os.path.join(episode_dir, f"{save_name}.mp4")
-                        mp4_paths[save_name] = mp4_path
-                        mp4_shapes[save_name] = shape_hw
-                        mp4_writers[save_name] = _open_mp4_writer(mp4_path, video_fps, frame_size)
-                        print(f"[视频写入] {save_name}: {mp4_path} ({width}x{height} @ {video_fps:.0f}fps)")
-                    elif mp4_shapes[save_name] != shape_hw:
-                        raise RuntimeError(
-                            f"相机 {cam_key} 分辨率变化，原始 {mp4_shapes[save_name]}，当前 {shape_hw}"
-                        )
-
-                    mp4_writers[save_name].write(image_bgr)
-
-                data_count += 1
-                if data_count % 100 == 0:
-                    print(f"[数据组装] 已处理 {data_count}/{total_frames} 个数据点...")
-        finally:
-            for writer in mp4_writers.values():
-                writer.release()
-
-        print(f"[数据组装] ✓ 数据组装完成，共 {len(data_dict['/action'])} 个数据点")
-
-        # ★ 关键：按实际采样长度 T 保存
-        T = len(data_dict["/action"])
-        total_size = 7 * len(follower_bots)
-
-        t0 = time.time()
-        print(f"\n{'='*80}")
-        print(f"[保存] 开始保存数据到目录: {episode_dir}")
-        print(f"[保存] 数据统计:")
-        print(f"  - 总时间步数: {T}")
-        print(f"  - 总动作数: {len(data_dict['/action'])}")
-        print(f"  - 保存目录: {dataset_dir}")
-        print(f"  - episode目录: {episode_dir}")
-        print(f"  - HDF5路径: {dataset_path}")
-        print(f"  - 存储用的相机名称（YAML 原始名称）: {camera_map}")
-        print(f"{'='*80}\n")
-        os.makedirs(episode_dir, exist_ok=True, mode=0o755)
-        with h5py.File(dataset_path, "w", rdcc_nbytes=1024**2 * 2) as root:
-            root.attrs["sim"] = False
-            root.attrs["compress"] = False
-            root.attrs["image_storage"] = "mp4"
-            root.attrs["video_fps"] = video_fps
-            root.attrs["video_frame_count"] = T
-            root.attrs["continuous_roll_joints"] = bool(continuous_roll_joints)
-            if continuous_roll_joints:
-                root.attrs["continuous_joint_indices"] = np.asarray([3, 5], dtype=np.int32)
-                root.attrs["continuous_joint_names"] = json.dumps(["forearm_roll", "wrist_rotate"])
-            obs = root.create_group("observations")
-            if camera_map:
-                video_group = obs.create_group("videos")
-                str_dtype = h5py.string_dtype(encoding="utf-8")
-                for cam_name, mp4_path in mp4_paths.items():
-                    video_group.create_dataset(cam_name, data=os.path.basename(mp4_path), dtype=str_dtype)
-
-            _ = obs.create_dataset("qpos", (T, total_size))
-            _ = obs.create_dataset("qvel", (T, total_size))
-            _ = obs.create_dataset("effort", (T, total_size))
-            _ = root.create_dataset("action", (T, total_size))
-
-            if IS_MOBILE:
-                _ = root.create_dataset("base_action", (T, 2))
-
-            for name, array in data_dict.items():
-                root[name][...] = array
-
-        save_time = time.time() - t0
-        print(f"[保存] ✓ 保存完成: {save_time:.1f} 秒")
-        print(f"[保存] ✓ episode目录: {episode_dir}")
-        print(f"[保存] ✓ HDF5文件位置: {dataset_path}")
-        if os.path.isfile(dataset_path):
-            file_size = os.path.getsize(dataset_path) / (1024 * 1024)
-            print(f"[保存] ✓ HDF5 文件已确认存在，大小: {file_size:.2f} MB")
-            for cam_name, mp4_path in mp4_paths.items():
-                exists = os.path.isfile(mp4_path)
-                print(f"[保存] {'✓' if exists else '✗'} {cam_name}: {mp4_path}")
-                if not exists:
-                    raise RuntimeError(f"视频保存后验证失败: {mp4_path}")
-        else:
-            raise RuntimeError(f"HDF5 保存后验证失败: {dataset_path}")
-
-        artifact = attempt.resources.get("artifact")
-        if artifact is not None:
-            committed_path = artifact.commit_into_existing(
-                episode_dir,
-                allow_existing_destination=False,
+        camera_names = [
+            camera["name"]
+            for camera in config.get("cameras", {}).get(
+                "camera_instances",
+                [],
             )
-            print(f"[motor6诊断] 日志已移入 staging: {committed_path}")
-        active_attempt["value"] = None
-
+        ]
+        camera_map = build_camera_map(camera_names)
+        payload = EpisodeSavePayload(
+            staged=staged,
+            dataset_name=dataset_name,
+            timesteps=tuple(timesteps[: len(actions)]),
+            actions=tuple(actions),
+            camera_map=camera_map,
+            video_fps=float(config.get("fps", 50)),
+            total_joint_size=7 * len(follower_bots),
+            is_mobile=IS_MOBILE,
+            continuous_roll_joints=continuous_roll_joints,
+            allow_existing=allow_existing,
+            video_backend=video_encoder_backend,
+            artifact=attempt.resources.get("artifact"),
+        )
         max_timesteps_reached = bool(
             attempt.resources.get("max_timesteps_reached")
         )
-        outcome = finalize_staged_episode(
-            staged=staged,
-            validate=lambda: validate_episode_outputs(
-                staged.staging_path,
-                expected_timesteps=T,
-                camera_file_names=camera_map.values(),
-            ),
-            finalizer=finalizer,
-            allow_existing_destination=allow_existing,
-            continue_after_save=not max_timesteps_reached,
+        terminal_save = (
+            STOP_AND_SAVE_EVENT.is_set() or max_timesteps_reached
         )
-        if outcome is SessionOutcome.CONTINUE_NEXT_EPISODE:
-            print(f"[保存] ✓ {dataset_name} 已原子发布；等待下一次 b。")
-        elif max_timesteps_reached and outcome is SessionOutcome.EXIT_SAVE_AND_SLEEP:
-            print(f"[保存] ✓ {dataset_name} 达到最大时间步，保存后安全退出。")
-        return outcome
+        if terminal_save:
+            save_worker.submit(
+                SaveJob(
+                    payload.dataset_name,
+                    lambda: save_episode(payload),
+                )
+            )
+            handoff_completed = True
+        else:
+            if _TRIGGER_CONTROLLER is None:
+                raise RuntimeError("触发控制器未初始化，无法移交保存")
+            handoff_completed = handoff_episode_save(
+                save_worker,
+                payload,
+                _TRIGGER_CONTROLLER,
+            )
+
+        # Ownership now belongs to the worker; this frame must not discard it.
+        active_attempt["value"] = None
+        staged = None
+        if not handoff_completed:
+            _SAFE_STOP_CONTROLLER.force_no_save(
+                "save handoff trigger transition failed"
+            )
+            return SessionOutcome.EXIT_FAILURE_AND_SLEEP
+
+        print(
+            f"[保存] {dataset_name} 已移交后台 worker；"
+            "当前位置可用于下一轮重新唤醒。"
+        )
+        if STOP_AND_SAVE_EVENT.is_set():
+            return (
+                SessionOutcome.EXIT_SAVE_WITHOUT_SLEEP
+                if SKIP_SLEEP_EVENT.is_set()
+                else SessionOutcome.EXIT_SAVE_AND_SLEEP
+            )
+        if max_timesteps_reached:
+            return SessionOutcome.EXIT_SAVE_AND_SLEEP
+        return SessionOutcome.CONTINUE_NEXT_EPISODE
 
     finally:
         try:
@@ -2008,6 +2057,10 @@ def main(args: Dict[str, any]) -> None:
     global _GLOBAL_ROBOT_BASE
     global _ENABLE_RANDOM_START_POSITIONS
     global _SAVE_RETURN_TO_START_DATA_ON_B
+    global _RETURN_HOME_BETWEEN_EPISODES
+    global _VIDEO_ENCODER_BACKEND
+    global _REARM_MAX_JOINT_ERROR_RAD
+    global _REARM_DEBOUNCE_SAMPLES
     global _START_RECORDING_TRIGGER
     global _FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES
     global _TRIGGER_CONTROLLER
@@ -2021,6 +2074,20 @@ def main(args: Dict[str, any]) -> None:
     _GLOBAL_ROBOT_BASE = robot_base
     _ENABLE_RANDOM_START_POSITIONS = bool(args.get("enable_random_start_positions", False))
     _SAVE_RETURN_TO_START_DATA_ON_B = bool(args.get("save_return_to_start_data_on_b", True))
+    _RETURN_HOME_BETWEEN_EPISODES = bool(
+        args.get("return_home_between_episodes", False)
+    )
+    _VIDEO_ENCODER_BACKEND = args.get("video_encoder", "auto")
+    _REARM_MAX_JOINT_ERROR_RAD = float(
+        args.get("rearm_max_joint_error_rad", 0.1)
+    )
+    _REARM_DEBOUNCE_SAMPLES = int(
+        args.get("rearm_debounce_samples", 3)
+    )
+    if _REARM_MAX_JOINT_ERROR_RAD <= 0:
+        raise ValueError("rearm_max_joint_error_rad must be positive")
+    if _REARM_DEBOUNCE_SAMPLES < 1:
+        raise ValueError("rearm_debounce_samples must be at least one")
     _START_RECORDING_TRIGGER = args.get("start_trigger", "gripper")
     _FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES = {
         "follower_left": int(args.get("left_gripper_current_limit", FOLLOWER_GRIPPER_CURRENT_LIMITS["follower_left"])),
@@ -2098,6 +2165,10 @@ def main(args: Dict[str, any]) -> None:
     print(f"  - pedal_device={args.get('pedal_device', DEFAULT_PEDAL_PATH)}")
     print(f"  - random_start_positions={_ENABLE_RANDOM_START_POSITIONS}")
     print(f"  - save_return_to_start_data_on_b={_SAVE_RETURN_TO_START_DATA_ON_B}")
+    print(f"  - return_home_between_episodes={_RETURN_HOME_BETWEEN_EPISODES}")
+    print(f"  - video_encoder={_VIDEO_ENCODER_BACKEND}")
+    print(f"  - rearm_max_joint_error_rad={_REARM_MAX_JOINT_ERROR_RAD}")
+    print(f"  - rearm_debounce_samples={_REARM_DEBOUNCE_SAMPLES}")
     print(f"  - continuous_roll_joints={continuous_roll_joints}")
     print(f"  - motor6_diagnostics={bool(args.get('motor6_diagnostics', False))}")
     print(f"  - motor6_diagnostics_rate_hz={float(args.get('motor6_diagnostics_rate_hz', 0.5))}")
@@ -2117,15 +2188,10 @@ def main(args: Dict[str, any]) -> None:
         if _START_RECORDING_TRIGGER == "b"
         else nullcontext()
     )
-    episode_finalizer = EpisodeFinalizer(
-        lock=_COMMAND_LOCK,
-        stop_no_save=STOP_NO_SAVE_EVENT,
-        stop_and_save=STOP_AND_SAVE_EVENT,
-        skip_sleep=SKIP_SLEEP_EVENT,
-        complete_save=_TRIGGER_CONTROLLER.complete_save,
-    )
+    save_worker = SaveWorker(capacity=1)
     kb_thread = threading.Thread(target=_keyboard_listener, daemon=True)
     kb_thread.start()
+    session_failed = False
     try:
         with TriggerSocketServer(trigger_socket, _handle_remote_trigger), pedal_context:
             print(f"[remote-trigger] 监听 Unix socket：{trigger_socket}")
@@ -2137,7 +2203,7 @@ def main(args: Dict[str, any]) -> None:
                 ),
                 capture_episode=lambda runtime, index: capture_one_episode(
                     runtime=runtime,
-                    finalizer=episode_finalizer,
+                    save_worker=save_worker,
                     episode_idx=index,
                     max_timesteps=max_timesteps,
                     dataset_dir=dataset_dir,
@@ -2153,6 +2219,14 @@ def main(args: Dict[str, any]) -> None:
                     motor6_diagnostics_rate_hz=float(
                         args.get("motor6_diagnostics_rate_hz", 0.5)
                     ),
+                    return_home_between_episodes=(
+                        _RETURN_HOME_BETWEEN_EPISODES
+                    ),
+                    video_encoder_backend=_VIDEO_ENCODER_BACKEND,
+                    rearm_max_joint_error_rad=(
+                        _REARM_MAX_JOINT_ERROR_RAD
+                    ),
+                    rearm_debounce_samples=_REARM_DEBOUNCE_SAMPLES,
                 ),
                 next_index=lambda index: find_next_available_episode_index(
                     dataset_dir,
@@ -2167,11 +2241,16 @@ def main(args: Dict[str, any]) -> None:
                 ),
             )
             print(f"[session] 采集会话结束: {outcome.value}")
+    except BaseException:
+        session_failed = True
+        raise
     finally:
         PROGRAM_EXIT_EVENT.set()
         kb_thread.join(timeout=1.0)
         if kb_thread.is_alive():
             print("[keyboard] 警告：监听线程未在 1 秒内退出。")
+        print("[保存] 等待后台 worker 完成已接收的 episode...")
+        save_worker.shutdown(raise_failure=not session_failed)
 
 
 if __name__ == "__main__":
@@ -2218,6 +2297,42 @@ if __name__ == "__main__":
         action="store_false",
         dest="save_return_to_start_data_on_b",
         help="When pressing b, return to the start pose but only save collected data, not the return-to-start segment.",
+    )
+    parser.add_argument(
+        "--return-home-between-episodes",
+        action="store_true",
+        help=(
+            "Compatibility mode: return HOME after each accepted episode. "
+            "By default the follower holds the stop pose and the next episode "
+            "uses the dual-leader-gripper open-to-close rearm gesture."
+        ),
+    )
+    parser.add_argument(
+        "--video-encoder",
+        choices=("auto", "nvenc", "cpu"),
+        default="auto",
+        help=(
+            "MP4 encoder backend. 'auto' probes h264_nvenc and falls back "
+            "to libx264; 'nvenc' fails closed if GPU encoding is unavailable."
+        ),
+    )
+    parser.add_argument(
+        "--rearm-max-joint-error-rad",
+        type=float,
+        default=0.1,
+        help=(
+            "Maximum leader/follower joint error allowed before current-pose "
+            "following is restored. Default: 0.1 rad."
+        ),
+    )
+    parser.add_argument(
+        "--rearm-debounce-samples",
+        type=int,
+        default=3,
+        help=(
+            "Consecutive dual-gripper open and close samples required for "
+            "current-pose rearm. Default: 3."
+        ),
     )
     parser.add_argument(
         "--continuous-roll-joints",
@@ -2267,6 +2382,7 @@ if __name__ == "__main__":
     parser.set_defaults(
         enable_random_start_positions=False,
         save_return_to_start_data_on_b=True,
+        return_home_between_episodes=False,
         continuous_roll_joints=True,
         motor6_diagnostics=False,
     )

@@ -193,6 +193,10 @@ codex --sandbox danger-full-access --ask-for-approval never
 - `--start-trigger gripper`：默认值。闭合两侧 leader 夹爪后立即开始采集。
 - `--start-trigger b`：闭合两侧 leader 夹爪后 follower 先跟随，但不写入数据；第一次按 `b` 开始采集，第二次按 `b` 结束采集。
 - `--no-save-return-to-start-on-b`：按 `b` 结束后仍然回到初始位置，但不保存回程过程，只保存正式操作段。
+- `--return-home-between-episodes`：恢复每条 accepted episode 后回 HOME 的兼容流程；默认不加，保持结束位置。
+- `--video-encoder auto|nvenc|cpu`：选择 MP4 编码器；默认 `auto`，实际探测 NVENC 后自动回退 CPU。
+- `--rearm-max-joint-error-rad <值>`：当前位置唤醒前允许的最大 leader/follower 单关节误差，默认 `0.1`。
+- `--rearm-debounce-samples <N>`：双 leader 夹爪打开和闭合各自需要的连续采样数，默认 `3`。
 - `--continuous-roll-joints`：启用第 4/6 关节连续角度处理。当前为默认开启，一般无需手动添加。
 - `--no-continuous-roll-joints`：关闭第 4/6 关节连续角度处理，回到普通 position 模式。
 - `--episode_idx <N>`：指定保存的 episode 编号；不加时自动选择下一个可用编号。
@@ -230,21 +234,61 @@ python3 record_episodes_copy.py \
 ```
 
 1. 第一次踩踏：输出 `[b] 开始采集 episode 数据`。
-2. 第二次踩踏：回到初始位置、验证并原子发布当前 episode。
-3. 发布成功后程序不会退出，也不会重新创建机器人节点；它会选择下一个未占用
-   的 episode 编号并等待下一次 `b`。
-4. 再踩一次开始下一条 episode，再踩一次结束并发布。可在同一个采集进程中
-   重复此流程。
+2. 第二次踩踏：停止采集，leader 和 follower 臂固定在当前位置，并把 episode
+   移交后台保存 worker；正常连续采集不再自动回 HOME。leader 夹爪保持无扭矩，
+   仍可执行唤醒手势。
+3. 操作者摆放瓶子。离开机器人工作区后，将两侧 leader 夹爪明确打开，再同时
+   闭合。
+4. 程序记录两侧 leader/follower 的 6 个臂关节误差用于诊断，但不再使用默认
+   `0.1 rad` 阈值拒绝唤醒；手势完成后使用与首次 HOME 启动相同的 teleop mode
+   恢复 follower 跟随。不要强行移动已经上扭矩保持的 leader 臂。
+5. 在当前位置遥操作到下一条数据的起点，踩脚踏板开始采集；再踩一次结束。
+   同一采集进程可重复此流程。
 
 只接受按下事件；松开、repeat、其他按键和其他输入设备不会触发。终端手动输入
 `b` 和私有 Unix socket 触发仍然可用，并与脚踏板共享同一个加锁的状态控制器。
-回位、写盘、验证和原子发布期间多余的踩踏会被忽略，不会意外开始下一条数据。
+停止到 worker 接管完成前的多余踩踏会被忽略。后台 worker 编码、写盘、验证和
+原子发布时，机器人状态机仍可完成当前位置重唤醒和遥操作；脚踏板只在重新进入
+等待采集状态后才会开始下一条数据。
+
+保存 worker 同时最多持有一条未完成的 episode，避免原始 RGB 图像无限占用
+内存。如果上一条尚未完成而当前条已经结束，主流程会让 follower 保持当前位置
+并等待 worker 空闲，不会丢帧或静默丢弃 episode。
 
 每条数据先写入当前数据集目录内由本进程独占的 staging 目录。只有 HDF5 必需
 数据集、时间步数量和全部相机 MP4 都可读时，staging 才会原子发布成
 `episode_N/`。验证失败、发布冲突或异常不会递增编号，也不会暴露半成品目录。
 首条显式 `--episode_idx` 可沿用确认覆盖语义；后续 episode 永不自动覆盖已有
 目录、旧式 `episode_N.hdf5` 或其他进程持有的编号。
+
+4 路 MP4 由独立 FFmpeg feeder 线程并行编码。`--video-encoder auto` 是默认值：
+实际调用 `h264_nvenc` 探测成功时使用 RTX GPU，失败时回退 `libx264`。如需
+强制 GPU 并在不可用时停止保存，使用 `--video-encoder nvenc`。
+
+创建 `aloha2-collect` 容器时必须向 NVIDIA runtime 注入计算、工具和视频驱动
+能力，否则容器虽然能列出 `h264_nvenc`，实际调用仍会报
+`Cannot load libcuda.so.1`：
+
+```bash
+docker run ... \
+  --runtime=nvidia \
+  -e NVIDIA_VISIBLE_DEVICES=all \
+  -e NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
+  ...
+```
+
+容器内必须同时通过以下探测，才能确认 GPU 编码真正可用：
+
+```bash
+nvidia-smi
+ffmpeg -hide_banner -loglevel error \
+  -f lavfi -i color=size=640x480:rate=50 -t 1 \
+  -c:v h264_nvenc -f null -
+```
+
+需要恢复旧流程时增加 `--return-home-between-episodes`。该模式会在 accepted
+episode 后回 HOME，并可继续配合 `--no-save-return-to-start-on-b` 控制是否
+把回程帧写入数据。
 
 采集终端的停止热键：
 
@@ -279,13 +323,12 @@ attempt 并进入 no-save 安全清理，不会无限等待或错误地宣告 re
 最终 `sleep.py` 子进程也有 30 秒总时限；超时会明确报告机器人可能未完全到达
 sleep 位，而不会让采集主进程永久挂住。
 
-键盘监听线程在第二次 `b` 后仍会保持工作，直到整个采集程序退出。因此在回到
-初始位置或准备保存期间，仍可按 `s` 请求“不保存并安全 sleep”。在
-discard 回位或最终保存回位期间，第一次 `s` 会立即取消保存，但不会中断正在
-执行的回位动作；程序会等待非 daemon 回位线程完成并 join，然后进入 sleep
-清理。后续 `m`、`r` 或重复 `s` 不会改变这次安全停止。真正进入 sleep 清理
-后，`s` 会被忽略，避免中断机器人回位。部署后的常驻监听仅对下一次启动的
-采集进程生效，不会热更新正在运行的旧进程。
+键盘监听线程在第二次 `b` 后仍会保持工作，直到整个采集程序退出。已经成功
+移交后台 worker 的 accepted episode 会继续完成验证和原子发布；`s` 只丢弃
+尚未移交的当前 attempt，然后进入 sleep 清理。discard 回 HOME 期间不会强行
+中断机器人动作，程序会等待非 daemon 回位线程完成并 join。真正进入 sleep
+清理后，重复停止命令会被忽略。部署后的代码只对下一次启动的采集进程生效，
+不会热更新正在运行的旧进程。
 
 正常停止优先使用 `s`。不要使用 `Ctrl+\` 或 `kill -9`；它们可能绕过机器人
 清理。只有在安全停止机制本身失效时，才按故障恢复流程从外部终止进程并单独
