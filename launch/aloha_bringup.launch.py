@@ -1,5 +1,11 @@
 import yaml
 
+from aloha.dynamixel_preflight import (
+    DynamixelConfigError,
+    DynamixelPreflightError,
+    load_bus_expectation,
+    run_preflight,
+)
 from interbotix_xs_modules.xs_launch import (
     declare_interbotix_xsarm_robot_description_launch_arguments,
 )
@@ -36,9 +42,97 @@ def load_yaml_file(yaml_path):
         return yaml.safe_load(f)
 
 
-def launch_setup(context, *args, **kwargs):
+def _launch_bool(context, name):
+    return LaunchConfiguration(name).perform(context).lower() == "true"
 
-    nodes = []
+
+def _selected_arms(
+    config,
+    *,
+    launch_leaders,
+    launch_followers,
+):
+    if launch_leaders:
+        for leader in config.get("leader_arms", []):
+            yield "leader", leader
+    if launch_followers:
+        for follower in config.get("follower_arms", []):
+            yield "follower", follower
+
+
+def _run_dynamixel_preflight(context, config):
+    if not _launch_bool(context, "dynamixel_preflight"):
+        print(
+            "[DYNAMIXEL preflight] disabled by launch argument; "
+            "no motor readiness check was performed"
+        )
+        return
+
+    try:
+        attempts = int(
+            LaunchConfiguration(
+                "dynamixel_preflight_attempts"
+            ).perform(context)
+        )
+        retry_delay = float(
+            LaunchConfiguration(
+                "dynamixel_preflight_retry_delay"
+            ).perform(context)
+        )
+        auto_reboot_input_voltage_alerts = _launch_bool(
+            context,
+            "dynamixel_preflight_auto_reboot_input_voltage_alerts",
+        )
+        reboot_delay = float(
+            LaunchConfiguration(
+                "dynamixel_preflight_reboot_delay"
+            ).perform(context)
+        )
+        buses = []
+        for role, arm in _selected_arms(
+            config,
+            launch_leaders=_launch_bool(context, "launch_leaders"),
+            launch_followers=_launch_bool(context, "launch_followers"),
+        ):
+            mode_config_path = PathJoinSubstitution([
+                FindPackageShare("aloha"),
+                "config",
+                f"{role}_modes_{arm['orientation']}.yaml",
+            ]).perform(context)
+            motor_config_path = PathJoinSubstitution([
+                FindPackageShare("interbotix_xsarm_control"),
+                "config",
+                f"{arm['model']}.yaml",
+            ]).perform(context)
+            buses.append(
+                load_bus_expectation(
+                    arm["name"],
+                    mode_config_path,
+                    motor_config_path,
+                )
+            )
+        run_preflight(
+            buses,
+            attempts=attempts,
+            retry_delay=retry_delay,
+            auto_reboot_input_voltage_alerts=(
+                auto_reboot_input_voltage_alerts
+            ),
+            reboot_delay=reboot_delay,
+        )
+    except (
+        DynamixelConfigError,
+        DynamixelPreflightError,
+        ImportError,
+        OSError,
+        ValueError,
+    ) as error:
+        raise RuntimeError(
+            f"ALOHA bringup aborted before node startup: {error}"
+        ) from error
+
+
+def launch_setup(context, *args, **kwargs):
 
     # Get the base name from the 'robot_config_name' launch argument and construct the YAML path
     robot_config_base = LaunchConfiguration("robot").perform(context)
@@ -51,6 +145,10 @@ def launch_setup(context, *args, **kwargs):
 
     # Load the YAML file
     config = load_yaml_file(yaml_file_path).get('robot', {})
+
+    _run_dynamixel_preflight(context, config)
+
+    nodes = []
 
     descriptions = {}
 
@@ -385,6 +483,57 @@ def generate_launch_description():
                 "if `true`, launches both the leader and follower arms; if `false, just the "
                 "leaders are launched"
             ),
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "dynamixel_preflight",
+            default_value="true",
+            choices=("true", "false"),
+            description=(
+                "if `true`, ping every configured motor before creating "
+                "any launch action"
+            ),
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "dynamixel_preflight_attempts",
+            default_value="3",
+            description="maximum ping attempts for each DYNAMIXEL bus",
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "dynamixel_preflight_auto_reboot_input_voltage_alerts",
+            default_value="true",
+            choices=("true", "false"),
+            description=(
+                "if `true`, automatically reboot a motor once when only "
+                "a safe historical input-voltage alert is present"
+            ),
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "dynamixel_preflight_reboot_delay",
+            default_value="1.0",
+            description=(
+                "seconds to wait before verifying an automatically "
+                "rebooted DYNAMIXEL"
+            ),
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "dynamixel_preflight_retry_delay",
+            default_value="1.0",
+            description="seconds between DYNAMIXEL preflight attempts",
         )
     )
 
