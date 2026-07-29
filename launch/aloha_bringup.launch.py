@@ -79,6 +79,15 @@ def _run_dynamixel_preflight(context, config):
                 "dynamixel_preflight_retry_delay"
             ).perform(context)
         )
+        auto_reboot_input_voltage_alerts = _launch_bool(
+            context,
+            "dynamixel_preflight_auto_reboot_input_voltage_alerts",
+        )
+        reboot_delay = float(
+            LaunchConfiguration(
+                "dynamixel_preflight_reboot_delay"
+            ).perform(context)
+        )
         buses = []
         for role, arm in _selected_arms(
             config,
@@ -106,6 +115,10 @@ def _run_dynamixel_preflight(context, config):
             buses,
             attempts=attempts,
             retry_delay=retry_delay,
+            auto_reboot_input_voltage_alerts=(
+                auto_reboot_input_voltage_alerts
+            ),
+            reboot_delay=reboot_delay,
         )
     except (
         DynamixelConfigError,
@@ -490,6 +503,29 @@ def generate_launch_description():
             "dynamixel_preflight_attempts",
             default_value="3",
             description="maximum ping attempts for each DYNAMIXEL bus",
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "dynamixel_preflight_auto_reboot_input_voltage_alerts",
+            default_value="true",
+            choices=("true", "false"),
+            description=(
+                "if `true`, automatically reboot a motor once when only "
+                "a safe historical input-voltage alert is present"
+            ),
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "dynamixel_preflight_reboot_delay",
+            default_value="1.0",
+            description=(
+                "seconds to wait before verifying an automatically "
+                "rebooted DYNAMIXEL"
+            ),
         )
     )
 

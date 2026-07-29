@@ -27,6 +27,8 @@ def declared_launch_arguments():
     requested = {
         "dynamixel_preflight",
         "dynamixel_preflight_attempts",
+        "dynamixel_preflight_auto_reboot_input_voltage_alerts",
+        "dynamixel_preflight_reboot_delay",
         "dynamixel_preflight_retry_delay",
     }
     for call in ast.walk(generated):
@@ -50,6 +52,10 @@ def test_preflight_launch_arguments_are_safe_by_default():
 
     assert declarations["dynamixel_preflight"] == "true"
     assert declarations["dynamixel_preflight_attempts"] == "3"
+    assert declarations[
+        "dynamixel_preflight_auto_reboot_input_voltage_alerts"
+    ] == "true"
+    assert declarations["dynamixel_preflight_reboot_delay"] == "1.0"
     assert declarations["dynamixel_preflight_retry_delay"] == "1.0"
 
 
@@ -121,6 +127,8 @@ def test_launch_resolves_mode_and_motor_yaml_and_wraps_failure_context():
     assert "load_bus_expectation(" in source
     assert "run_preflight(" in source
     assert "ALOHA bringup aborted before node startup" in source
+    assert "auto_reboot_input_voltage_alerts=" in source
+    assert "reboot_delay=" in source
 
 
 def test_runtime_declares_python_serial_and_dynamixel_sdk():
