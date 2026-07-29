@@ -92,7 +92,7 @@ robot:
       enable_infra2: false
 
       # Topic format for color images (used by the realsense package, e.g., '{}/camera/color/image_rect_raw')
-      color_image_topic_name: "{}/camera/color/image_rect_raw"
+      color_image_topic_name: "{}/camera/color/image_raw"
 
 
     # Individual camera instances with unique parameters
