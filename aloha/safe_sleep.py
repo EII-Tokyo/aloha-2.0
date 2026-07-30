@@ -12,6 +12,8 @@ from aloha.safe_motion import move_robots_guarded, plan_motion_duration
 
 
 SAFE_HOME_POSITIONS = (0.0, -0.96, 1.16, 0.0, -0.3, 0.0)
+SAFE_SLEEP_MIN_SECONDS = 2.0
+POST_TORQUE_STABILITY_RAD = 0.02
 
 
 class SleepStatus(Enum):
@@ -57,16 +59,17 @@ def recover_robots_to_sleep(
     ] | None = None,
     home_positions: Sequence[float] = SAFE_HOME_POSITIONS,
     dt: float = 0.02,
-    minimum_seconds: float = 4.0,
+    minimum_seconds: float = SAFE_SLEEP_MIN_SECONDS,
     max_joint_speed: float = 0.4,
     moving_timeout: float = 0.30,
     idle_timeout: float = 0.75,
     gate_timeout: float = 2.0,
     max_error_rad: float = 0.10,
     settle_seconds: float = 0.5,
-    settle_error_rad: float = 0.10,
+    settle_error_rad: float = POST_TORQUE_STABILITY_RAD,
     verification_samples: int = 3,
     settle_sleep: Callable[[float], None] = time.sleep,
+    verification_clock: Callable[[], float] = time.monotonic,
     stop_requested: Callable[[], bool] = lambda: False,
     move_guarded=move_robots_guarded,
     plan_duration=plan_motion_duration,
@@ -147,6 +150,7 @@ def recover_robots_to_sleep(
                 settle_error_rad=settle_error_rad,
                 verification_samples=verification_samples,
                 settle_sleep=settle_sleep,
+                verification_clock=verification_clock,
                 stop_requested=stop_requested,
                 move_guarded=move_guarded,
                 plan_duration=plan_duration,
@@ -198,6 +202,7 @@ def _sleep_one_robot(
     settle_error_rad: float,
     verification_samples: int,
     settle_sleep: Callable[[float], None],
+    verification_clock: Callable[[], float],
     stop_requested: Callable[[], bool],
     move_guarded,
     plan_duration,
@@ -294,19 +299,23 @@ def _sleep_one_robot(
             )
 
         settle_sleep(settle_seconds)
-        settle_error, verification_error = _verify_pose_samples(
+        (
+            settle_error,
+            target_displacement,
+            verification_error,
+        ) = _verify_stable_samples(
             robot_name=robot_name,
             robot=robot,
             health=health,
             scope=scope,
             read_positions=read_positions,
             target=target_sleep,
-            sample_count=verification_samples,
+            required_transitions=verification_samples,
             max_age=idle_timeout,
             timeout=gate_timeout,
             stop_requested=stop_requested,
             tolerance=settle_error_rad,
-            error_label="post-torque drift",
+            clock=verification_clock,
         )
         if verification_error is not None:
             return RobotSleepResult(
@@ -322,7 +331,11 @@ def _sleep_one_robot(
         robot_name=robot_name,
         status=SleepStatus.SLEPT_VERIFIED,
         max_error_rad=settle_error,
-        reason="sleep pose and torque-off settle verified",
+        reason=(
+            "sleep pose and torque-off stability verified; "
+            f"max step={settle_error:.3f} rad; "
+            f"target displacement={target_displacement:.3f} rad"
+        ),
         phase="complete",
         torque_off_verified=True,
     )
@@ -391,6 +404,98 @@ def _verify_pose_samples(
                 f"{sample_index}/{sample_count}"
             )
     return maximum, None
+
+
+def _verify_stable_samples(
+    *,
+    robot_name: str,
+    robot,
+    health,
+    scope,
+    read_positions: Callable[[object], Sequence[float]],
+    target: Sequence[float],
+    required_transitions: int,
+    max_age: float,
+    timeout: float,
+    stop_requested: Callable[[], bool],
+    tolerance: float,
+    clock: Callable[[], float],
+) -> tuple[float | None, float | None, str | None]:
+    deadline = clock() + timeout
+    previous: tuple[float, ...] | None = None
+    stable_transitions = 0
+    maximum_stable_delta = 0.0
+    maximum_observed_delta = 0.0
+    maximum_target_displacement = 0.0
+    sample_index = 0
+
+    while stable_transitions < required_transitions:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return (
+                maximum_observed_delta,
+                maximum_target_displacement,
+                "post-torque stability did not stabilize for "
+                f"{required_transitions} consecutive transitions within "
+                f"{timeout:.3f}s; max step="
+                f"{maximum_observed_delta:.3f} rad; target displacement="
+                f"{maximum_target_displacement:.3f} rad",
+            )
+
+        health.wait_for_fresh(
+            {robot_name},
+            consecutive=1,
+            max_age=max_age,
+            timeout=remaining,
+            stop_requested=stop_requested,
+        )
+        scope.raise_if_faulted()
+        sample_index += 1
+        try:
+            positions = tuple(
+                float(value) for value in read_positions(robot)
+            )
+            target_displacement = _maximum_joint_error(
+                positions,
+                target,
+            )
+            if previous is None:
+                delta = None
+            else:
+                delta = _maximum_joint_error(positions, previous)
+        except (TypeError, ValueError) as exc:
+            return (
+                None,
+                None,
+                f"post-torque stability sample {sample_index} "
+                f"is invalid: {exc}",
+            )
+
+        maximum_target_displacement = max(
+            maximum_target_displacement,
+            target_displacement,
+        )
+        if delta is not None:
+            maximum_observed_delta = max(
+                maximum_observed_delta,
+                delta,
+            )
+            if delta <= tolerance:
+                stable_transitions += 1
+                maximum_stable_delta = max(
+                    maximum_stable_delta,
+                    delta,
+                )
+            else:
+                stable_transitions = 0
+                maximum_stable_delta = 0.0
+        previous = positions
+
+    return (
+        maximum_stable_delta,
+        maximum_target_displacement,
+        None,
+    )
 
 
 def _validate_positive_finite(name: str, value: float) -> None:
