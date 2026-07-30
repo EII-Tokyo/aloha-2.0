@@ -51,6 +51,8 @@ def slept(name):
         status=SleepStatus.SLEPT_VERIFIED,
         max_error_rad=0.01,
         reason="verified",
+        phase="complete",
+        torque_off_verified=True,
     )
 
 
@@ -272,6 +274,7 @@ def test_default_sleep_uses_independent_scope_and_verifies_target():
             [0.0, 0.0],
             [0.1, 0.1],
             [0.2, 0.3],
+            [0.2, 0.3],
         ]
     )
 
@@ -281,8 +284,14 @@ def test_default_sleep_uses_independent_scope_and_verifies_target():
         prepare_robot=lambda name, _robot: calls.append(
             ("prepare", name)
         ),
+        torque_off_robot=lambda name, _robot: calls.append(
+            ("torque_off", name)
+        ),
         read_positions=lambda _robot: next(positions),
         home_positions=[0.1, 0.1],
+        settle_sleep=lambda seconds: calls.append(
+            ("settle", seconds)
+        ),
         move_guarded=lambda **kwargs: calls.append(
             ("move", tuple(kwargs["targets"]["leader_left"]))
         ),
@@ -300,6 +309,10 @@ def test_default_sleep_uses_independent_scope_and_verifies_target():
     assert ("move", (0.1, 0.1)) in calls
     assert ("move", (0.2, 0.3)) in calls
     assert ("fresh", {"leader_left"}, 3) in calls
+    assert ("torque_off", "leader_left") in calls
+    assert ("settle", 0.5) in calls
+    assert report.results["leader_left"].torque_off_verified
+    assert report.results["leader_left"].phase == "complete"
 
 
 def test_default_sleep_rejects_position_outside_tolerance():
@@ -341,6 +354,9 @@ def test_default_sleep_rejects_position_outside_tolerance():
         robots={"leader_left": robot},
         health=Health({"leader_left": snapshot("leader_left")}),
         prepare_robot=lambda *_args: None,
+        torque_off_robot=lambda *_args: pytest.fail(
+            "out-of-tolerance pose must retain torque"
+        ),
         read_positions=lambda _robot: next(positions),
         home_positions=[0.1],
         move_guarded=lambda **_kwargs: None,
@@ -352,6 +368,114 @@ def test_default_sleep_rejects_position_outside_tolerance():
     assert result.status is SleepStatus.FAILED
     assert result.max_error_rad == 0.15
     assert not report.safe_to_stop
+
+
+def test_post_torque_drift_fails_closed():
+    robot = robot_with_group(
+        names=("waist",),
+        sleep=(0.2,),
+        lower=(-2.0,),
+        upper=(2.0,),
+    )
+
+    class Scope:
+        def __init__(self):
+            import threading
+
+            self.fault_event = threading.Event()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def raise_if_faulted(self):
+            return None
+
+    class Health(SnapshotHealth):
+        def arm_scope(self, *_args, **_kwargs):
+            return Scope()
+
+        def wait_for_fresh(self, names, **_kwargs):
+            return {name: snapshot(name) for name in names}
+
+    positions = iter([[0.0], [0.1], [0.2], [0.35]])
+    torque_calls = []
+    report = recover_robots_to_sleep(
+        robots={"leader_left": robot},
+        health=Health({"leader_left": snapshot("leader_left")}),
+        prepare_robot=lambda *_args: None,
+        torque_off_robot=lambda name, _robot: torque_calls.append(name),
+        read_positions=lambda _robot: next(positions),
+        home_positions=[0.1],
+        settle_sleep=lambda _seconds: None,
+        move_guarded=lambda **_kwargs: None,
+        plan_duration=lambda *_args, **_kwargs: 4.0,
+        max_error_rad=0.10,
+        settle_error_rad=0.10,
+    )
+
+    result = report.results["leader_left"]
+    assert result.status is SleepStatus.FAILED
+    assert result.phase == "verify_settle"
+    assert result.torque_off_verified
+    assert result.max_error_rad == 0.15
+    assert "post-torque drift" in result.reason
+    assert torque_calls == ["leader_left"]
+    assert not report.safe_to_stop
+
+
+def test_torque_off_failure_is_reported_and_not_verified():
+    robot = robot_with_group(
+        names=("waist",),
+        sleep=(0.2,),
+        lower=(-2.0,),
+        upper=(2.0,),
+    )
+
+    class Scope:
+        def __init__(self):
+            import threading
+
+            self.fault_event = threading.Event()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def raise_if_faulted(self):
+            return None
+
+    class Health(SnapshotHealth):
+        def arm_scope(self, *_args, **_kwargs):
+            return Scope()
+
+        def wait_for_fresh(self, names, **_kwargs):
+            return {name: snapshot(name) for name in names}
+
+    positions = iter([[0.0], [0.1], [0.2]])
+    report = recover_robots_to_sleep(
+        robots={"leader_left": robot},
+        health=Health({"leader_left": snapshot("leader_left")}),
+        prepare_robot=lambda *_args: None,
+        torque_off_robot=lambda *_args: (_ for _ in ()).throw(
+            RuntimeError("torque service failed")
+        ),
+        read_positions=lambda _robot: next(positions),
+        home_positions=[0.1],
+        settle_sleep=lambda _seconds: None,
+        move_guarded=lambda **_kwargs: None,
+        plan_duration=lambda *_args, **_kwargs: 4.0,
+    )
+
+    result = report.results["leader_left"]
+    assert result.status is SleepStatus.FAILED
+    assert result.phase == "torque_off"
+    assert not result.torque_off_verified
+    assert "torque service failed" in result.reason
 
 
 def test_manual_sleep_uses_isolated_recovery_and_fails_closed():

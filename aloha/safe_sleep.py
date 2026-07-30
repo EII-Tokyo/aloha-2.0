@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import math
+import time
 from typing import Callable, Mapping, Sequence
 
 from aloha.safe_motion import move_robots_guarded, plan_motion_duration
@@ -25,6 +26,8 @@ class RobotSleepResult:
     status: SleepStatus
     max_error_rad: float | None
     reason: str
+    phase: str = "unknown"
+    torque_off_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,7 @@ class SafeSleepReport:
     def safe_to_stop(self) -> bool:
         return bool(self.results) and all(
             item.status is SleepStatus.SLEPT_VERIFIED
+            and item.torque_off_verified
             for item in self.results.values()
         )
 
@@ -45,6 +49,7 @@ def recover_robots_to_sleep(
     health,
     sleep_one: Callable[[str, object], RobotSleepResult] | None = None,
     prepare_robot: Callable[[str, object], None] | None = None,
+    torque_off_robot: Callable[[str, object], None] | None = None,
     read_positions: Callable[[object], Sequence[float]] | None = None,
     safe_sleep_positions: Mapping[
         str,
@@ -58,6 +63,9 @@ def recover_robots_to_sleep(
     idle_timeout: float = 0.75,
     gate_timeout: float = 2.0,
     max_error_rad: float = 0.10,
+    settle_seconds: float = 0.5,
+    settle_error_rad: float = 0.10,
+    settle_sleep: Callable[[float], None] = time.sleep,
     stop_requested: Callable[[], bool] = lambda: False,
     move_guarded=move_robots_guarded,
     plan_duration=plan_motion_duration,
@@ -112,6 +120,7 @@ def recover_robots_to_sleep(
                 robot=robot,
                 health=health,
                 prepare_robot=prepare_robot,
+                torque_off_robot=torque_off_robot,
                 read_positions=read_positions,
                 safe_sleep_positions=safe_sleep_positions or {},
                 home_positions=home_positions,
@@ -121,6 +130,10 @@ def recover_robots_to_sleep(
                 moving_timeout=moving_timeout,
                 gate_timeout=gate_timeout,
                 max_error_rad=max_error_rad,
+                idle_timeout=idle_timeout,
+                settle_seconds=settle_seconds,
+                settle_error_rad=settle_error_rad,
+                settle_sleep=settle_sleep,
                 stop_requested=stop_requested,
                 move_guarded=move_guarded,
                 plan_duration=plan_duration,
@@ -157,6 +170,7 @@ def _sleep_one_robot(
     robot,
     health,
     prepare_robot: Callable[[str, object], None],
+    torque_off_robot: Callable[[str, object], None] | None,
     read_positions: Callable[[object], Sequence[float]],
     safe_sleep_positions: Mapping[str, Mapping[str, float]],
     home_positions: Sequence[float],
@@ -166,6 +180,10 @@ def _sleep_one_robot(
     moving_timeout: float,
     gate_timeout: float,
     max_error_rad: float,
+    idle_timeout: float,
+    settle_seconds: float,
+    settle_error_rad: float,
+    settle_sleep: Callable[[float], None],
     stop_requested: Callable[[], bool],
     move_guarded,
     plan_duration,
@@ -236,32 +254,93 @@ def _sleep_one_robot(
             float(value) for value in read_positions(robot)
         )
 
-    if len(final_positions) != len(target_sleep):
-        raise ValueError(
-            f"{robot_name} final and sleep pose lengths do not match"
+        if len(final_positions) != len(target_sleep):
+            raise ValueError(
+                f"{robot_name} final and sleep pose lengths do not match"
+            )
+        max_error = _maximum_joint_error(
+            final_positions,
+            target_sleep,
         )
-    max_error = round(
-        max(
-            abs(actual - expected)
-            for actual, expected in zip(final_positions, target_sleep)
-        ),
-        12,
+        if max_error > max_error_rad:
+            return RobotSleepResult(
+                robot_name=robot_name,
+                status=SleepStatus.FAILED,
+                max_error_rad=max_error,
+                reason=(
+                    f"sleep pose error {max_error:.3f} rad exceeds "
+                    f"{max_error_rad:.3f} rad"
+                ),
+                phase="verify_sleep_pose",
+            )
+
+        if torque_off_robot is None:
+            raise ValueError("torque_off_robot is required")
+        try:
+            torque_off_robot(robot_name, robot)
+        except Exception as exc:
+            return RobotSleepResult(
+                robot_name=robot_name,
+                status=SleepStatus.FAILED,
+                max_error_rad=max_error,
+                reason=f"{type(exc).__name__}: {exc}",
+                phase="torque_off",
+                torque_off_verified=False,
+            )
+
+        settle_sleep(settle_seconds)
+        health.wait_for_fresh(
+            {robot_name},
+            consecutive=3,
+            max_age=idle_timeout,
+            timeout=gate_timeout,
+            stop_requested=stop_requested,
+        )
+        scope.raise_if_faulted()
+        settled_positions = tuple(
+            float(value) for value in read_positions(robot)
+        )
+
+    if len(settled_positions) != len(target_sleep):
+        raise ValueError(
+            f"{robot_name} settled and sleep pose lengths do not match"
+        )
+    settle_error = _maximum_joint_error(
+        settled_positions,
+        target_sleep,
     )
-    if max_error > max_error_rad:
+    if settle_error > settle_error_rad:
         return RobotSleepResult(
             robot_name=robot_name,
             status=SleepStatus.FAILED,
-            max_error_rad=max_error,
+            max_error_rad=settle_error,
             reason=(
-                f"sleep pose error {max_error:.3f} rad exceeds "
-                f"{max_error_rad:.3f} rad"
+                f"post-torque drift {settle_error:.3f} rad exceeds "
+                f"{settle_error_rad:.3f} rad"
             ),
+            phase="verify_settle",
+            torque_off_verified=True,
         )
     return RobotSleepResult(
         robot_name=robot_name,
         status=SleepStatus.SLEPT_VERIFIED,
-        max_error_rad=max_error,
-        reason="sleep pose verified",
+        max_error_rad=settle_error,
+        reason="sleep pose and torque-off settle verified",
+        phase="complete",
+        torque_off_verified=True,
+    )
+
+
+def _maximum_joint_error(
+    actual: Sequence[float],
+    expected: Sequence[float],
+) -> float:
+    return round(
+        max(
+            abs(actual_value - expected_value)
+            for actual_value, expected_value in zip(actual, expected)
+        ),
+        12,
     )
 
 
