@@ -83,7 +83,16 @@ from aloha.robot_health import (
     attach_joint_state_subscriptions,
 )
 from aloha.safe_motion import move_robots_guarded, plan_motion_duration
-from aloha.safe_stop import SafeStopController
+from aloha.safe_sleep import (
+    RobotSleepResult,
+    SafeSleepReport,
+    SleepStatus,
+    recover_robots_to_sleep,
+)
+from aloha.safe_stop import (
+    SafeStopController,
+    publish_safety_state,
+)
 
 from interbotix_common_modules.common_robot.robot import (
     create_interbotix_global_node,
@@ -701,7 +710,10 @@ def _signal_handler(sig, frame):
     """First Ctrl+C requests a safe stop; the second unwinds a blocked main thread."""
     global _CTRL_C_SAVE_DIR
     _CTRL_C_SAVE_DIR = None
-    _SAFE_STOP_CONTROLLER.handle_sigint()
+    if sig == signal.SIGTERM:
+        _SAFE_STOP_CONTROLLER.handle_sigterm()
+    else:
+        _SAFE_STOP_CONTROLLER.handle_sigint()
 
 
 def _handle_b_trigger(source: str) -> TriggerResult:
@@ -1376,6 +1388,7 @@ class RecorderRuntime:
     env: object
     health: RobotHealthMonitor
     health_subscriptions: list[object]
+    dt: float = 0.02
     home_initialized: bool = False
 
 
@@ -1636,6 +1649,10 @@ def create_recorder_runtime(
             },
         )
         health.start()
+        try:
+            publish_safety_state("RUNNING")
+        except Exception as state_error:
+            print(f"[safety-state] RUNNING 发布失败: {state_error}")
     except BaseException:
         if health is not None:
             try:
@@ -1655,6 +1672,7 @@ def create_recorder_runtime(
         env=env,
         health=health,
         health_subscriptions=health_subscriptions,
+        dt=1 / config.get("fps", 50),
     )
 
 
@@ -1678,65 +1696,152 @@ def _expected_joint_state_names(robot) -> set[str]:
     return expected
 
 
+def _prepare_robot_for_safe_sleep(robot_name: str, robot) -> None:
+    if robot_name.startswith("leader_"):
+        _disable_gravity_compensation_bounded(robot)
+    _set_operating_modes_bounded(
+        robot,
+        "group",
+        "arm",
+        "position",
+    )
+    _torque_enable_bounded(
+        robot,
+        "group",
+        "arm",
+        True,
+    )
+
+
+def _recover_runtime_to_sleep(
+    *,
+    runtime: RecorderRuntime,
+) -> SafeSleepReport:
+    return recover_robots_to_sleep(
+        robots=getattr(runtime.env, "robots", {}),
+        health=runtime.health,
+        prepare_robot=_prepare_robot_for_safe_sleep,
+        read_positions=get_arm_joint_positions,
+        dt=runtime.dt,
+        minimum_seconds=_OPENING_HOME_MIN_SECONDS,
+        max_joint_speed=_OPENING_MAX_JOINT_SPEED,
+        moving_timeout=_JOINT_STATE_MOVING_TIMEOUT,
+        idle_timeout=_JOINT_STATE_IDLE_TIMEOUT,
+        stop_requested=lambda: False,
+        logger=print,
+    )
+
+
+def _failed_recovery_report(
+    runtime: RecorderRuntime,
+    error: BaseException,
+) -> SafeSleepReport:
+    return SafeSleepReport(
+        results={
+            robot_name: RobotSleepResult(
+                robot_name=robot_name,
+                status=SleepStatus.FAILED,
+                max_error_rad=None,
+                reason=f"{type(error).__name__}: {error}",
+            )
+            for robot_name in getattr(runtime.env, "robots", {})
+        }
+    )
+
+
+def _hold_unsafe_runtime(
+    *,
+    runtime: RecorderRuntime,
+    report: SafeSleepReport,
+    recover_to_sleep,
+    publish_state,
+    log_interval_seconds: float = 10.0,
+    clock=time.monotonic,
+) -> SafeSleepReport:
+    """Keep ROS alive until the operator explicitly retries a safe recovery."""
+
+    _SAFE_STOP_CONTROLLER.enter_unsafe_hold()
+    last_log = float("-inf")
+    current_report = report
+    while not current_report.safe_to_stop:
+        now = clock()
+        if now - last_log >= log_interval_seconds:
+            unresolved = [
+                name
+                for name, result in current_report.results.items()
+                if result.status.value != "slept_verified"
+            ]
+            print(
+                "[UNSAFE_HOLD] 禁止关闭；未确认 sleep: "
+                f"{', '.join(sorted(unresolved))}. "
+                "反馈恢复后按 s 显式重试。"
+            )
+            last_log = now
+
+        if not _SAFE_STOP_CONTROLLER.wait_for_safety_retry(timeout=1.0):
+            continue
+
+        print("[UNSAFE_HOLD] 收到显式重试，重新检查并逐臂回收。")
+        publish_state("RECOVERY_IN_PROGRESS", report=current_report)
+        try:
+            current_report = recover_to_sleep(runtime=runtime)
+        except Exception as exc:
+            print(f"[UNSAFE_HOLD] 重试出现异常，继续保持运行: {exc}")
+            publish_state("UNSAFE_HOLD", report=current_report)
+            continue
+        if not current_report.safe_to_stop:
+            publish_state("UNSAFE_HOLD", report=current_report)
+
+    _SAFE_STOP_CONTROLLER.leave_unsafe_hold()
+    return current_report
+
+
 def finalize_recorder_runtime(
     runtime: RecorderRuntime,
     *,
     sleep_required: bool,
-) -> None:
-    """停止接收命令后，将进程级机器人运行时安全地清理一次。"""
-    _SAFE_STOP_CONTROLLER.begin_cleanup()
-    all_robots = getattr(runtime.env, "robots", {})
-    try:
-        if sleep_required:
-            try:
-                for name, bot in all_robots.items():
-                    try:
-                        _set_operating_modes_bounded(
-                            bot,
-                            "group",
-                            "arm",
-                            "position",
-                        )
-                        _set_operating_modes_bounded(
-                            bot,
-                            "single",
-                            "gripper",
-                            "position",
-                        )
-                        _torque_on_bounded(bot)
-                    except Exception as exc:
-                        print(
-                            f"[pre-sleep guard] {name} "
-                            f"bounded prepare failed: {exc}"
-                        )
-            except Exception as exc:
-                print(f"[pre-sleep guard] fallback prepare failed: {exc}")
+    recover_to_sleep=None,
+    publish_state=publish_safety_state,
+    unsafe_hold=None,
+) -> SafeSleepReport:
+    """Only release the ROS runtime after every arm has verified sleep."""
 
-            time.sleep(0.2)
-            try:
-                _run_sleep_pose()
-            except Exception as exc:
-                print(f"[sleep] 回到 sleep 位时出现异常：{exc}")
-        else:
-            print("[skip-sleep] 已按键选择跳过 sleep 流程。")
-    finally:
-        _restore_post_session_gripper_idle_modes(all_robots)
-        try:
-            runtime.health.stop()
-        except Exception as exc:
-            print(f"[health] 停止 watchdog 失败: {exc}")
-        try:
-            robot_shutdown()
-        except Exception as exc:
-            error_msg = str(exc)
-            if (
-                "already called" in error_msg
-                or "not valid" in error_msg
-                or "rcl_shutdown" in error_msg
-            ):
-                print("[shutdown] ROS2 上下文已由 sleep.py 关闭，跳过重复关闭（这是正常的）")
-            else:
-                print(f"[shutdown] 关闭时出现异常（已忽略）: {exc}")
+    _SAFE_STOP_CONTROLLER.begin_cleanup()
+    if not sleep_required:
+        print(
+            "[safe-sleep] 安全策略覆盖 skip-sleep：关闭前仍需逐臂确认 "
+            "sleep。"
+        )
+    recover = recover_to_sleep or _recover_runtime_to_sleep
+    hold = unsafe_hold or _hold_unsafe_runtime
+    publish_state("RECOVERY_IN_PROGRESS")
+    try:
+        report = recover(runtime=runtime)
+    except BaseException as exc:
+        print(f"[safe-sleep] 回收协调器异常，进入 UNSAFE_HOLD: {exc}")
+        report = _failed_recovery_report(runtime, exc)
+
+    if not report.safe_to_stop:
+        publish_state("UNSAFE_HOLD", report=report)
+        recovered_report = hold(
+            runtime=runtime,
+            report=report,
+            recover_to_sleep=recover,
+            publish_state=publish_state,
+        )
+        if (
+            recovered_report is None
+            or not recovered_report.safe_to_stop
+        ):
+            return report
+        report = recovered_report
+
+    publish_state("SAFE_TO_STOP", report=report)
+    all_robots = getattr(runtime.env, "robots", {})
+    _restore_post_session_gripper_idle_modes(all_robots)
+    runtime.health.stop()
+    robot_shutdown()
+    return report
 
 
 def capture_one_episode(
@@ -2555,6 +2660,7 @@ def main(args: Dict[str, any]) -> None:
 
     # ★ 注册 Ctrl+C 信号
     signal.signal(signal.SIGINT, _signal_handler)
+    signal.signal(signal.SIGTERM, _signal_handler)
 
     trigger_socket = Path(args.get("trigger_socket", DEFAULT_SOCKET_PATH))
     pedal_context = (

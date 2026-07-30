@@ -7,6 +7,11 @@ import pytest
 
 from aloha.episode_attempt import AttemptDecision
 from aloha.safe_motion import GuardedMotionAborted
+from aloha.safe_sleep import (
+    RobotSleepResult,
+    SafeSleepReport,
+    SleepStatus,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -181,6 +186,149 @@ def test_health_expected_names_come_from_initialized_robot_interfaces():
         "shoulder",
         "left_finger",
     }
+
+
+def sleep_report(*, safe):
+    status = (
+        SleepStatus.SLEPT_VERIFIED
+        if safe
+        else SleepStatus.UNRESPONSIVE
+    )
+    return SafeSleepReport(
+        results={
+            "leader_left": RobotSleepResult(
+                robot_name="leader_left",
+                status=status,
+                max_error_rad=0.01 if safe else None,
+                reason="test",
+            )
+        }
+    )
+
+
+def fake_finalizer_runtime():
+    class Health:
+        def __init__(self):
+            self.stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    return SimpleNamespace(
+        env=SimpleNamespace(robots={"leader_left": object()}),
+        health=Health(),
+        dt=0.02,
+    )
+
+
+def test_finalizer_sleeps_responsive_robots_after_opening_failure(
+    monkeypatch,
+):
+    recorder = load_recorder()
+    runtime = fake_finalizer_runtime()
+    calls = []
+    monkeypatch.setattr(
+        recorder,
+        "_SAFE_STOP_CONTROLLER",
+        SimpleNamespace(
+            begin_cleanup=lambda: calls.append("begin_cleanup"),
+        ),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "_restore_post_session_gripper_idle_modes",
+        lambda _robots: None,
+    )
+    monkeypatch.setattr(
+        recorder,
+        "robot_shutdown",
+        lambda: calls.append("robot_shutdown"),
+    )
+
+    recorder.finalize_recorder_runtime(
+        runtime,
+        sleep_required=True,
+        recover_to_sleep=lambda **_kwargs: (
+            calls.append("recover_to_sleep") or sleep_report(safe=True)
+        ),
+        publish_state=lambda *_args, **_kwargs: None,
+    )
+
+    assert calls[:2] == ["begin_cleanup", "recover_to_sleep"]
+
+
+def test_finalizer_calls_shutdown_only_after_complete_verified_report(
+    monkeypatch,
+):
+    recorder = load_recorder()
+
+    def run(report):
+        runtime = fake_finalizer_runtime()
+        calls = []
+        monkeypatch.setattr(
+            recorder,
+            "_SAFE_STOP_CONTROLLER",
+            SimpleNamespace(begin_cleanup=lambda: None),
+        )
+        monkeypatch.setattr(
+            recorder,
+            "_restore_post_session_gripper_idle_modes",
+            lambda _robots: None,
+        )
+        monkeypatch.setattr(
+            recorder,
+            "robot_shutdown",
+            lambda: calls.append("robot_shutdown"),
+        )
+        recorder.finalize_recorder_runtime(
+            runtime,
+            sleep_required=True,
+            recover_to_sleep=lambda **_kwargs: report,
+            publish_state=lambda *_args, **_kwargs: None,
+            unsafe_hold=lambda **_kwargs: None,
+        )
+        return runtime, calls
+
+    safe_runtime, safe_calls = run(sleep_report(safe=True))
+    unsafe_runtime, unsafe_calls = run(sleep_report(safe=False))
+
+    assert "robot_shutdown" in safe_calls
+    assert safe_runtime.health.stopped
+    assert "robot_shutdown" not in unsafe_calls
+    assert not unsafe_runtime.health.stopped
+
+
+def test_unsafe_report_enters_latched_hold_and_keeps_monitor_alive(
+    monkeypatch,
+):
+    recorder = load_recorder()
+    runtime = fake_finalizer_runtime()
+    states = []
+    hold_reports = []
+    monkeypatch.setattr(
+        recorder,
+        "_SAFE_STOP_CONTROLLER",
+        SimpleNamespace(begin_cleanup=lambda: None),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "robot_shutdown",
+        lambda: pytest.fail("unsafe report must not shut down"),
+    )
+
+    recorder.finalize_recorder_runtime(
+        runtime,
+        sleep_required=True,
+        recover_to_sleep=lambda **_kwargs: sleep_report(safe=False),
+        publish_state=lambda state, report=None: states.append(state),
+        unsafe_hold=lambda **kwargs: hold_reports.append(
+            kwargs["report"]
+        ),
+    )
+
+    assert states[-1] == "UNSAFE_HOLD"
+    assert hold_reports
+    assert not runtime.health.stopped
 
 
 def test_prepare_episode_start_moves_home_once_then_rearms_current_pose():

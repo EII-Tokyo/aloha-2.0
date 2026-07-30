@@ -2,12 +2,17 @@ import subprocess
 import sys
 import textwrap
 import threading
+import json
 from pathlib import Path
 
 import pytest
 
 from aloha.record_trigger import RecordingPhase
-from aloha.safe_stop import SafeStopController, should_defer_s_wakeup
+from aloha.safe_stop import (
+    SafeStopController,
+    publish_safety_state,
+    should_defer_s_wakeup,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,6 +58,75 @@ def test_second_sigint_raises_keyboard_interrupt():
     assert stop_no_save.is_set()
     assert not skip_sleep.is_set()
     assert any("强制退出阻塞" in message for message in logs)
+
+
+def test_sigterm_requests_no_save_and_sleep_like_first_sigint():
+    controller, stop_no_save, stop_and_save, skip_sleep, interrupts, logs = (
+        make_controller()
+    )
+    stop_and_save.set()
+    skip_sleep.set()
+
+    controller.handle_sigterm()
+
+    assert stop_no_save.is_set()
+    assert not stop_and_save.is_set()
+    assert not skip_sleep.is_set()
+    assert interrupts == []
+    assert any("SIGTERM" in message for message in logs)
+
+
+def test_termination_is_blocked_during_unsafe_hold():
+    controller, stop_no_save, _, _, _, logs = make_controller()
+    controller.enter_unsafe_hold()
+
+    controller.handle_sigint()
+    controller.handle_sigterm()
+
+    assert not stop_no_save.is_set()
+    assert sum("UNSAFE_HOLD" in message for message in logs) == 2
+
+
+def test_s_requests_explicit_retry_during_unsafe_hold():
+    controller, *_ = make_controller()
+    controller.enter_unsafe_hold()
+
+    controller.request_from_s()
+
+    assert controller.wait_for_safety_retry(timeout=0.0)
+    assert not controller.wait_for_safety_retry(timeout=0.0)
+
+
+def test_safety_state_is_published_atomically(tmp_path):
+    state_path = tmp_path / "aloha_recorder_safety.json"
+    report = type(
+        "Report",
+        (),
+        {
+            "results": {
+                "leader_left": type(
+                    "Result",
+                    (),
+                    {"status": type("Status", (), {"value": "unresponsive"})()},
+                )()
+            }
+        },
+    )()
+
+    publish_safety_state(
+        "UNSAFE_HOLD",
+        report=report,
+        path=state_path,
+        clock=lambda: 1234.5,
+    )
+
+    payload = json.loads(state_path.read_text(encoding="utf-8"))
+    assert payload == {
+        "state": "UNSAFE_HOLD",
+        "updated_monotonic": 1234.5,
+        "robots": {"leader_left": "unresponsive"},
+    }
+    assert list(tmp_path.iterdir()) == [state_path]
 
 
 def test_s_requests_main_thread_interrupt_without_skipping_sleep():
@@ -185,6 +259,18 @@ def test_s_during_cleanup_does_not_interrupt_sleep():
     assert any("清理阶段" in message for message in logs)
 
 
+def test_sigint_and_sigterm_cannot_interrupt_sleep_recovery():
+    controller, stop_no_save, _, _, _, logs = make_controller()
+    controller.handle_sigint()
+    controller.begin_cleanup()
+
+    controller.handle_sigint()
+    controller.handle_sigterm()
+
+    assert stop_no_save.is_set()
+    assert sum("RECOVERY_IN_PROGRESS" in message for message in logs) == 2
+
+
 def test_cleanup_waits_until_authorized_s_wakeup_is_sent():
     interrupt_entered = threading.Event()
     allow_interrupt_to_finish = threading.Event()
@@ -224,7 +310,8 @@ def test_cleanup_waits_until_authorized_s_wakeup_is_sent():
 def test_recorder_routes_s_and_sigint_through_safe_stop_controller():
     source = RECORDER.read_text(encoding="utf-8")
 
-    assert "from aloha.safe_stop import SafeStopController" in source
+    assert "from aloha.safe_stop import (" in source
+    assert "SafeStopController," in source
     s_handler = source.split("def _handle_s_trigger()", 1)[1].split(
         "def _handle_r_trigger()",
         1,
@@ -322,18 +409,29 @@ def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
     assert "robot_shutdown()" not in capture
 
     begin = finalizer.index("_SAFE_STOP_CONTROLLER.begin_cleanup()")
-    sleep = finalizer.index("_run_sleep_pose()", begin)
+    recovery = finalizer.index("report = recover(runtime=runtime)", begin)
+    unsafe_gate = finalizer.index("if not report.safe_to_stop:", recovery)
+    safe_state = finalizer.index(
+        'publish_state("SAFE_TO_STOP"',
+        unsafe_gate,
+    )
     restore_idle = finalizer.index(
         "_restore_post_session_gripper_idle_modes(",
-        sleep,
+        safe_state,
     )
-    shutdown = finalizer.index("robot_shutdown()", sleep)
-    assert begin < sleep < restore_idle < shutdown
-    assert "finally:" in finalizer[sleep:shutdown]
-    pre_sleep_fallback = finalizer[begin:sleep]
-    assert "robot_set_operating_modes" not in pre_sleep_fallback
-    assert "_set_operating_modes_bounded(" in pre_sleep_fallback
-    assert "_torque_on_bounded(" in pre_sleep_fallback
+    health_stop = finalizer.index("runtime.health.stop()", restore_idle)
+    shutdown = finalizer.index("robot_shutdown()", health_stop)
+    assert (
+        begin
+        < recovery
+        < unsafe_gate
+        < safe_state
+        < restore_idle
+        < health_stop
+        < shutdown
+    )
+    assert 'publish_state("UNSAFE_HOLD"' in finalizer
+    assert "return report" in finalizer[unsafe_gate:safe_state]
 
 
 def test_main_wires_proceed_separately_from_confirmed_overwrite_authority():
@@ -518,7 +616,9 @@ def test_robot_runtime_lifecycle_is_process_scoped():
     assert runtime_factory.count("make_real_env(") == 1
     assert runtime_factory.count("robot_startup(") == 1
     assert "_SAFE_STOP_CONTROLLER.begin_cleanup()" in runtime_finalizer
-    assert "_run_sleep_pose()" in runtime_finalizer
+    assert "report = recover(runtime=runtime)" in runtime_finalizer
+    assert 'publish_state("UNSAFE_HOLD"' in runtime_finalizer
+    assert 'publish_state("SAFE_TO_STOP"' in runtime_finalizer
     assert "robot_shutdown()" in runtime_finalizer
 
     for process_scoped_call in (
@@ -526,7 +626,7 @@ def test_robot_runtime_lifecycle_is_process_scoped():
         "make_real_env(",
         "robot_startup(",
         "_SAFE_STOP_CONTROLLER.begin_cleanup()",
-        "_run_sleep_pose()",
+        "recover(runtime=runtime)",
         "robot_shutdown()",
     ):
         assert process_scoped_call not in capture

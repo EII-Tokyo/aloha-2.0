@@ -2,12 +2,69 @@
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 import signal
+import tempfile
 import threading
+import time
 from typing import Callable
 
 from aloha.record_trigger import RecordingPhase
+
+
+DEFAULT_SAFETY_STATE_PATH = Path("/tmp/aloha_recorder_safety.json")
+
+
+def publish_safety_state(
+    state: str,
+    *,
+    report=None,
+    path: Path | str = DEFAULT_SAFETY_STATE_PATH,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """Atomically publish bounded recorder safety state for host tooling."""
+
+    destination = Path(path)
+    robots = {}
+    if report is not None:
+        robots = {
+            robot_name: result.status.value
+            for robot_name, result in sorted(report.results.items())
+        }
+    payload = {
+        "state": state,
+        "updated_monotonic": clock(),
+        "robots": robots,
+    }
+    file_descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+        dir=destination.parent,
+        text=True,
+    )
+    try:
+        with os.fdopen(
+            file_descriptor,
+            "w",
+            encoding="utf-8",
+        ) as temporary_file:
+            json.dump(
+                payload,
+                temporary_file,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            temporary_file.write("\n")
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_name, destination)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
 
 
 def should_defer_s_wakeup(phase: RecordingPhase) -> bool:
@@ -44,19 +101,39 @@ class SafeStopController:
         self._lock = lock or threading.RLock()
         self._s_interrupt_sent = False
         self._cleanup_started = False
+        self._unsafe_hold = False
+        self._safety_retry = threading.Event()
 
     def handle_sigint(self) -> None:
+        self._handle_termination("Ctrl+C")
+
+    def handle_sigterm(self) -> None:
+        self._handle_termination("SIGTERM")
+
+    def _handle_termination(self, source: str) -> None:
         with self._lock:
+            if self._unsafe_hold:
+                self._logger(
+                    f"\n[{source}] 当前为 UNSAFE_HOLD；仍有机械臂未确认 "
+                    "sleep，拒绝关闭。恢复反馈后按 s 显式重试。"
+                )
+                return
+            if self._cleanup_started:
+                self._logger(
+                    f"\n[{source}] 当前为 RECOVERY_IN_PROGRESS；"
+                    "忽略中断，必须先完成逐臂 sleep 验证。"
+                )
+                return
             if self._stop_no_save.is_set():
                 self._logger(
-                    "\n[Ctrl+C] 第二次中断：强制退出阻塞并进入 sleep 清理..."
+                    f"\n[{source}] 第二次中断：强制退出阻塞并进入 sleep 清理..."
                 )
                 raise KeyboardInterrupt
             self._skip_sleep.clear()
             self._stop_and_save.clear()
             self._stop_no_save.set()
             self._logger(
-                "\n[Ctrl+C] 请求安全停止：不保存数据，随后回到 sleep 位..."
+                f"\n[{source}] 请求安全停止：不保存数据，随后回到 sleep 位..."
             )
 
     def request_from_s(self, *, wake_main: bool = True) -> None:
@@ -67,6 +144,13 @@ class SafeStopController:
         could unwind while its background move thread is active.
         """
         with self._lock:
+            if self._unsafe_hold:
+                self._safety_retry.set()
+                self._logger(
+                    "\n[s] UNSAFE_HOLD 显式重试已请求；仅重新检查并回收"
+                    "已有新鲜反馈的机械臂。"
+                )
+                return
             if self._cleanup_started:
                 self._logger(
                     "\n[s] 已进入机器人清理阶段，忽略请求以免中断 sleep。"
@@ -114,3 +198,20 @@ class SafeStopController:
             self._cleanup_started = True
             if self._stop_no_save.is_set():
                 self._skip_sleep.clear()
+
+    def enter_unsafe_hold(self) -> None:
+        with self._lock:
+            self._cleanup_started = True
+            self._unsafe_hold = True
+            self._safety_retry.clear()
+
+    def leave_unsafe_hold(self) -> None:
+        with self._lock:
+            self._unsafe_hold = False
+            self._safety_retry.clear()
+
+    def wait_for_safety_retry(self, timeout: float) -> bool:
+        requested = self._safety_retry.wait(timeout)
+        if requested:
+            self._safety_retry.clear()
+        return requested
