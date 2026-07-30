@@ -1,17 +1,20 @@
+from pathlib import Path
+
 import pytest
 
-from aloha.safe_sleep_runtime import (
-    build_prepare_robot,
-    initialize_robots_independently,
-    initialize_ros_context,
-    merge_initialization_failures,
-    parse_sleep_args,
-    retry_failed_initializations,
-)
 from aloha.safe_sleep import (
     RobotSleepResult,
     SafeSleepReport,
     SleepStatus,
+)
+from aloha.safe_sleep_runtime import (
+    build_prepare_robot,
+    initialize_robots_independently,
+    initialize_ros_context,
+    install_recovery_signal_handlers,
+    merge_initialization_failures,
+    parse_sleep_args,
+    retry_failed_initializations,
 )
 
 
@@ -126,6 +129,68 @@ def test_existing_ros_context_is_not_reinitialized():
         init=lambda **_kwargs: pytest.fail("context already initialized"),
         no_signal_handlers="NO",
     )
+
+
+def test_recovery_signal_handlers_are_installed_for_all_safe_stop_paths():
+    calls = []
+
+    class Controller:
+        def handle_sigint(self):
+            calls.append("sigint")
+
+        def handle_sigterm(self):
+            calls.append("sigterm")
+
+        def request_from_s(self, *, wake_main):
+            calls.append(("sigusr1", wake_main))
+
+    class Signals:
+        SIGINT = 2
+        SIGTERM = 15
+        SIGUSR1 = 10
+
+        def __init__(self):
+            self.handlers = {}
+
+        def signal(self, number, callback):
+            self.handlers[number] = callback
+
+    signals = Signals()
+    install_recovery_signal_handlers(
+        signal_module=signals,
+        controller=Controller(),
+    )
+
+    signals.handlers[signals.SIGINT](None, None)
+    signals.handlers[signals.SIGTERM](None, None)
+    signals.handlers[signals.SIGUSR1](None, None)
+    assert calls == ["sigint", "sigterm", ("sigusr1", False)]
+
+
+def test_manual_sleep_owns_signals_before_creating_robot_runtime():
+    source = (
+        Path(__file__).resolve().parents[1] / "scripts" / "sleep.py"
+    ).read_text(encoding="utf-8")
+    main = source.split("def main(argv=None)", 1)[1].split(
+        'if __name__ == "__main__":',
+        1,
+    )[0]
+
+    ros_init = main.index("initialize_ros_context(")
+    install_signals = main.index(
+        "install_recovery_signal_handlers("
+    )
+    create_node = main.index("create_interbotix_global_node(")
+    create_robots = main.index("initialize_robots_independently(")
+
+    assert ros_init < install_signals < create_node < create_robots
+    assert "except BaseException as exc:" in main
+    unsafe_branch = main.split("except BaseException as exc:", 1)[1]
+    assert (
+        'publish_safety_state(\n                "UNSAFE_HOLD"'
+        in unsafe_branch
+    )
+    assert "robot_shutdown(node)" not in unsafe_branch
 
 
 def test_one_initialization_failure_does_not_block_later_arms():

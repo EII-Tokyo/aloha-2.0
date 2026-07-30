@@ -87,6 +87,28 @@ def initialize_ros_context(
         init(signal_handler_options=no_signal_handlers)
 
 
+def install_recovery_signal_handlers(
+    *,
+    signal_module,
+    controller,
+) -> None:
+    """Install application-owned recovery handlers before robot creation."""
+
+    signal_module.signal(
+        signal_module.SIGINT,
+        lambda *_: controller.handle_sigint(),
+    )
+    signal_module.signal(
+        signal_module.SIGTERM,
+        lambda *_: controller.handle_sigterm(),
+    )
+    if hasattr(signal_module, "SIGUSR1"):
+        signal_module.signal(
+            signal_module.SIGUSR1,
+            lambda *_: controller.request_from_s(wake_main=False),
+        )
+
+
 def build_prepare_robot(
     *,
     gravity_compensation_active: bool,

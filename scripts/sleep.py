@@ -27,6 +27,7 @@ from aloha.safe_sleep_runtime import (
     build_prepare_robot,
     initialize_robots_independently,
     initialize_ros_context,
+    install_recovery_signal_handlers,
     merge_initialization_failures,
     parse_sleep_args,
     retry_failed_initializations,
@@ -122,6 +123,10 @@ def main(argv=None) -> int:
         source=lease.metadata.source,
     )
     logger = _RecoveryLogger(identity.recovery_id)
+    node = None
+    health = None
+    health_subscriptions = []
+    rclpy = None
     try:
         import rclpy
         from rclpy.signals import SignalHandlerOptions
@@ -131,6 +136,28 @@ def main(argv=None) -> int:
             init=rclpy.init,
             no_signal_handlers=SignalHandlerOptions.NO,
         )
+
+        stop_no_save = threading.Event()
+        stop_and_save = threading.Event()
+        skip_sleep = threading.Event()
+        controller = SafeStopController(
+            stop_no_save,
+            stop_and_save,
+            skip_sleep,
+            logger=logger,
+        )
+        install_recovery_signal_handlers(
+            signal_module=signal,
+            controller=controller,
+        )
+        controller.begin_cleanup()
+        threading.Thread(
+            target=_keyboard_retry_worker,
+            args=(controller,),
+            name="safe-sleep-retry-input",
+            daemon=True,
+        ).start()
+
         node = create_interbotix_global_node("aloha")
         arm_configs = (
             list(config.get("leader_arms", []))
@@ -155,13 +182,15 @@ def main(argv=None) -> int:
         )
         robot_startup(node)
         health = RobotHealthMonitor(watchdog_rate_hz=10.0)
-        health_subscriptions = attach_joint_state_subscriptions(
-            node,
-            health,
-            {
-                name: _expected_joint_state_names(robot)
-                for name, robot in robots.items()
-            },
+        health_subscriptions.extend(
+            attach_joint_state_subscriptions(
+                node,
+                health,
+                {
+                    name: _expected_joint_state_names(robot)
+                    for name, robot in robots.items()
+                },
+            )
         )
         health.start()
 
@@ -172,38 +201,6 @@ def main(argv=None) -> int:
                 recovery=identity,
                 context_ok=rclpy.ok(),
             )
-
-        stop_no_save = threading.Event()
-        stop_and_save = threading.Event()
-        skip_sleep = threading.Event()
-        controller = SafeStopController(
-            stop_no_save,
-            stop_and_save,
-            skip_sleep,
-            logger=logger,
-        )
-        signal.signal(
-            signal.SIGINT,
-            lambda *_: controller.handle_sigint(),
-        )
-        signal.signal(
-            signal.SIGTERM,
-            lambda *_: controller.handle_sigterm(),
-        )
-        if hasattr(signal, "SIGUSR1"):
-            signal.signal(
-                signal.SIGUSR1,
-                lambda *_: controller.request_from_s(
-                    wake_main=False
-                ),
-            )
-        threading.Thread(
-            target=_keyboard_retry_worker,
-            args=(controller,),
-            name="safe-sleep-retry-input",
-            daemon=True,
-        ).start()
-        controller.begin_cleanup()
 
         try:
             health.wait_for_fresh(
@@ -347,6 +344,35 @@ def main(argv=None) -> int:
         del health_subscriptions
         robot_shutdown(node)
         return 0
+    except BaseException as exc:
+        logger(
+            "[UNSAFE_HOLD] 独立回收初始化或执行异常；"
+            "禁止关闭容器且不调用 robot_shutdown: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        try:
+            publish_safety_state(
+                "UNSAFE_HOLD",
+                recovery=identity,
+                context_ok=bool(
+                    rclpy is not None and rclpy.ok()
+                ),
+            )
+        except Exception as publish_exc:
+            logger(
+                "[UNSAFE_HOLD] 安全状态发布失败，主机停止门仍应"
+                "因 owner 退出而拒绝关闭: "
+                f"{type(publish_exc).__name__}: {publish_exc}"
+            )
+        if health is not None:
+            try:
+                health.stop()
+            except Exception as health_exc:
+                logger(
+                    "[UNSAFE_HOLD] 健康监控停止失败: "
+                    f"{type(health_exc).__name__}: {health_exc}"
+                )
+        return 2
     finally:
         logger.close()
         lease.release()
