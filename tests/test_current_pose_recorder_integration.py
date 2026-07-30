@@ -282,6 +282,7 @@ def test_finalizer_sleeps_responsive_robots_after_opening_failure(
         ),
         publish_state=lambda *_args, **_kwargs: None,
         context_ok=lambda: True,
+        owner_grace_sleep=lambda _seconds: None,
     )
 
     assert calls[:2] == ["begin_cleanup", "recover_to_sleep"]
@@ -317,6 +318,7 @@ def test_finalizer_calls_shutdown_only_after_complete_verified_report(
                 publish_state=lambda *_args, **_kwargs: None,
                 unsafe_hold=lambda **_kwargs: None,
                 context_ok=lambda: True,
+                owner_grace_sleep=lambda _seconds: None,
         )
         return runtime, calls
 
@@ -358,6 +360,7 @@ def test_unsafe_report_enters_latched_hold_and_keeps_monitor_alive(
             kwargs["report"]
         ),
         context_ok=lambda: True,
+        owner_grace_sleep=lambda _seconds: None,
     )
 
     assert states[-1] == "UNSAFE_HOLD"

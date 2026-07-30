@@ -207,6 +207,7 @@ _JOINT_STATE_IDLE_TIMEOUT = 0.75
 _HEALTH_WATCHDOG_RATE_HZ = 10.0
 _HEALTH_GATE_TIMEOUT_SECONDS = 2.0
 _HEALTH_REQUIRED_CONSECUTIVE = 3
+_SAFE_STATE_OWNER_GRACE_SECONDS = 2.0
 
 # ★ 开始采集触发方式：
 #   - gripper: 默认。opening_ceremony 中两只 leader 夹爪同时闭合后开始采集。
@@ -1803,6 +1804,8 @@ def finalize_recorder_runtime(
     context_ok=rclpy.ok,
     lease_factory=None,
     external_recovery=None,
+    owner_grace_sleep=time.sleep,
+    owner_grace_seconds: float = _SAFE_STATE_OWNER_GRACE_SECONDS,
 ) -> SafeSleepReport:
     """Only release the ROS runtime after every arm has verified sleep."""
 
@@ -1872,6 +1875,7 @@ def finalize_recorder_runtime(
                 report = recovered_report
 
             publish_owned_state("SAFE_TO_STOP", report=report)
+            owner_grace_sleep(owner_grace_seconds)
             all_robots = getattr(runtime.env, "robots", {})
             _restore_post_session_gripper_idle_modes(all_robots)
             runtime.health.stop()

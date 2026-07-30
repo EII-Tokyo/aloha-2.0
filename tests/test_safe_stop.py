@@ -476,6 +476,24 @@ def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
     assert "return report" in finalizer[unsafe_gate:safe_state]
 
 
+def test_recorder_keeps_safe_state_owner_live_before_shutdown():
+    source = RECORDER.read_text(encoding="utf-8")
+    finalizer = source.split("def finalize_recorder_runtime(", 1)[1].split(
+        "def capture_one_episode(",
+        1,
+    )[0]
+
+    safe_publish = finalizer.index(
+        'publish_owned_state("SAFE_TO_STOP"'
+    )
+    grace = finalizer.index(
+        "owner_grace_sleep(owner_grace_seconds)",
+        safe_publish,
+    )
+    shutdown = finalizer.index("robot_shutdown()", grace)
+    assert safe_publish < grace < shutdown
+
+
 def test_main_wires_proceed_separately_from_confirmed_overwrite_authority():
     source = RECORDER.read_text(encoding="utf-8")
     serializer = SERIALIZER.read_text(encoding="utf-8")
