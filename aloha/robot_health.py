@@ -171,6 +171,9 @@ class RobotHealthMonitor:
         with self._lock:
             for name in names:
                 self._state(name)
+            starting_sequences = {
+                name: self._state(name).sequence for name in names
+            }
 
         deadline = self._clock() + timeout
         while True:
@@ -180,6 +183,10 @@ class RobotHealthMonitor:
             if all(
                 snapshot.valid
                 and snapshot.consecutive_valid >= consecutive
+                and (
+                    snapshot.sequence - starting_sequences[snapshot.robot_name]
+                    >= consecutive
+                )
                 and snapshot.message_age <= max_age
                 for snapshot in snapshots.values()
             ):

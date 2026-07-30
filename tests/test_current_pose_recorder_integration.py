@@ -1,10 +1,12 @@
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
+import threading
 
 import pytest
 
 from aloha.episode_attempt import AttemptDecision
+from aloha.safe_motion import GuardedMotionAborted
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,9 +23,174 @@ def load_recorder():
     return module
 
 
+class FakeHealthScope:
+    def __init__(self):
+        self.fault_event = threading.Event()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def raise_if_faulted(self):
+        if self.fault_event.is_set():
+            raise RuntimeError("faulted")
+
+
+class FakeOpeningHealth:
+    def arm_scope(self, *_args, **_kwargs):
+        return FakeHealthScope()
+
+
+def fake_opening_robot(name, positions=(0.0,) * 6):
+    return SimpleNamespace(
+        core=SimpleNamespace(robot_name=name),
+        arm=SimpleNamespace(
+            get_joint_positions=lambda: list(positions),
+        ),
+    )
+
+
+def test_opening_requires_fresh_samples_before_mode_torque_and_motion(
+    monkeypatch,
+):
+    recorder = load_recorder()
+    calls = []
+    leader = fake_opening_robot("leader_left")
+    follower = fake_opening_robot("follower_left")
+
+    monkeypatch.setattr(
+        recorder,
+        "_wait_for_health_gate",
+        lambda *_args, phase, **_kwargs: calls.append(f"fresh:{phase}"),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "_configure_opening_pair_modes",
+        lambda *_args, **_kwargs: calls.append("set_mode"),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "_torque_on_opening_pair",
+        lambda *_args, **_kwargs: calls.append("torque_on"),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "move_robots_guarded",
+        lambda **_kwargs: calls.append("guarded_home"),
+    )
+    monkeypatch.setattr(recorder, "move_grippers", lambda *_args, **_kwargs: None)
+
+    recorder._prepare_opening_pair(
+        suffix="left",
+        leader_bot=leader,
+        follower_bot=follower,
+        health=FakeOpeningHealth(),
+        dt=0.02,
+        start_arm_qpos=[0.0] * 6,
+        leader_gripper_qpos=0.1,
+        follower_gripper_qpos=0.2,
+        continuous_roll_joints=True,
+        opening_home_min_seconds=4.0,
+        opening_max_joint_speed=0.4,
+        joint_state_idle_timeout=0.75,
+        joint_state_moving_timeout=0.30,
+        stop_requested=lambda: False,
+    )
+
+    assert calls == [
+        "fresh:pre_mode:left",
+        "set_mode",
+        "fresh:post_mode:left",
+        "torque_on",
+        "fresh:post_torque:left",
+        "guarded_home",
+    ]
+
+
+def test_opening_fault_propagates_before_a_second_pair_can_start(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+
+    def prepare_pair(*, suffix, **_kwargs):
+        calls.append(suffix)
+        if suffix == "left":
+            raise GuardedMotionAborted("injected left fault")
+
+    monkeypatch.setattr(recorder, "_prepare_opening_pair", prepare_pair)
+
+    with pytest.raises(GuardedMotionAborted):
+        recorder._prepare_opening_pairs(
+            pairs=[
+                (
+                    "left",
+                    fake_opening_robot("leader_left"),
+                    fake_opening_robot("follower_left"),
+                ),
+                (
+                    "right",
+                    fake_opening_robot("leader_right"),
+                    fake_opening_robot("follower_right"),
+                ),
+            ],
+            health=FakeOpeningHealth(),
+            dt=0.02,
+            selected_start_pose={
+                "left_arm": [0.0] * 6,
+                "right_arm": [0.0] * 6,
+                "left_gripper": 0.5,
+                "right_gripper": 0.5,
+            },
+            continuous_roll_joints=True,
+            opening_home_min_seconds=4.0,
+            opening_max_joint_speed=0.4,
+            joint_state_idle_timeout=0.75,
+            joint_state_moving_timeout=0.30,
+            stop_requested=lambda: False,
+        )
+
+    assert calls == ["left"]
+
+
+def test_opening_defaults_preserve_official_floor_and_speed_limit():
+    recorder = load_recorder()
+
+    assert recorder._OPENING_HOME_MIN_SECONDS == 4.0
+    assert recorder._OPENING_MAX_JOINT_SPEED == 0.4
+
+
+def test_health_expected_names_come_from_initialized_robot_interfaces():
+    recorder = load_recorder()
+    robot = SimpleNamespace(
+        core=SimpleNamespace(robot_name="leader_left"),
+        arm=SimpleNamespace(
+            group_info=SimpleNamespace(
+                joint_names=["waist", "shoulder"],
+            )
+        ),
+        gripper=SimpleNamespace(
+            gripper_info=SimpleNamespace(
+                joint_names=["left_finger"],
+            )
+        ),
+    )
+
+    assert recorder._expected_joint_state_names(robot) == {
+        "waist",
+        "shoulder",
+        "left_finger",
+    }
+
+
 def test_prepare_episode_start_moves_home_once_then_rearms_current_pose():
     recorder = load_recorder()
-    runtime = recorder.RecorderRuntime(node=object(), env=object())
+    runtime = recorder.RecorderRuntime(
+        node=object(),
+        env=object(),
+        health=object(),
+        health_subscriptions=[],
+    )
     calls = []
 
     assert recorder.prepare_episode_start(
@@ -58,6 +225,8 @@ def test_compatibility_flag_returns_home_between_saved_episodes():
     runtime = recorder.RecorderRuntime(
         node=object(),
         env=object(),
+        health=object(),
+        health_subscriptions=[],
         home_initialized=True,
     )
     calls = []
@@ -320,3 +489,21 @@ def test_recorder_wires_leader_hold_policy_option():
     assert 'choices=("strict", "best-effort", "off")' in source
     assert 'args.get("leader_hold_policy", "best-effort")' in source
     assert "leader_hold_policy=leader_hold_policy" in source
+
+
+def test_recorder_wires_positive_health_and_opening_motion_options():
+    source = RECORDER.read_text(encoding="utf-8")
+
+    for option in (
+        "--opening-home-min-seconds",
+        "--opening-max-joint-speed",
+        "--joint-state-moving-timeout",
+        "--joint-state-idle-timeout",
+        "--health-watchdog-rate-hz",
+    ):
+        assert f'"{option}"' in source
+    assert "opening_home_min_seconds must be at least 4.0" in source
+    assert "opening_max_joint_speed must be positive" in source
+    assert "joint_state_moving_timeout must be positive" in source
+    assert "joint_state_idle_timeout must be positive" in source
+    assert "health_watchdog_rate_hz must be positive" in source

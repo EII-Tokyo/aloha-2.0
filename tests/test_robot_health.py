@@ -155,6 +155,36 @@ def test_wait_for_fresh_honors_stop_request():
         )
 
 
+def test_wait_for_fresh_requires_new_samples_after_gate_entry():
+    clock = FakeClock()
+    monitor = None
+
+    def deliver_next_sample(_seconds):
+        clock.advance(0.01)
+        monitor.accept("leader_left", joint_state(0.1, 0.2, 0.3))
+
+    monitor = RobotHealthMonitor(
+        clock=clock,
+        sleeper=deliver_next_sample,
+    )
+    monitor.register_robot(
+        "leader_left",
+        {"waist", "shoulder", "gripper"},
+    )
+    for _ in range(5):
+        monitor.accept("leader_left", joint_state(0.1, 0.2, 0.3))
+
+    snapshots = monitor.wait_for_fresh(
+        {"leader_left"},
+        consecutive=3,
+        max_age=0.30,
+        timeout=1.0,
+        stop_requested=lambda: False,
+    )
+
+    assert snapshots["leader_left"].sequence == 8
+
+
 def test_duplicate_registration_is_rejected():
     _, monitor = make_monitor()
 

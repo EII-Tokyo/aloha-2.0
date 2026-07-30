@@ -78,6 +78,11 @@ from aloha.record_trigger import (
     TriggerResult,
 )
 from aloha.remote_trigger import DEFAULT_SOCKET_PATH, TriggerSocketServer
+from aloha.robot_health import (
+    RobotHealthMonitor,
+    attach_joint_state_subscriptions,
+)
+from aloha.safe_motion import move_robots_guarded, plan_motion_duration
 from aloha.safe_stop import SafeStopController
 
 from interbotix_common_modules.common_robot.robot import (
@@ -181,6 +186,13 @@ _RETURN_HOME_BETWEEN_EPISODES = False
 _VIDEO_ENCODER_BACKEND = "auto"
 _REARM_MAX_JOINT_ERROR_RAD = 0.1
 _REARM_DEBOUNCE_SAMPLES = 3
+_OPENING_HOME_MIN_SECONDS = 4.0
+_OPENING_MAX_JOINT_SPEED = 0.4
+_JOINT_STATE_MOVING_TIMEOUT = 0.30
+_JOINT_STATE_IDLE_TIMEOUT = 0.75
+_HEALTH_WATCHDOG_RATE_HZ = 10.0
+_HEALTH_GATE_TIMEOUT_SECONDS = 2.0
+_HEALTH_REQUIRED_CONSECUTIVE = 3
 
 # ★ 开始采集触发方式：
 #   - gripper: 默认。opening_ceremony 中两只 leader 夹爪同时闭合后开始采集。
@@ -1007,12 +1019,256 @@ def _return_to_start_position(
     return return_to_start_timesteps, return_to_start_actions
 
 
+def _wait_for_health_gate(
+    health: RobotHealthMonitor,
+    robot_names,
+    *,
+    phase: str,
+    max_age: float,
+    stop_requested,
+) -> None:
+    snapshots = health.wait_for_fresh(
+        robot_names,
+        consecutive=_HEALTH_REQUIRED_CONSECUTIVE,
+        max_age=max_age,
+        timeout=_HEALTH_GATE_TIMEOUT_SECONDS,
+        stop_requested=stop_requested,
+    )
+    for robot_name in sorted(snapshots):
+        snapshot = snapshots[robot_name]
+        print(
+            f"[health] {robot_name} phase={phase} "
+            f"age={snapshot.message_age:.3f} "
+            f"sequence={snapshot.sequence} PASS"
+        )
+
+
+def _configure_opening_pair_modes(
+    *,
+    suffix: str,
+    leader_bot,
+    follower_bot,
+    continuous_roll_joints: bool,
+) -> None:
+    follower_name = f"follower_{suffix}"
+    current_limits = dict(FOLLOWER_GRIPPER_CURRENT_LIMITS)
+    current_limits.update(_FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES)
+
+    _torque_enable_bounded(follower_bot, "single", "gripper", False)
+    follower_bot.core.robot_reboot_motors("single", "gripper", True)
+    current_limit = current_limits.get(follower_name)
+    if current_limit is not None:
+        follower_bot.core.robot_set_motor_registers(
+            "single",
+            "gripper",
+            "Current_Limit",
+            current_limit,
+        )
+        follower_bot.core.robot_set_motor_registers(
+            "single",
+            "gripper",
+            "Shutdown",
+            FOLLOWER_GRIPPER_SHUTDOWN,
+        )
+        print(
+            f"[opening_ceremony] {follower_name} "
+            f"gripper Current_Limit={current_limit}"
+        )
+
+    _set_follower_arm_mode_bounded(
+        follower_bot,
+        continuous_roll_joints=continuous_roll_joints,
+    )
+    _configure_follower_gripper_mode_bounded(
+        follower_name,
+        follower_bot,
+    )
+    _set_operating_modes_bounded(
+        leader_bot,
+        "group",
+        "arm",
+        "position",
+    )
+    _set_operating_modes_bounded(
+        leader_bot,
+        "single",
+        "gripper",
+        "position",
+    )
+
+
+def _torque_on_opening_pair(leader_bot, follower_bot) -> None:
+    _torque_on_bounded(follower_bot)
+    _torque_on_bounded(leader_bot)
+
+
+def _prepare_opening_pair(
+    *,
+    suffix: str,
+    leader_bot,
+    follower_bot,
+    health: RobotHealthMonitor,
+    dt: float,
+    start_arm_qpos,
+    leader_gripper_qpos: float,
+    follower_gripper_qpos: float,
+    continuous_roll_joints: bool,
+    opening_home_min_seconds: float,
+    opening_max_joint_speed: float,
+    joint_state_idle_timeout: float,
+    joint_state_moving_timeout: float,
+    stop_requested,
+) -> None:
+    pair_names = {f"leader_{suffix}", f"follower_{suffix}"}
+    _wait_for_health_gate(
+        health,
+        pair_names,
+        phase=f"pre_mode:{suffix}",
+        max_age=joint_state_idle_timeout,
+        stop_requested=stop_requested,
+    )
+    _configure_opening_pair_modes(
+        suffix=suffix,
+        leader_bot=leader_bot,
+        follower_bot=follower_bot,
+        continuous_roll_joints=continuous_roll_joints,
+    )
+    _wait_for_health_gate(
+        health,
+        pair_names,
+        phase=f"post_mode:{suffix}",
+        max_age=joint_state_idle_timeout,
+        stop_requested=stop_requested,
+    )
+    _torque_on_opening_pair(leader_bot, follower_bot)
+    _wait_for_health_gate(
+        health,
+        pair_names,
+        phase=f"post_torque:{suffix}",
+        max_age=joint_state_moving_timeout,
+        stop_requested=stop_requested,
+    )
+
+    current_by_name = {
+        f"leader_{suffix}": get_arm_joint_positions(leader_bot),
+        f"follower_{suffix}": get_arm_joint_positions(follower_bot),
+    }
+    duration = max(
+        plan_motion_duration(
+            current,
+            start_arm_qpos,
+            minimum_seconds=opening_home_min_seconds,
+            max_joint_speed=opening_max_joint_speed,
+        )
+        for current in current_by_name.values()
+    )
+    max_delta = max(
+        abs(float(target) - float(current))
+        for current_positions in current_by_name.values()
+        for current, target in zip(current_positions, start_arm_qpos)
+    )
+    print(
+        f"[opening] {suffix} max_delta={max_delta:.3f} "
+        f"planned_duration={duration:.3f}"
+    )
+
+    with health.arm_scope(
+        pair_names,
+        phase=f"opening_home:{suffix}",
+        max_age=joint_state_moving_timeout,
+        latch_global=True,
+    ) as scope:
+        move_robots_guarded(
+            robots={
+                f"leader_{suffix}": leader_bot,
+                f"follower_{suffix}": follower_bot,
+            },
+            targets={
+                f"leader_{suffix}": start_arm_qpos,
+                f"follower_{suffix}": start_arm_qpos,
+            },
+            dt=dt,
+            duration=duration,
+            fault_event=scope.fault_event,
+            health_check=scope.raise_if_faulted,
+            sleep=time.sleep,
+        )
+
+    move_grippers(
+        [leader_bot, follower_bot],
+        [leader_gripper_qpos, follower_gripper_qpos],
+        moving_time=0.5,
+        dt=dt,
+    )
+
+
+def _prepare_opening_pairs(
+    *,
+    pairs,
+    health: RobotHealthMonitor,
+    dt: float,
+    selected_start_pose,
+    continuous_roll_joints: bool,
+    opening_home_min_seconds: float,
+    opening_max_joint_speed: float,
+    joint_state_idle_timeout: float,
+    joint_state_moving_timeout: float,
+    stop_requested,
+) -> None:
+    for suffix, leader_bot, follower_bot in pairs:
+        if suffix not in {"left", "right"}:
+            raise ValueError(
+                f"Unsupported leader-follower suffix '{suffix}'. "
+                "Expected 'left' or 'right'."
+            )
+        start_arm_qpos = selected_start_pose[f"{suffix}_arm"][:6]
+        start_gripper_normalized = float(
+            selected_start_pose[f"{suffix}_gripper"]
+        )
+        leader_gripper_qpos = (
+            LEADER_GRIPPER_JOINT_CLOSE
+            + start_gripper_normalized
+            * (LEADER_GRIPPER_JOINT_OPEN - LEADER_GRIPPER_JOINT_CLOSE)
+        )
+        follower_gripper_qpos = _sampled_qpos_gripper_to_follower_joint(
+            start_gripper_normalized
+        )
+        _prepare_opening_pair(
+            suffix=suffix,
+            leader_bot=leader_bot,
+            follower_bot=follower_bot,
+            health=health,
+            dt=dt,
+            start_arm_qpos=start_arm_qpos,
+            leader_gripper_qpos=leader_gripper_qpos,
+            follower_gripper_qpos=follower_gripper_qpos,
+            continuous_roll_joints=continuous_roll_joints,
+            opening_home_min_seconds=opening_home_min_seconds,
+            opening_max_joint_speed=opening_max_joint_speed,
+            joint_state_idle_timeout=joint_state_idle_timeout,
+            joint_state_moving_timeout=joint_state_moving_timeout,
+            stop_requested=stop_requested,
+        )
+        print(
+            f"[opening_ceremony] {suffix} 随机初始夹爪 "
+            f"normalized={start_gripper_normalized:.3f}, "
+            f"leader={leader_gripper_qpos:.5f}, "
+            f"follower={follower_gripper_qpos:.5f}"
+        )
+
+
 def opening_ceremony(
     robots: Dict[str, InterbotixManipulatorXS],
     gravity_compensation: bool,
     dt: float,
+    health: RobotHealthMonitor,
     start_arm_pose: Dict[str, object] = None,
     continuous_roll_joints: bool = False,
+    opening_home_min_seconds: float = _OPENING_HOME_MIN_SECONDS,
+    opening_max_joint_speed: float = _OPENING_MAX_JOINT_SPEED,
+    joint_state_idle_timeout: float = _JOINT_STATE_IDLE_TIMEOUT,
+    joint_state_moving_timeout: float = _JOINT_STATE_MOVING_TIMEOUT,
+    stop_requested=lambda: False,
 ) -> None:
     """Move all leader-follower pairs of robots to a starting pose for demonstration."""
     leader_bots = {name: bot for name, bot in robots.items() if "leader" in name}
@@ -1040,97 +1296,48 @@ def opening_ceremony(
     if not pairs:
         raise ValueError("No valid leader-follower pairs found in the robot dictionary.")
 
-    current_limits = dict(FOLLOWER_GRIPPER_CURRENT_LIMITS)
-    current_limits.update(_FOLLOWER_GRIPPER_CURRENT_LIMIT_OVERRIDES)
-    for follower_name, current_limit in current_limits.items():
-        if follower_name in follower_bots:
-            try:
-                follower_bots[follower_name].core.robot_torque_enable("single", "gripper", False)
-
-                follower_bots[follower_name].core.robot_set_motor_registers('single', 'gripper', 'Current_Limit', current_limit)
-                follower_bots[follower_name].core.robot_set_motor_registers('single', 'gripper', 'Shutdown', FOLLOWER_GRIPPER_SHUTDOWN)
-                print(f"[opening_ceremony] {follower_name} gripper Current_Limit={current_limit}")
-            except Exception as e:
-                print(f"[opening_ceremony] 设置 {follower_name} gripper 电流限额失败: {e}")
-
+    pair_order = {"left": 0, "right": 1}
+    pairs.sort(key=lambda item: pair_order.get(item[0], 99))
     print(f"[opening_ceremony] 找到 {len(pairs)} 对 leader-follower")
     for i, (suffix, leader_bot, follower_bot) in enumerate(pairs):
         print(f"  Pair {i+1} ({suffix}): {leader_bot.core.robot_name} -> {follower_bot.core.robot_name}")
 
-    for suffix, leader_bot, follower_bot in pairs:
-
-        # follower 工作模式
-        follower_bot.core.robot_reboot_motors("single", "gripper", True)
-        set_follower_arm_operating_mode(
-            follower_bot,
+    selected_start_pose = start_arm_pose or {
+        "left_arm": DEFAULT_START_ARM_POSE["left_arm"][:],
+        "right_arm": DEFAULT_START_ARM_POSE["right_arm"][:],
+        "left_gripper": LEADER_GRIPPER_JOINT_MID,
+        "right_gripper": LEADER_GRIPPER_JOINT_MID,
+    }
+    try:
+        _prepare_opening_pairs(
+            pairs=pairs,
+            health=health,
+            dt=dt,
+            selected_start_pose=selected_start_pose,
             continuous_roll_joints=continuous_roll_joints,
+            opening_home_min_seconds=opening_home_min_seconds,
+            opening_max_joint_speed=opening_max_joint_speed,
+            joint_state_idle_timeout=joint_state_idle_timeout,
+            joint_state_moving_timeout=joint_state_moving_timeout,
+            stop_requested=stop_requested,
         )
-        if suffix == "left":
-            _configure_follower_gripper_mode_bounded(
-                "follower_left",
-                follower_bot,
+    except Exception:
+        fault = health.first_fault
+        if fault is not None:
+            print(
+                f"[fault] {fault.robot_name} phase={fault.phase} "
+                f"reason={fault.reason} age={fault.message_age:.3f}"
             )
-        else:
-            follower_bot.core.robot_set_operating_modes(
-                "single",
-                "gripper",
-                "current_based_position",
-            )
-        # follower_bot.core.robot_set_motor_registers('single', 'gripper', 'Position_P_Gain', 800)
-        # follower_bot.core.robot_set_motor_registers('single', 'gripper', 'Position_I_Gain', 5000)
-
-
-        # leader 工作模式
-        leader_bot.core.robot_set_operating_modes("group", "arm", "position")
-        leader_bot.core.robot_set_operating_modes("single", "gripper", "position")
-
-        # 上扭矩
-        torque_on(follower_bot)
-        torque_on(leader_bot)
-
-        # 起始位
-        selected_start_pose = start_arm_pose or {
-            "left_arm": DEFAULT_START_ARM_POSE["left_arm"][:],
-            "right_arm": DEFAULT_START_ARM_POSE["right_arm"][:],
-            "left_gripper": LEADER_GRIPPER_JOINT_MID,
-            "right_gripper": LEADER_GRIPPER_JOINT_MID,
-        }
-        if suffix not in {"left", "right"}:
-            raise ValueError(f"Unsupported leader-follower suffix '{suffix}'. Expected 'left' or 'right'.")
-        arm_key = f"{suffix}_arm"
-        follower_gripper_key = f"{suffix}_gripper"
-        start_arm_qpos = selected_start_pose[arm_key][:6]
-        start_gripper_normalized = float(selected_start_pose[follower_gripper_key])
-        leader_gripper_qpos = (
-            LEADER_GRIPPER_JOINT_CLOSE
-            + start_gripper_normalized * (LEADER_GRIPPER_JOINT_OPEN - LEADER_GRIPPER_JOINT_CLOSE)
-        )
-        follower_gripper_qpos = _sampled_qpos_gripper_to_follower_joint(
-            start_gripper_normalized
-        )
-
-        # 两个臂同时搬到起始位
-        move_arms(
-            bot_list=[leader_bot, follower_bot],
-            target_pose_list=[start_arm_qpos] * 2,
-            moving_time=1.0,
-            dt=dt,
-        )
-
-        print(
-            f"[opening_ceremony] {suffix} 随机初始夹爪 normalized={start_gripper_normalized:.3f}, "
-            f"leader={leader_gripper_qpos:.5f}, follower={follower_gripper_qpos:.5f}"
-        )
-        move_grippers(
-            [leader_bot, follower_bot],
-            [leader_gripper_qpos, follower_gripper_qpos],
-            moving_time=0.5,
-            dt=dt,
-        )
+        raise
 
     # 让 leader 的夹爪解除扭矩（演示阶段）
     for leader_bot in leader_bots.values():
-        leader_bot.core.robot_torque_enable("single", "gripper", False)
+        _torque_enable_bounded(
+            leader_bot,
+            "single",
+            "gripper",
+            False,
+        )
 
     if _START_RECORDING_TRIGGER == "gripper":
         print("Close both leader grippers to enable following and start recording")
@@ -1167,6 +1374,8 @@ def opening_ceremony(
 class RecorderRuntime:
     node: object
     env: object
+    health: RobotHealthMonitor
+    health_subscriptions: list[object]
     home_initialized: bool = False
 
 
@@ -1327,6 +1536,10 @@ def prepare_episode_start(
     start_arm_pose: Dict[str, object],
     continuous_roll_joints: bool,
     return_home_between_episodes: bool,
+    opening_home_min_seconds: float = _OPENING_HOME_MIN_SECONDS,
+    opening_max_joint_speed: float = _OPENING_MAX_JOINT_SPEED,
+    joint_state_idle_timeout: float = _JOINT_STATE_IDLE_TIMEOUT,
+    joint_state_moving_timeout: float = _JOINT_STATE_MOVING_TIMEOUT,
     opening=opening_ceremony,
     rearm=rearm_current_pose,
 ) -> bool:
@@ -1336,8 +1549,17 @@ def prepare_episode_start(
             robots=robots,
             gravity_compensation=gravity_compensation,
             dt=dt,
+            health=runtime.health,
             start_arm_pose=start_arm_pose,
             continuous_roll_joints=continuous_roll_joints,
+            opening_home_min_seconds=opening_home_min_seconds,
+            opening_max_joint_speed=opening_max_joint_speed,
+            joint_state_idle_timeout=joint_state_idle_timeout,
+            joint_state_moving_timeout=joint_state_moving_timeout,
+            stop_requested=lambda: (
+                STOP_NO_SAVE_EVENT.is_set()
+                or STOP_AND_SAVE_EVENT.is_set()
+            ),
         )
         runtime.home_initialized = True
         return not (
@@ -1387,9 +1609,11 @@ def create_recorder_runtime(
     config: Dict,
     torque_base: bool,
     continuous_roll_joints: bool,
+    health_watchdog_rate_hz: float = _HEALTH_WATCHDOG_RATE_HZ,
 ) -> RecorderRuntime:
     """创建进程级 ROS/机器人运行时；失败时回滚已启动的全局资源。"""
     node = create_interbotix_global_node("aloha")
+    health = None
     try:
         env = make_real_env(
             node=node,
@@ -1400,13 +1624,58 @@ def create_recorder_runtime(
             continuous_roll_joints=continuous_roll_joints,
         )
         robot_startup(node)
+        health = RobotHealthMonitor(
+            watchdog_rate_hz=health_watchdog_rate_hz,
+        )
+        health_subscriptions = attach_joint_state_subscriptions(
+            node,
+            health,
+            {
+                robot_name: _expected_joint_state_names(robot)
+                for robot_name, robot in env.robots.items()
+            },
+        )
+        health.start()
     except BaseException:
+        if health is not None:
+            try:
+                health.stop()
+            except BaseException as health_stop_error:
+                print(
+                    "[startup-rollback] 健康监控停止失败: "
+                    f"{health_stop_error}"
+                )
         try:
             robot_shutdown()
         except BaseException as shutdown_error:
             print(f"[startup-rollback] 关闭未完成运行时失败: {shutdown_error}")
         raise
-    return RecorderRuntime(node=node, env=env)
+    return RecorderRuntime(
+        node=node,
+        env=env,
+        health=health,
+        health_subscriptions=health_subscriptions,
+    )
+
+
+def _expected_joint_state_names(robot) -> set[str]:
+    """Read expected ROS joint names from already initialized interfaces."""
+    arm_names = getattr(
+        getattr(robot.arm, "group_info", None),
+        "joint_names",
+        (),
+    )
+    gripper_names = getattr(
+        getattr(robot.gripper, "gripper_info", None),
+        "joint_names",
+        (),
+    )
+    expected = set(arm_names) | set(gripper_names)
+    if not expected:
+        raise ValueError(
+            f"{robot.core.robot_name} exposes no expected joint-state names"
+        )
+    return expected
 
 
 def finalize_recorder_runtime(
@@ -1453,6 +1722,10 @@ def finalize_recorder_runtime(
     finally:
         _restore_post_session_gripper_idle_modes(all_robots)
         try:
+            runtime.health.stop()
+        except Exception as exc:
+            print(f"[health] 停止 watchdog 失败: {exc}")
+        try:
             robot_shutdown()
         except Exception as exc:
             error_msg = str(exc)
@@ -1484,6 +1757,10 @@ def capture_one_episode(
     leader_hold_policy: str = "best-effort",
     rearm_max_joint_error_rad: float = _REARM_MAX_JOINT_ERROR_RAD,
     rearm_debounce_samples: int = _REARM_DEBOUNCE_SAMPLES,
+    opening_home_min_seconds: float = _OPENING_HOME_MIN_SECONDS,
+    opening_max_joint_speed: float = _OPENING_MAX_JOINT_SPEED,
+    joint_state_idle_timeout: float = _JOINT_STATE_IDLE_TIMEOUT,
+    joint_state_moving_timeout: float = _JOINT_STATE_MOVING_TIMEOUT,
 ) -> SessionOutcome:
     """使用进程级运行时采集、验证并原子完成一条 episode。"""
     IS_MOBILE = config.get("base", False)
@@ -1567,6 +1844,10 @@ def capture_one_episode(
             start_arm_pose=episode_start_arm_pose,
             continuous_roll_joints=continuous_roll_joints,
             return_home_between_episodes=return_home_between_episodes,
+            opening_home_min_seconds=opening_home_min_seconds,
+            opening_max_joint_speed=opening_max_joint_speed,
+            joint_state_idle_timeout=joint_state_idle_timeout,
+            joint_state_moving_timeout=joint_state_moving_timeout,
             rearm=lambda **kwargs: rearm_current_pose(
                 **kwargs,
                 max_joint_error_rad=rearm_max_joint_error_rad,
@@ -2110,6 +2391,63 @@ def main(args: Dict[str, any]) -> None:
         raise ValueError(
             "pedal_debounce_seconds must be non-negative"
         )
+    opening_home_min_seconds = float(
+        args.get(
+            "opening_home_min_seconds",
+            _OPENING_HOME_MIN_SECONDS,
+        )
+    )
+    opening_max_joint_speed = float(
+        args.get(
+            "opening_max_joint_speed",
+            _OPENING_MAX_JOINT_SPEED,
+        )
+    )
+    joint_state_moving_timeout = float(
+        args.get(
+            "joint_state_moving_timeout",
+            _JOINT_STATE_MOVING_TIMEOUT,
+        )
+    )
+    joint_state_idle_timeout = float(
+        args.get(
+            "joint_state_idle_timeout",
+            _JOINT_STATE_IDLE_TIMEOUT,
+        )
+    )
+    health_watchdog_rate_hz = float(
+        args.get(
+            "health_watchdog_rate_hz",
+            _HEALTH_WATCHDOG_RATE_HZ,
+        )
+    )
+    if (
+        not np.isfinite(opening_home_min_seconds)
+        or opening_home_min_seconds < 4.0
+    ):
+        raise ValueError(
+            "opening_home_min_seconds must be at least 4.0"
+        )
+    if (
+        not np.isfinite(opening_max_joint_speed)
+        or opening_max_joint_speed <= 0
+    ):
+        raise ValueError("opening_max_joint_speed must be positive")
+    if (
+        not np.isfinite(joint_state_moving_timeout)
+        or joint_state_moving_timeout <= 0
+    ):
+        raise ValueError("joint_state_moving_timeout must be positive")
+    if (
+        not np.isfinite(joint_state_idle_timeout)
+        or joint_state_idle_timeout <= 0
+    ):
+        raise ValueError("joint_state_idle_timeout must be positive")
+    if (
+        not np.isfinite(health_watchdog_rate_hz)
+        or health_watchdog_rate_hz <= 0
+    ):
+        raise ValueError("health_watchdog_rate_hz must be positive")
     _REARM_MAX_JOINT_ERROR_RAD = float(
         args.get("rearm_max_joint_error_rad", 0.1)
     )
@@ -2201,6 +2539,11 @@ def main(args: Dict[str, any]) -> None:
     print(f"  - video_encoder={_VIDEO_ENCODER_BACKEND}")
     print(f"  - leader_hold_policy={leader_hold_policy}")
     print(f"  - pedal_debounce_seconds={pedal_debounce_seconds}")
+    print(f"  - opening_home_min_seconds={opening_home_min_seconds}")
+    print(f"  - opening_max_joint_speed={opening_max_joint_speed}")
+    print(f"  - joint_state_moving_timeout={joint_state_moving_timeout}")
+    print(f"  - joint_state_idle_timeout={joint_state_idle_timeout}")
+    print(f"  - health_watchdog_rate_hz={health_watchdog_rate_hz}")
     print(f"  - rearm_max_joint_error_rad={_REARM_MAX_JOINT_ERROR_RAD}")
     print(f"  - rearm_debounce_samples={_REARM_DEBOUNCE_SAMPLES}")
     print(f"  - continuous_roll_joints={continuous_roll_joints}")
@@ -2235,6 +2578,7 @@ def main(args: Dict[str, any]) -> None:
                     config=config,
                     torque_base=torque_base,
                     continuous_roll_joints=continuous_roll_joints,
+                    health_watchdog_rate_hz=health_watchdog_rate_hz,
                 ),
                 capture_episode=lambda runtime, index: capture_one_episode(
                     runtime=runtime,
@@ -2263,6 +2607,12 @@ def main(args: Dict[str, any]) -> None:
                         _REARM_MAX_JOINT_ERROR_RAD
                     ),
                     rearm_debounce_samples=_REARM_DEBOUNCE_SAMPLES,
+                    opening_home_min_seconds=opening_home_min_seconds,
+                    opening_max_joint_speed=opening_max_joint_speed,
+                    joint_state_idle_timeout=joint_state_idle_timeout,
+                    joint_state_moving_timeout=(
+                        joint_state_moving_timeout
+                    ),
                 ),
                 next_index=lambda index: find_next_available_episode_index(
                     dataset_dir,
@@ -2324,6 +2674,39 @@ if __name__ == "__main__":
             "Minimum interval between accepted local PCsensor presses. "
             "Default: 1.0 seconds."
         ),
+    )
+    parser.add_argument(
+        "--opening-home-min-seconds",
+        type=float,
+        default=_OPENING_HOME_MIN_SECONDS,
+        help=(
+            "Minimum duration for initial HOME motion. Safety floor: "
+            "4.0 seconds."
+        ),
+    )
+    parser.add_argument(
+        "--opening-max-joint-speed",
+        type=float,
+        default=_OPENING_MAX_JOINT_SPEED,
+        help="Maximum planned initial HOME joint speed in rad/s.",
+    )
+    parser.add_argument(
+        "--joint-state-moving-timeout",
+        type=float,
+        default=_JOINT_STATE_MOVING_TIMEOUT,
+        help="Maximum joint-state age during guarded motion in seconds.",
+    )
+    parser.add_argument(
+        "--joint-state-idle-timeout",
+        type=float,
+        default=_JOINT_STATE_IDLE_TIMEOUT,
+        help="Maximum joint-state age at idle safety gates in seconds.",
+    )
+    parser.add_argument(
+        "--health-watchdog-rate-hz",
+        type=float,
+        default=_HEALTH_WATCHDOG_RATE_HZ,
+        help="Joint-state watchdog check rate. It performs no bus reads.",
     )
     parser.add_argument(
         "--random-start-positions",
