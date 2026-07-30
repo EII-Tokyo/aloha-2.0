@@ -3,6 +3,7 @@ import sys
 import textwrap
 import threading
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from aloha.safe_stop import (
     publish_safety_state,
     should_defer_s_wakeup,
 )
+from aloha.safety_state import RecoveryIdentity
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -118,14 +120,36 @@ def test_safety_state_is_published_atomically(tmp_path):
         "UNSAFE_HOLD",
         report=report,
         path=state_path,
-        clock=lambda: 1234.5,
+        recovery=RecoveryIdentity(
+            recovery_id="test-recovery",
+            owner_pid=os.getpid(),
+            source="recorder",
+        ),
+        context_ok=True,
+        monotonic_clock=lambda: 1234.5,
+        wall_clock=lambda: "2026-07-30T00:00:00+00:00",
     )
 
     payload = json.loads(state_path.read_text(encoding="utf-8"))
     assert payload == {
+        "schema_version": 2,
         "state": "UNSAFE_HOLD",
+        "safe_to_stop": False,
+        "recovery_id": "test-recovery",
+        "owner_pid": os.getpid(),
+        "source": "recorder",
+        "context_ok": True,
+        "updated_wall_time": "2026-07-30T00:00:00+00:00",
         "updated_monotonic": 1234.5,
-        "robots": {"leader_left": "unresponsive"},
+        "robots": {
+            "leader_left": {
+                "status": "unresponsive",
+                "phase": "unknown",
+                "reason": "",
+                "max_error_rad": None,
+                "torque_off_verified": False,
+            }
+        },
     }
     assert list(tmp_path.iterdir()) == [state_path]
 

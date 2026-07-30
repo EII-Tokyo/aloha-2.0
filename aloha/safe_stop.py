@@ -2,69 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import os
-from pathlib import Path
 import signal
-import tempfile
 import threading
 import time
 from typing import Callable
 
 from aloha.record_trigger import RecordingPhase
-
-
-DEFAULT_SAFETY_STATE_PATH = Path("/tmp/aloha_recorder_safety.json")
-
-
-def publish_safety_state(
-    state: str,
-    *,
-    report=None,
-    path: Path | str = DEFAULT_SAFETY_STATE_PATH,
-    clock: Callable[[], float] = time.monotonic,
-) -> None:
-    """Atomically publish bounded recorder safety state for host tooling."""
-
-    destination = Path(path)
-    robots = {}
-    if report is not None:
-        robots = {
-            robot_name: result.status.value
-            for robot_name, result in sorted(report.results.items())
-        }
-    payload = {
-        "state": state,
-        "updated_monotonic": clock(),
-        "robots": robots,
-    }
-    file_descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.",
-        suffix=".tmp",
-        dir=destination.parent,
-        text=True,
-    )
-    try:
-        with os.fdopen(
-            file_descriptor,
-            "w",
-            encoding="utf-8",
-        ) as temporary_file:
-            json.dump(
-                payload,
-                temporary_file,
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-            temporary_file.write("\n")
-            temporary_file.flush()
-            os.fsync(temporary_file.fileno())
-        os.replace(temporary_name, destination)
-    finally:
-        try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
+from aloha.safety_state import (
+    DEFAULT_SAFETY_STATE_PATH,
+    publish_safety_state,
+)
 
 
 def hold_unsafe_until_safe(
