@@ -1,12 +1,15 @@
 from types import SimpleNamespace
 from pathlib import Path
 
+import pytest
+
 from aloha.robot_health import RobotHealthSnapshot
 from aloha.safe_sleep import (
     RobotSleepResult,
     SafeSleepReport,
     SleepStatus,
     recover_robots_to_sleep,
+    resolve_safe_sleep_target,
 )
 
 
@@ -49,6 +52,87 @@ def slept(name):
         max_error_rad=0.01,
         reason="verified",
     )
+
+
+def group_info(
+    *,
+    names=("waist", "shoulder"),
+    sleep=(0.2, -1.0),
+    lower=(-2.0, -1.85),
+    upper=(2.0, 1.85),
+):
+    return SimpleNamespace(
+        joint_names=list(names),
+        joint_sleep_positions=list(sleep),
+        joint_lower_limits=list(lower),
+        joint_upper_limits=list(upper),
+    )
+
+
+def robot_with_group(**kwargs):
+    return SimpleNamespace(
+        arm=SimpleNamespace(group_info=group_info(**kwargs))
+    )
+
+
+def test_named_pose_is_resolved_in_group_joint_order():
+    assert resolve_safe_sleep_target(
+        "follower_left",
+        group_info(),
+        {
+            "follower_left": {
+                "shoulder": -1.84,
+                "waist": 0.0,
+            }
+        },
+        limit_margin_rad=0.01,
+    ) == (0.0, -1.84)
+
+
+def test_model_pose_is_used_when_no_machine_override_exists():
+    assert resolve_safe_sleep_target(
+        "leader_left",
+        group_info(),
+        {},
+        limit_margin_rad=0.01,
+    ) == (0.2, -1.0)
+
+
+@pytest.mark.parametrize(
+    "configured,match",
+    [
+        ({"waist": 0.0}, "joint names"),
+        (
+            {"waist": 0.0, "shoulder": -1.0, "extra": 0.0},
+            "joint names",
+        ),
+        (
+            {"waist": 0.0, "shoulder": float("nan")},
+            "finite",
+        ),
+        (
+            {"waist": 0.0, "shoulder": -1.85},
+            "inside limits",
+        ),
+    ],
+)
+def test_invalid_named_pose_fails_before_prepare(configured, match):
+    calls = []
+    report = recover_robots_to_sleep(
+        robots={"follower_left": robot_with_group()},
+        health=SnapshotHealth(
+            {"follower_left": snapshot("follower_left")}
+        ),
+        safe_sleep_positions={"follower_left": configured},
+        prepare_robot=lambda *_args: calls.append("prepare"),
+        read_positions=lambda _robot: [0.0, 0.0],
+        home_positions=[0.0, 0.0],
+    )
+
+    result = report.results["follower_left"]
+    assert result.status is SleepStatus.FAILED
+    assert match in result.reason
+    assert calls == []
 
 
 def test_unresponsive_robot_does_not_block_other_sleep_attempts():
@@ -149,9 +233,9 @@ def test_default_sleep_uses_independent_scope_and_verifies_target():
     calls = []
     robot = SimpleNamespace(
         arm=SimpleNamespace(
-            group_info=SimpleNamespace(
-                joint_sleep_positions=[0.2, 0.3],
-            )
+            group_info=group_info(
+                sleep=(0.2, 0.3),
+            ),
         )
     )
 
@@ -221,9 +305,12 @@ def test_default_sleep_uses_independent_scope_and_verifies_target():
 def test_default_sleep_rejects_position_outside_tolerance():
     robot = SimpleNamespace(
         arm=SimpleNamespace(
-            group_info=SimpleNamespace(
-                joint_sleep_positions=[0.2],
-            )
+            group_info=group_info(
+                names=("waist",),
+                sleep=(0.2,),
+                lower=(-2.0,),
+                upper=(2.0,),
+            ),
         )
     )
 

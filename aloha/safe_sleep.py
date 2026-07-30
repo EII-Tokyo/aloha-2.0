@@ -46,6 +46,10 @@ def recover_robots_to_sleep(
     sleep_one: Callable[[str, object], RobotSleepResult] | None = None,
     prepare_robot: Callable[[str, object], None] | None = None,
     read_positions: Callable[[object], Sequence[float]] | None = None,
+    safe_sleep_positions: Mapping[
+        str,
+        Mapping[str, float],
+    ] | None = None,
     home_positions: Sequence[float] = SAFE_HOME_POSITIONS,
     dt: float = 0.02,
     minimum_seconds: float = 4.0,
@@ -109,6 +113,7 @@ def recover_robots_to_sleep(
                 health=health,
                 prepare_robot=prepare_robot,
                 read_positions=read_positions,
+                safe_sleep_positions=safe_sleep_positions or {},
                 home_positions=home_positions,
                 dt=dt,
                 minimum_seconds=minimum_seconds,
@@ -153,6 +158,7 @@ def _sleep_one_robot(
     health,
     prepare_robot: Callable[[str, object], None],
     read_positions: Callable[[object], Sequence[float]],
+    safe_sleep_positions: Mapping[str, Mapping[str, float]],
     home_positions: Sequence[float],
     dt: float,
     minimum_seconds: float,
@@ -164,8 +170,10 @@ def _sleep_one_robot(
     move_guarded,
     plan_duration,
 ) -> RobotSleepResult:
-    target_sleep = tuple(
-        float(value) for value in robot.arm.group_info.joint_sleep_positions
+    target_sleep = resolve_safe_sleep_target(
+        robot_name,
+        robot.arm.group_info,
+        safe_sleep_positions,
     )
     target_home = tuple(float(value) for value in home_positions)
     if len(target_home) != len(target_sleep):
@@ -255,6 +263,75 @@ def _sleep_one_robot(
         max_error_rad=max_error,
         reason="sleep pose verified",
     )
+
+
+def resolve_safe_sleep_target(
+    robot_name: str,
+    group_info,
+    configured: Mapping[str, Mapping[str, float]],
+    *,
+    limit_margin_rad: float = 0.01,
+) -> tuple[float, ...]:
+    """Resolve a named target and reject unsafe values before any motion."""
+
+    names = tuple(group_info.joint_names)
+    lower_limits = tuple(
+        float(value) for value in group_info.joint_lower_limits
+    )
+    upper_limits = tuple(
+        float(value) for value in group_info.joint_upper_limits
+    )
+    model_sleep = tuple(
+        float(value) for value in group_info.joint_sleep_positions
+    )
+    expected_length = len(names)
+    for label, values in (
+        ("lower limits", lower_limits),
+        ("upper limits", upper_limits),
+        ("model sleep pose", model_sleep),
+    ):
+        if len(values) != expected_length:
+            raise ValueError(
+                f"{robot_name} {label} length does not match joint names"
+            )
+
+    configured_pose = configured.get(robot_name)
+    if configured_pose is None:
+        target = model_sleep
+    else:
+        if set(configured_pose) != set(names):
+            missing = sorted(set(names) - set(configured_pose))
+            extra = sorted(set(configured_pose) - set(names))
+            raise ValueError(
+                f"{robot_name} safe pose joint names do not exactly match; "
+                f"missing={missing}, extra={extra}"
+            )
+        target = tuple(float(configured_pose[name]) for name in names)
+
+    if (
+        not math.isfinite(limit_margin_rad)
+        or limit_margin_rad < 0
+    ):
+        raise ValueError(
+            "limit_margin_rad must be non-negative and finite"
+        )
+    for name, value, lower, upper in zip(
+        names,
+        target,
+        lower_limits,
+        upper_limits,
+    ):
+        if not all(math.isfinite(item) for item in (value, lower, upper)):
+            raise ValueError(
+                f"{robot_name}.{name} target and limits must be finite"
+            )
+        if value < lower + limit_margin_rad or value > upper - limit_margin_rad:
+            raise ValueError(
+                f"{robot_name}.{name} target {value:.3f} must remain "
+                f"inside limits [{lower:.3f}, {upper:.3f}] by "
+                f"{limit_margin_rad:.3f} rad"
+            )
+    return target
 
 
 def _recovery_order(robot_names: Sequence[str]) -> list[str]:

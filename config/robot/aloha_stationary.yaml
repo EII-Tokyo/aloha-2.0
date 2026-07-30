@@ -55,6 +55,24 @@ robot:
       # Position and orientation of arm in space
       transform: [0.5, -0.25, 0.0, 0.0, 0.0, 0.0, 1.0]
 
+  # Machine 103 calibrated folded poses. Values are named so driver joint
+  # ordering cannot silently redirect a target to the wrong actuator.
+  safe_sleep_positions:
+    follower_left:
+      waist: 0.0
+      shoulder: -1.84
+      elbow: 1.59
+      forearm_roll: 0.0
+      wrist_angle: -1.68
+      wrist_rotate: 0.0
+    follower_right:
+      waist: 0.0
+      shoulder: -1.84
+      elbow: 1.59
+      forearm_roll: 0.0
+      wrist_angle: -1.68
+      wrist_rotate: 0.0
+
 
   # Camera Configuration
   cameras:
