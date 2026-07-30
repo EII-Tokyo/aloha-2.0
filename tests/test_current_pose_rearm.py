@@ -144,6 +144,27 @@ def test_hold_leader_arms_fails_before_torque_when_goal_is_refused():
     assert torque_calls == []
 
 
+def test_hold_leader_arms_reports_rejected_measured_positions():
+    measured = [0.0, -0.96, 1.16, 1.57, 0.0, -1.57]
+
+    with pytest.raises(RuntimeError) as error:
+        hold_leader_arms_at_current_pose(
+            {"leader_left": object()},
+            gravity_compensation=False,
+            read_positions=lambda _robot: measured,
+            disable_gravity_compensation=lambda _robot: None,
+            set_position_mode=lambda _robot: None,
+            command_positions=lambda _robot, _positions: False,
+            torque_enable=lambda *_args: pytest.fail(
+                "torque must not be enabled"
+            ),
+        )
+
+    message = str(error.value)
+    assert "leader_left" in message
+    assert repr(tuple(measured)) in message
+
+
 def test_wait_warns_about_misalignment_but_accepts_the_gesture():
     samples = iter(
         [

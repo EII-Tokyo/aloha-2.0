@@ -1209,24 +1209,42 @@ def prepare_current_pose_save_stop(
     robots: Dict[str, object],
     gravity_compensation: bool,
     force_no_save,
+    leader_hold_policy: str = "best-effort",
     hold_leaders=hold_leaders_for_current_pose_rearm,
     stop_diagnostics=stop_diagnostic_worker,
     logger=print,
 ) -> bool:
-    """Lock leaders before slower stop work, failing closed on any error."""
-    try:
-        hold_leaders(robots, gravity_compensation)
-    except Exception as exc:
-        logger(
-            "[current-pose hold] leader 锁定失败，将不保存并进入安全清理: "
-            f"{exc}"
+    """Apply the configured Leader hold policy before saving."""
+    valid_policies = {"strict", "best-effort", "off"}
+    if leader_hold_policy not in valid_policies:
+        raise ValueError(
+            "leader_hold_policy must be one of: strict, best-effort, off"
         )
-        force_no_save("leader stop-pose hold failed")
-        return False
+
+    if leader_hold_policy == "off":
+        logger(
+            "[current-pose hold] 已按 off 策略跳过 Leader 锁定；"
+            "Leader 未被机械锁定，episode 仍将保存。"
+        )
+    else:
+        try:
+            hold_leaders(robots, gravity_compensation)
+        except Exception as exc:
+            if leader_hold_policy == "strict":
+                logger(
+                    "[current-pose hold] Leader 锁定失败，strict 策略将"
+                    f"不保存并进入安全清理: {exc}"
+                )
+                force_no_save("leader stop-pose hold failed")
+                return False
+            logger(
+                "[current-pose hold] 警告：Leader 锁定失败；Leader 未被"
+                f"机械锁定，episode 仍将保存: {exc}"
+            )
 
     stop_diagnostics(attempt)
     logger(
-        "\n[b键] 已停止采集；leader/follower 保持当前位置，"
+        "\n[b键] 已停止采集；follower 保持当前位置（最后命令位置），"
         "episode 已准备交给后台保存。"
     )
     return True

@@ -103,7 +103,10 @@ def hold_leader_arms_at_current_pose(
             disable_gravity_compensation(robot)
         set_position_mode(robot)
         if command_positions(robot, positions) is False:
-            raise RuntimeError(f"{name} refused current position goal")
+            raise RuntimeError(
+                f"{name} refused current position goal; "
+                f"positions={positions!r}"
+            )
         torque_enable(robot, "group", "arm", True)
         torque_enable(robot, "single", "gripper", False)
 

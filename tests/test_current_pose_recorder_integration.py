@@ -2,6 +2,8 @@ import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from aloha.episode_attempt import AttemptDecision
 
 
@@ -184,7 +186,7 @@ def test_default_save_stop_holds_leaders_before_stopping_diagnostics():
     assert "保持当前位置" in calls[2][1]
 
 
-def test_default_save_stop_fails_closed_when_leader_hold_fails():
+def test_strict_hold_policy_fails_closed():
     recorder = load_recorder()
     calls = []
 
@@ -195,6 +197,7 @@ def test_default_save_stop_fails_closed_when_leader_hold_fails():
         object(),
         robots={"leader_left": object()},
         gravity_compensation=False,
+        leader_hold_policy="strict",
         hold_leaders=fail_hold,
         stop_diagnostics=lambda _attempt: calls.append("stop_diagnostics"),
         force_no_save=lambda reason: calls.append(("force_no_save", reason)),
@@ -205,9 +208,95 @@ def test_default_save_stop_fails_closed_when_leader_hold_fails():
     assert "stop_diagnostics" not in calls
     assert ("force_no_save", "leader stop-pose hold failed") in calls
     assert any(
-        item[0] == "log" and "injected hold failure" in item[1]
+        item[0] == "log"
+        and "strict" in item[1]
+        and "injected hold failure" in item[1]
         for item in calls
     )
+
+
+def test_best_effort_hold_policy_saves_after_hold_failure():
+    recorder = load_recorder()
+    calls = []
+    attempt = object()
+
+    def fail_hold(_robots, _gravity):
+        raise RuntimeError("injected hold failure")
+
+    prepared = recorder.prepare_current_pose_save_stop(
+        attempt,
+        robots={"leader_left": object()},
+        gravity_compensation=False,
+        leader_hold_policy="best-effort",
+        hold_leaders=fail_hold,
+        stop_diagnostics=lambda seen: calls.append(
+            ("stop_diagnostics", seen)
+        ),
+        force_no_save=lambda reason: calls.append(("force_no_save", reason)),
+        logger=lambda message: calls.append(("log", message)),
+    )
+
+    assert prepared
+    assert ("stop_diagnostics", attempt) in calls
+    assert not any(
+        item[0] == "force_no_save"
+        for item in calls
+        if isinstance(item, tuple)
+    )
+    assert any(
+        item[0] == "log"
+        and "仍将保存" in item[1]
+        and "未被机械锁定" in item[1]
+        for item in calls
+    )
+
+
+def test_off_hold_policy_skips_hold_and_saves():
+    recorder = load_recorder()
+    calls = []
+    attempt = object()
+
+    prepared = recorder.prepare_current_pose_save_stop(
+        attempt,
+        robots={"leader_left": object()},
+        gravity_compensation=False,
+        leader_hold_policy="off",
+        hold_leaders=lambda *_args: calls.append("hold"),
+        stop_diagnostics=lambda seen: calls.append(
+            ("stop_diagnostics", seen)
+        ),
+        force_no_save=lambda reason: calls.append(("force_no_save", reason)),
+        logger=lambda message: calls.append(("log", message)),
+    )
+
+    assert prepared
+    assert "hold" not in calls
+    assert ("stop_diagnostics", attempt) in calls
+    assert not any(
+        item[0] == "force_no_save"
+        for item in calls
+        if isinstance(item, tuple)
+    )
+    assert any(
+        item[0] == "log"
+        and "off" in item[1]
+        and "仍将保存" in item[1]
+        for item in calls
+    )
+
+
+@pytest.mark.parametrize("policy", ["", "unknown", None])
+def test_current_pose_save_stop_rejects_invalid_hold_policy(policy):
+    recorder = load_recorder()
+
+    with pytest.raises(ValueError, match="leader_hold_policy"):
+        recorder.prepare_current_pose_save_stop(
+            object(),
+            robots={},
+            gravity_compensation=False,
+            leader_hold_policy=policy,
+            force_no_save=lambda _reason: None,
+        )
 
 
 def test_default_b_stop_message_describes_current_pose_hold(capsys):
