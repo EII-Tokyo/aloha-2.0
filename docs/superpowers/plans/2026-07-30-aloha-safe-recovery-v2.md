@@ -16,7 +16,7 @@
 - Create: `aloha/recovery_lease.py`
 - Create: `tests/test_recovery_lease.py`
 
-- [ ] **Step 1: Write failing lease tests**
+- [x] **Step 1: Write failing lease tests**
 
 ```python
 def test_only_one_process_can_hold_recovery_lease(tmp_path):
@@ -58,13 +58,13 @@ def test_release_allows_the_next_owner(tmp_path):
     second.release()
 ```
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run: `python3 -m pytest -q tests/test_recovery_lease.py`
 
 Expected: collection fails because `aloha.recovery_lease` does not exist.
 
-- [ ] **Step 3: Implement the lock-backed lease**
+- [x] **Step 3: Implement the lock-backed lease**
 
 ```python
 @dataclass(frozen=True)
@@ -109,13 +109,13 @@ class RecoveryLease:
         self._handle = None
 ```
 
-- [ ] **Step 4: Verify GREEN**
+- [x] **Step 4: Verify GREEN**
 
 Run: `python3 -m pytest -q tests/test_recovery_lease.py`
 
 Expected: both lease tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add aloha/recovery_lease.py tests/test_recovery_lease.py
@@ -130,7 +130,7 @@ git commit -m "feat: serialize safe sleep recovery ownership"
 - Modify: `tests/test_safe_stop.py`
 - Create: `tests/test_safety_state.py`
 
-- [ ] **Step 1: Write failing schema tests**
+- [x] **Step 1: Write failing schema tests**
 
 ```python
 def test_schema_v2_records_owner_recovery_and_per_arm_phase(tmp_path):
@@ -174,13 +174,13 @@ def test_safe_state_requires_every_arm_torque_off_verified(tmp_path):
     assert read_safety_state(tmp_path / "state.json")["safe_to_stop"] is True
 ```
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run: `python3 -m pytest -q tests/test_safety_state.py tests/test_safe_stop.py`
 
 Expected: imports and new result fields fail because schema v2 is absent.
 
-- [ ] **Step 3: Implement atomic schema-v2 serialization**
+- [x] **Step 3: Implement atomic schema-v2 serialization**
 
 ```python
 @dataclass(frozen=True)
@@ -226,13 +226,13 @@ Keep `aloha.safe_stop.publish_safety_state` as a compatibility import from
 `aloha.safety_state`, then update unsafe-hold calls to preserve the supplied
 `RecoveryIdentity`.
 
-- [ ] **Step 4: Verify GREEN**
+- [x] **Step 4: Verify GREEN**
 
 Run: `python3 -m pytest -q tests/test_safety_state.py tests/test_safe_stop.py`
 
 Expected: schema and existing controller tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add aloha/safety_state.py aloha/safe_stop.py tests/test_safety_state.py tests/test_safe_stop.py
@@ -246,7 +246,7 @@ git commit -m "feat: publish owner scoped safety state"
 - Modify: `tests/test_safe_sleep.py`
 - Modify: `config/robot/aloha_stationary.yaml`
 
-- [ ] **Step 1: Write failing pose-resolution tests**
+- [x] **Step 1: Write failing pose-resolution tests**
 
 ```python
 def test_named_pose_is_resolved_in_group_joint_order():
@@ -288,13 +288,13 @@ def test_invalid_named_pose_fails_before_prepare(configured, match):
     assert calls == []
 ```
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run: `python3 -m pytest -q tests/test_safe_sleep.py`
 
 Expected: `resolve_safe_sleep_target` and `safe_sleep_positions` are absent.
 
-- [ ] **Step 3: Implement exact-name and finite-limit validation**
+- [x] **Step 3: Implement exact-name and finite-limit validation**
 
 ```python
 def resolve_safe_sleep_target(robot_name, group_info, configured, *, limit_margin_rad=0.01):
@@ -342,13 +342,13 @@ Add the calibrated follower targets:
       wrist_rotate: 0.0
 ```
 
-- [ ] **Step 4: Verify GREEN**
+- [x] **Step 4: Verify GREEN**
 
 Run: `python3 -m pytest -q tests/test_safe_sleep.py`
 
 Expected: named pose, default pose, malformed pose, and limit tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add aloha/safe_sleep.py tests/test_safe_sleep.py config/robot/aloha_stationary.yaml
@@ -361,7 +361,7 @@ git commit -m "fix: validate calibrated safe sleep poses"
 - Modify: `aloha/safe_sleep.py`
 - Modify: `tests/test_safe_sleep.py`
 
-- [ ] **Step 1: Write failing torque-off tests**
+- [x] **Step 1: Write failing torque-off tests**
 
 ```python
 def test_success_requires_torque_off_and_stable_fresh_feedback():
@@ -394,13 +394,13 @@ def test_post_torque_drift_fails_closed():
     assert "drift" in result.reason
 ```
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run: `python3 -m pytest -q tests/test_safe_sleep.py`
 
 Expected: recovery reports success without calling torque-off or settle checks.
 
-- [ ] **Step 3: Implement torque-off and post-torque verification**
+- [x] **Step 3: Implement torque-off and post-torque verification**
 
 Extend `RobotSleepResult` with:
 
@@ -435,13 +435,13 @@ if settle_error > settle_error_rad:
     )
 ```
 
-- [ ] **Step 4: Verify GREEN**
+- [x] **Step 4: Verify GREEN**
 
 Run: `python3 -m pytest -q tests/test_safe_sleep.py`
 
 Expected: all recovery tests pass and success is impossible without torque-off.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add aloha/safe_sleep.py tests/test_safe_sleep.py
@@ -456,7 +456,7 @@ git commit -m "fix: verify arms after torque off"
 - Modify: `tests/test_safe_sleep.py`
 - Create: `tests/test_sleep_cli.py`
 
-- [ ] **Step 1: Write failing CLI and initialization tests**
+- [x] **Step 1: Write failing CLI and initialization tests**
 
 ```python
 def test_gravity_compensation_is_inactive_by_default():
@@ -484,13 +484,13 @@ def test_ros_context_is_initialized_without_rclpy_signal_handlers():
     assert calls == [{"signal_handler_options": "NO"}]
 ```
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run: `python3 -m pytest -q tests/test_sleep_cli.py tests/test_safe_sleep.py`
 
 Expected: parser helpers, explicit initialization, and active-gravity flag are absent.
 
-- [ ] **Step 3: Implement standalone lifecycle**
+- [x] **Step 3: Implement standalone lifecycle**
 
 ```python
 def initialize_ros_context(*, ok=rclpy.ok, init=rclpy.init,
@@ -522,13 +522,13 @@ all states with a `RecoveryIdentity` built from the lease metadata. All prints
 use `flush=True`, and a line-buffered tee logger mirrors bounded recovery
 messages to `/tmp/aloha-safe-sleep-<recovery_id>.log`.
 
-- [ ] **Step 4: Verify GREEN**
+- [x] **Step 4: Verify GREEN**
 
 Run: `python3 -m pytest -q tests/test_sleep_cli.py tests/test_safe_sleep.py tests/test_interbotix_service.py`
 
 Expected: inactive gravity performs no service work and standalone lifecycle tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/sleep.py tests/test_sleep_cli.py tests/test_safe_sleep.py
@@ -545,7 +545,7 @@ git commit -m "fix: make standalone safe sleep context independent"
 - Modify: `tests/test_safe_stop.py`
 - Modify: `tests/test_current_pose_recorder_integration.py`
 
-- [ ] **Step 1: Write failing context and child-recovery tests**
+- [x] **Step 1: Write failing context and child-recovery tests**
 
 ```python
 def test_invalid_context_skips_in_process_recovery_and_launches_child(monkeypatch):
@@ -590,13 +590,13 @@ def test_external_recovery_rejects_mismatched_recovery_id():
         )
 ```
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run: `python3 -m pytest -q tests/test_safe_stop.py tests/test_current_pose_recorder_integration.py`
 
 Expected: context gate and external recovery API do not exist.
 
-- [ ] **Step 3: Implement explicit signal ownership and fallback**
+- [x] **Step 3: Implement explicit signal ownership and fallback**
 
 At recorder startup:
 
@@ -657,13 +657,13 @@ recorder's existing `--gravity_compensation` option is true. While waiting,
 forward an explicit safety retry to the child with `SIGUSR1`; never call
 Interbotix APIs through the invalid parent context.
 
-- [ ] **Step 4: Verify GREEN**
+- [x] **Step 4: Verify GREEN**
 
 Run: `python3 -m pytest -q tests/test_safe_stop.py tests/test_current_pose_recorder_integration.py`
 
 Expected: double-interrupt source/lifecycle tests and invalid-context fallback tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add aloha/safe_stop.py scripts/record_episodes_copy.py tests/test_safe_stop.py tests/test_current_pose_recorder_integration.py
@@ -680,7 +680,7 @@ git commit -m "fix: recover through a fresh ROS context when required"
 - Modify: `tests/test_safe_stop.py`
 - Modify: `docs/superpowers/plans/2026-07-30-aloha-safe-recovery-v2.md`
 
-- [ ] **Step 1: Write failing wrapper validation tests**
+- [x] **Step 1: Write failing wrapper validation tests**
 
 ```python
 @pytest.mark.parametrize(
@@ -698,13 +698,13 @@ def test_stop_wrapper_rejects_unowned_or_unsafe_state(payload):
     assert "docker stop" not in result.stdout
 ```
 
-- [ ] **Step 2: Verify RED**
+- [x] **Step 2: Verify RED**
 
 Run: `python3 -m pytest -q tests/test_safe_stop.py`
 
 Expected: the current wrapper accepts state by the `state` string alone.
 
-- [ ] **Step 3: Implement schema, owner, and recovery matching**
+- [x] **Step 3: Implement schema, owner, and recovery matching**
 
 Replace the state-only extraction with a Python validator that requires:
 
@@ -728,7 +728,7 @@ stop only after that owner published the safe state. The wrapper records the
 first non-empty schema-v2 `recovery_id` it observes and rejects any later state
 whose ID changes unexpectedly.
 
-- [ ] **Step 4: Run focused verification**
+- [x] **Step 4: Run focused verification**
 
 Run:
 
@@ -760,7 +760,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider -q tests
 Expected: all device-free tests pass. Hardware acceptance remains separate and
 must not run while the old recorder/runtime is active.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add scripts/safe_stop_container.sh tests/test_safe_stop.py docs/superpowers/plans/2026-07-30-aloha-safe-recovery-v2.md
