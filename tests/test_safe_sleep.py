@@ -401,6 +401,76 @@ def test_default_sleep_uses_independent_scope_and_verifies_target():
     assert "target displacement=0.260 rad" in result.reason
 
 
+def test_safe_sleep_default_plans_home_and_sleep_with_two_seconds():
+    robot = robot_with_group(
+        names=("waist",),
+        sleep=(0.2,),
+        lower=(-2.0,),
+        upper=(2.0,),
+    )
+    planned = []
+
+    class Scope:
+        def __init__(self):
+            import threading
+
+            self.fault_event = threading.Event()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def raise_if_faulted(self):
+            return None
+
+    class Health(SnapshotHealth):
+        def arm_scope(self, *_args, **_kwargs):
+            return Scope()
+
+        def wait_for_fresh(self, names, **_kwargs):
+            return {name: snapshot(name) for name in names}
+
+    positions = iter(
+        [
+            [0.0],
+            [0.1],
+            [0.2],
+            [0.2],
+            [0.2],
+            [0.3],
+            [0.3],
+            [0.3],
+            [0.3],
+        ]
+    )
+
+    def plan_duration(_current, _target, **kwargs):
+        planned.append(
+            (
+                kwargs["minimum_seconds"],
+                kwargs["max_joint_speed"],
+            )
+        )
+        return kwargs["minimum_seconds"]
+
+    report = recover_robots_to_sleep(
+        robots={"leader_left": robot},
+        health=Health({"leader_left": snapshot("leader_left")}),
+        prepare_robot=lambda *_args: None,
+        torque_off_robot=lambda *_args: None,
+        read_positions=lambda _robot: next(positions),
+        home_positions=[0.1],
+        settle_sleep=lambda _seconds: None,
+        move_guarded=lambda **_kwargs: None,
+        plan_duration=plan_duration,
+    )
+
+    assert report.safe_to_stop
+    assert planned == [(2.0, 0.4), (2.0, 0.4)]
+
+
 def test_default_sleep_rejects_position_outside_tolerance():
     robot = SimpleNamespace(
         arm=SimpleNamespace(

@@ -57,8 +57,8 @@ def parse_sleep_args(
         action="store_true",
         default=False,
         help=(
-            "Deprecated compatibility flag; the 4 second safety floor "
-            "is always enforced."
+            "Deprecated compatibility flag; safe-recovery timing "
+            "is unchanged."
         ),
     )
     args = parser.parse_args(argv)

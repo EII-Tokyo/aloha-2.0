@@ -49,6 +49,24 @@ def test_conflicting_gravity_flags_are_rejected():
         )
 
 
+def test_fast_sleep_help_does_not_claim_a_four_second_floor(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        parse_sleep_args(["--help"])
+
+    assert exc_info.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "4 second safety floor" not in help_text
+
+
+def test_manual_sleep_uses_dedicated_safe_sleep_floor():
+    source = (
+        Path(__file__).resolve().parents[1] / "scripts" / "sleep.py"
+    ).read_text(encoding="utf-8")
+
+    assert "SAFE_SLEEP_MIN_SECONDS" in source
+    assert "minimum_seconds=SAFE_SLEEP_MIN_SECONDS" in source
+
+
 def test_inactive_gravity_never_calls_service():
     calls = []
     prepare = build_prepare_robot(

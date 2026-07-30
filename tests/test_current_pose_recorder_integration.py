@@ -165,6 +165,33 @@ def test_opening_defaults_preserve_official_floor_and_speed_limit():
     assert recorder._OPENING_MAX_JOINT_SPEED == 0.4
 
 
+def test_recorder_recovery_uses_two_seconds_but_opening_stays_four(
+    monkeypatch,
+):
+    recorder = load_recorder()
+    captured = {}
+    expected_report = SafeSleepReport(results={})
+    monkeypatch.setattr(
+        recorder,
+        "recover_robots_to_sleep",
+        lambda **kwargs: captured.update(kwargs) or expected_report,
+    )
+    runtime = recorder.RecorderRuntime(
+        node=object(),
+        env=SimpleNamespace(robots={}),
+        health=object(),
+        health_subscriptions=[],
+        dt=0.02,
+    )
+
+    report = recorder._recover_runtime_to_sleep(runtime=runtime)
+
+    assert report is expected_report
+    assert captured["minimum_seconds"] == 2.0
+    assert captured["max_joint_speed"] == 0.4
+    assert recorder._OPENING_HOME_MIN_SECONDS == 4.0
+
+
 def test_opening_gate_rejects_a_previously_latched_health_fault():
     recorder = load_recorder()
     health = SimpleNamespace(

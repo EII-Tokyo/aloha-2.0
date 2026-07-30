@@ -22,7 +22,10 @@ from aloha.robot_utils import (
     load_yaml_file,
 )
 from aloha.recovery_lease import RecoveryLease
-from aloha.safe_sleep import recover_robots_to_sleep
+from aloha.safe_sleep import (
+    SAFE_SLEEP_MIN_SECONDS,
+    recover_robots_to_sleep,
+)
 from aloha.safe_sleep_runtime import (
     build_prepare_robot,
     initialize_robots_independently,
@@ -310,7 +313,7 @@ def main(argv=None) -> int:
                         {},
                     ),
                     dt=dt,
-                    minimum_seconds=4.0,
+                    minimum_seconds=SAFE_SLEEP_MIN_SECONDS,
                     max_joint_speed=0.4,
                     moving_timeout=MOVING_TIMEOUT_SECONDS,
                     idle_timeout=IDLE_TIMEOUT_SECONDS,

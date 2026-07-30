@@ -87,6 +87,7 @@ from aloha.robot_health import (
 )
 from aloha.safe_motion import move_robots_guarded, plan_motion_duration
 from aloha.safe_sleep import (
+    SAFE_SLEEP_MIN_SECONDS,
     RobotSleepResult,
     SafeSleepReport,
     SleepStatus,
@@ -1744,7 +1745,7 @@ def _recover_runtime_to_sleep(
         read_positions=get_arm_joint_positions,
         safe_sleep_positions=safe_sleep_positions or {},
         dt=runtime.dt,
-        minimum_seconds=_OPENING_HOME_MIN_SECONDS,
+        minimum_seconds=SAFE_SLEEP_MIN_SECONDS,
         max_joint_speed=_OPENING_MAX_JOINT_SPEED,
         moving_timeout=_JOINT_STATE_MOVING_TIMEOUT,
         idle_timeout=_JOINT_STATE_IDLE_TIMEOUT,
