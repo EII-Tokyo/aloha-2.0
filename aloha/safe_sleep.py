@@ -65,6 +65,7 @@ def recover_robots_to_sleep(
     max_error_rad: float = 0.10,
     settle_seconds: float = 0.5,
     settle_error_rad: float = 0.10,
+    verification_samples: int = 3,
     settle_sleep: Callable[[float], None] = time.sleep,
     stop_requested: Callable[[], bool] = lambda: False,
     move_guarded=move_robots_guarded,
@@ -73,10 +74,21 @@ def recover_robots_to_sleep(
 ) -> SafeSleepReport:
     """Attempt every responsive robot independently, leaders before followers."""
 
+    _validate_positive_finite("moving_timeout", moving_timeout)
+    _validate_positive_finite("idle_timeout", idle_timeout)
+    _validate_positive_finite("gate_timeout", gate_timeout)
+    _validate_positive_finite("max_error_rad", max_error_rad)
+    _validate_positive_finite("settle_seconds", settle_seconds)
+    _validate_positive_finite("settle_error_rad", settle_error_rad)
+    if (
+        isinstance(verification_samples, bool)
+        or not isinstance(verification_samples, int)
+        or verification_samples <= 0
+    ):
+        raise ValueError("verification_samples must be a positive integer")
+
     if not robots:
         return SafeSleepReport(results={})
-    if idle_timeout <= 0 or not math.isfinite(idle_timeout):
-        raise ValueError("idle_timeout must be positive and finite")
 
     snapshots = {
         robot_name: health.snapshot(robot_name)
@@ -133,6 +145,7 @@ def recover_robots_to_sleep(
                 idle_timeout=idle_timeout,
                 settle_seconds=settle_seconds,
                 settle_error_rad=settle_error_rad,
+                verification_samples=verification_samples,
                 settle_sleep=settle_sleep,
                 stop_requested=stop_requested,
                 move_guarded=move_guarded,
@@ -183,6 +196,7 @@ def _sleep_one_robot(
     idle_timeout: float,
     settle_seconds: float,
     settle_error_rad: float,
+    verification_samples: int,
     settle_sleep: Callable[[float], None],
     stop_requested: Callable[[], bool],
     move_guarded,
@@ -242,35 +256,26 @@ def _sleep_one_robot(
             health_check=scope.raise_if_faulted,
         )
 
-        health.wait_for_fresh(
-            {robot_name},
-            consecutive=3,
+        max_error, verification_error = _verify_pose_samples(
+            robot_name=robot_name,
+            robot=robot,
+            health=health,
+            scope=scope,
+            read_positions=read_positions,
+            target=target_sleep,
+            sample_count=verification_samples,
             max_age=moving_timeout,
             timeout=gate_timeout,
             stop_requested=stop_requested,
+            tolerance=max_error_rad,
+            error_label="sleep pose error",
         )
-        scope.raise_if_faulted()
-        final_positions = tuple(
-            float(value) for value in read_positions(robot)
-        )
-
-        if len(final_positions) != len(target_sleep):
-            raise ValueError(
-                f"{robot_name} final and sleep pose lengths do not match"
-            )
-        max_error = _maximum_joint_error(
-            final_positions,
-            target_sleep,
-        )
-        if max_error > max_error_rad:
+        if verification_error is not None:
             return RobotSleepResult(
                 robot_name=robot_name,
                 status=SleepStatus.FAILED,
                 max_error_rad=max_error,
-                reason=(
-                    f"sleep pose error {max_error:.3f} rad exceeds "
-                    f"{max_error_rad:.3f} rad"
-                ),
+                reason=verification_error,
                 phase="verify_sleep_pose",
             )
 
@@ -289,38 +294,30 @@ def _sleep_one_robot(
             )
 
         settle_sleep(settle_seconds)
-        health.wait_for_fresh(
-            {robot_name},
-            consecutive=3,
+        settle_error, verification_error = _verify_pose_samples(
+            robot_name=robot_name,
+            robot=robot,
+            health=health,
+            scope=scope,
+            read_positions=read_positions,
+            target=target_sleep,
+            sample_count=verification_samples,
             max_age=idle_timeout,
             timeout=gate_timeout,
             stop_requested=stop_requested,
+            tolerance=settle_error_rad,
+            error_label="post-torque drift",
         )
-        scope.raise_if_faulted()
-        settled_positions = tuple(
-            float(value) for value in read_positions(robot)
-        )
+        if verification_error is not None:
+            return RobotSleepResult(
+                robot_name=robot_name,
+                status=SleepStatus.FAILED,
+                max_error_rad=settle_error,
+                reason=verification_error,
+                phase="verify_settle",
+                torque_off_verified=False,
+            )
 
-    if len(settled_positions) != len(target_sleep):
-        raise ValueError(
-            f"{robot_name} settled and sleep pose lengths do not match"
-        )
-    settle_error = _maximum_joint_error(
-        settled_positions,
-        target_sleep,
-    )
-    if settle_error > settle_error_rad:
-        return RobotSleepResult(
-            robot_name=robot_name,
-            status=SleepStatus.FAILED,
-            max_error_rad=settle_error,
-            reason=(
-                f"post-torque drift {settle_error:.3f} rad exceeds "
-                f"{settle_error_rad:.3f} rad"
-            ),
-            phase="verify_settle",
-            torque_off_verified=True,
-        )
     return RobotSleepResult(
         robot_name=robot_name,
         status=SleepStatus.SLEPT_VERIFIED,
@@ -335,6 +332,13 @@ def _maximum_joint_error(
     actual: Sequence[float],
     expected: Sequence[float],
 ) -> float:
+    if not actual or len(actual) != len(expected):
+        raise ValueError("actual and expected pose lengths must match")
+    if not all(
+        math.isfinite(value)
+        for value in (*actual, *expected)
+    ):
+        raise ValueError("pose positions must be finite")
     return round(
         max(
             abs(actual_value - expected_value)
@@ -342,6 +346,61 @@ def _maximum_joint_error(
         ),
         12,
     )
+
+
+def _verify_pose_samples(
+    *,
+    robot_name: str,
+    robot,
+    health,
+    scope,
+    read_positions: Callable[[object], Sequence[float]],
+    target: Sequence[float],
+    sample_count: int,
+    max_age: float,
+    timeout: float,
+    stop_requested: Callable[[], bool],
+    tolerance: float,
+    error_label: str,
+) -> tuple[float | None, str | None]:
+    maximum = 0.0
+    for sample_index in range(1, sample_count + 1):
+        health.wait_for_fresh(
+            {robot_name},
+            consecutive=1,
+            max_age=max_age,
+            timeout=timeout,
+            stop_requested=stop_requested,
+        )
+        scope.raise_if_faulted()
+        try:
+            positions = tuple(
+                float(value) for value in read_positions(robot)
+            )
+            error = _maximum_joint_error(positions, target)
+        except (TypeError, ValueError) as exc:
+            return None, (
+                f"{error_label} sample {sample_index}/{sample_count} "
+                f"is invalid: {exc}"
+            )
+        maximum = max(maximum, error)
+        if error > tolerance:
+            return maximum, (
+                f"{error_label} {error:.3f} rad exceeds "
+                f"{tolerance:.3f} rad at sample "
+                f"{sample_index}/{sample_count}"
+            )
+    return maximum, None
+
+
+def _validate_positive_finite(name: str, value: float) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or value <= 0
+        or not math.isfinite(value)
+    ):
+        raise ValueError(f"{name} must be positive and finite")
 
 
 def resolve_safe_sleep_target(

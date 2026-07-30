@@ -231,6 +231,25 @@ def test_report_is_safe_only_when_every_robot_is_verified():
     assert not SafeSleepReport(results={}).safe_to_stop
 
 
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"max_error_rad": float("nan")}, "max_error_rad"),
+        ({"settle_error_rad": 0.0}, "settle_error_rad"),
+        ({"settle_seconds": -0.1}, "settle_seconds"),
+        ({"verification_samples": 0}, "verification_samples"),
+    ],
+)
+def test_invalid_verification_limits_are_rejected(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        recover_robots_to_sleep(
+            robots={"leader_left": object()},
+            health=object(),
+            sleep_one=lambda *_args: slept("leader_left"),
+            **kwargs,
+        )
+
+
 def test_default_sleep_uses_independent_scope_and_verifies_target():
     calls = []
     robot = SimpleNamespace(
@@ -275,6 +294,10 @@ def test_default_sleep_uses_independent_scope_and_verifies_target():
             [0.1, 0.1],
             [0.2, 0.3],
             [0.2, 0.3],
+            [0.2, 0.3],
+            [0.2, 0.3],
+            [0.2, 0.3],
+            [0.2, 0.3],
         ]
     )
 
@@ -308,7 +331,7 @@ def test_default_sleep_uses_independent_scope_and_verifies_target():
     ) in calls
     assert ("move", (0.1, 0.1)) in calls
     assert ("move", (0.2, 0.3)) in calls
-    assert ("fresh", {"leader_left"}, 3) in calls
+    assert calls.count(("fresh", {"leader_left"}, 1)) == 6
     assert ("torque_off", "leader_left") in calls
     assert ("settle", 0.5) in calls
     assert report.results["leader_left"].torque_off_verified
@@ -400,7 +423,18 @@ def test_post_torque_drift_fails_closed():
         def wait_for_fresh(self, names, **_kwargs):
             return {name: snapshot(name) for name in names}
 
-    positions = iter([[0.0], [0.1], [0.2], [0.35]])
+    positions = iter(
+        [
+            [0.0],
+            [0.1],
+            [0.2],
+            [0.2],
+            [0.2],
+            [0.2],
+            [0.35],
+            [0.2],
+        ]
+    )
     torque_calls = []
     report = recover_robots_to_sleep(
         robots={"leader_left": robot},
@@ -419,11 +453,114 @@ def test_post_torque_drift_fails_closed():
     result = report.results["leader_left"]
     assert result.status is SleepStatus.FAILED
     assert result.phase == "verify_settle"
-    assert result.torque_off_verified
+    assert not result.torque_off_verified
     assert result.max_error_rad == 0.15
     assert "post-torque drift" in result.reason
     assert torque_calls == ["leader_left"]
     assert not report.safe_to_stop
+
+
+def test_middle_pre_torque_sample_outside_tolerance_fails_closed():
+    robot = robot_with_group(
+        names=("waist",),
+        sleep=(0.2,),
+        lower=(-2.0,),
+        upper=(2.0,),
+    )
+
+    class Scope:
+        def __init__(self):
+            import threading
+
+            self.fault_event = threading.Event()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def raise_if_faulted(self):
+            return None
+
+    class Health(SnapshotHealth):
+        def arm_scope(self, *_args, **_kwargs):
+            return Scope()
+
+        def wait_for_fresh(self, names, **_kwargs):
+            return {name: snapshot(name) for name in names}
+
+    positions = iter([[0.0], [0.1], [0.2], [0.35], [0.2]])
+    report = recover_robots_to_sleep(
+        robots={"leader_left": robot},
+        health=Health({"leader_left": snapshot("leader_left")}),
+        prepare_robot=lambda *_args: None,
+        torque_off_robot=lambda *_args: pytest.fail(
+            "one bad sample must retain torque"
+        ),
+        read_positions=lambda _robot: next(positions),
+        home_positions=[0.1],
+        settle_sleep=lambda _seconds: None,
+        move_guarded=lambda **_kwargs: None,
+        plan_duration=lambda *_args, **_kwargs: 4.0,
+        max_error_rad=0.10,
+    )
+
+    result = report.results["leader_left"]
+    assert result.status is SleepStatus.FAILED
+    assert result.phase == "verify_sleep_pose"
+    assert result.max_error_rad == 0.15
+
+
+def test_non_finite_pose_sample_fails_closed():
+    robot = robot_with_group(
+        names=("waist",),
+        sleep=(0.2,),
+        lower=(-2.0,),
+        upper=(2.0,),
+    )
+
+    class Scope:
+        def __init__(self):
+            import threading
+
+            self.fault_event = threading.Event()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def raise_if_faulted(self):
+            return None
+
+    class Health(SnapshotHealth):
+        def arm_scope(self, *_args, **_kwargs):
+            return Scope()
+
+        def wait_for_fresh(self, names, **_kwargs):
+            return {name: snapshot(name) for name in names}
+
+    positions = iter([[0.0], [0.1], [float("nan")]])
+    report = recover_robots_to_sleep(
+        robots={"leader_left": robot},
+        health=Health({"leader_left": snapshot("leader_left")}),
+        prepare_robot=lambda *_args: None,
+        torque_off_robot=lambda *_args: pytest.fail(
+            "non-finite sample must retain torque"
+        ),
+        read_positions=lambda _robot: next(positions),
+        home_positions=[0.1],
+        settle_sleep=lambda _seconds: None,
+        move_guarded=lambda **_kwargs: None,
+        plan_duration=lambda *_args, **_kwargs: 4.0,
+    )
+
+    result = report.results["leader_left"]
+    assert result.status is SleepStatus.FAILED
+    assert result.phase == "verify_sleep_pose"
+    assert "finite" in result.reason
 
 
 def test_torque_off_failure_is_reported_and_not_verified():
@@ -456,7 +593,9 @@ def test_torque_off_failure_is_reported_and_not_verified():
         def wait_for_fresh(self, names, **_kwargs):
             return {name: snapshot(name) for name in names}
 
-    positions = iter([[0.0], [0.1], [0.2]])
+    positions = iter(
+        [[0.0], [0.1], [0.2], [0.2], [0.2]]
+    )
     report = recover_robots_to_sleep(
         robots={"leader_left": robot},
         health=Health({"leader_left": snapshot("leader_left")}),
