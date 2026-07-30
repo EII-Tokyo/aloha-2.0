@@ -117,6 +117,21 @@ class RobotHealthMonitor:
                 raise ValueError(f"robot already registered: {robot_name}")
             self._states[robot_name] = _RobotState(expected_joints=expected)
 
+    def unregister_robot(self, robot_name: str) -> None:
+        """Roll back a registration that has no usable subscription."""
+
+        with self._lock:
+            if (
+                self._active_scope is not None
+                and robot_name in self._active_scope.robot_names
+            ):
+                raise RuntimeError(
+                    f"cannot unregister active robot: {robot_name}"
+                )
+            if robot_name not in self._states:
+                raise KeyError(robot_name)
+            del self._states[robot_name]
+
     def accept(self, robot_name: str, message: object) -> None:
         now = self._clock()
         with self._lock:
@@ -380,14 +395,29 @@ def attach_joint_state_subscriptions(
     from sensor_msgs.msg import JointState
 
     subscriptions = []
-    for robot_name, expected in expected_joints_by_robot.items():
-        monitor.register_robot(robot_name, expected)
-        subscriptions.append(
-            node.create_subscription(
-                JointState,
-                f"/{robot_name}/joint_states",
-                lambda message, name=robot_name: monitor.accept(name, message),
-                10,
+    registered_names = []
+    try:
+        for robot_name, expected in expected_joints_by_robot.items():
+            monitor.register_robot(robot_name, expected)
+            registered_names.append(robot_name)
+            subscriptions.append(
+                node.create_subscription(
+                    JointState,
+                    f"/{robot_name}/joint_states",
+                    lambda message, name=robot_name: monitor.accept(
+                        name,
+                        message,
+                    ),
+                    10,
+                )
             )
-        )
+    except Exception:
+        for subscription in reversed(subscriptions):
+            try:
+                node.destroy_subscription(subscription)
+            except Exception:
+                pass
+        for robot_name in reversed(registered_names):
+            monitor.unregister_robot(robot_name)
+        raise
     return subscriptions

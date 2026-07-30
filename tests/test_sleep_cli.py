@@ -180,7 +180,7 @@ def test_initialization_failure_keeps_complete_recovery_unsafe():
     assert report.results["leader_left"].phase == "initialize"
 
 
-def test_explicit_retry_can_reinitialize_a_previously_missing_arm():
+def test_explicit_retry_stages_a_previously_missing_arm_until_commit():
     configs = [
         {"name": "leader_left", "model": "leader"},
         {"name": "leader_right", "model": "leader"},
@@ -191,7 +191,7 @@ def test_explicit_retry_can_reinitialize_a_previously_missing_arm():
     failures = {"leader_left": "RuntimeError: no status packet"}
     attempted = []
 
-    newly_initialized = retry_failed_initializations(
+    newly_initialized, current_failures = retry_failed_initializations(
         configs,
         robots=robots,
         failures=failures,
@@ -203,8 +203,8 @@ def test_explicit_retry_can_reinitialize_a_previously_missing_arm():
 
     assert attempted == ["leader_left"]
     assert newly_initialized == {"leader_left": recovered_left}
-    assert robots == {
-        "leader_left": recovered_left,
-        "leader_right": existing_right,
+    assert current_failures == {}
+    assert robots == {"leader_right": existing_right}
+    assert failures == {
+        "leader_left": "RuntimeError: no status packet"
     }
-    assert failures == {}

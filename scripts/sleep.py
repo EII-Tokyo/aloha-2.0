@@ -243,27 +243,50 @@ def main(argv=None) -> int:
         def recover():
             nonlocal recovery_attempt
             if recovery_attempt > 0 and initialization_failures:
-                newly_initialized = retry_failed_initializations(
-                    arm_configs,
-                    robots=robots,
-                    failures=initialization_failures,
-                    create_robot=create_robot,
-                    logger=logger,
+                newly_initialized, current_failures = (
+                    retry_failed_initializations(
+                        arm_configs,
+                        robots=robots,
+                        failures=initialization_failures,
+                        create_robot=create_robot,
+                        logger=logger,
+                    )
                 )
                 if newly_initialized:
-                    health_subscriptions.extend(
-                        attach_joint_state_subscriptions(
-                            node,
-                            health,
-                            {
-                                name: _expected_joint_state_names(
-                                    robot
-                                )
-                                for name, robot
-                                in newly_initialized.items()
-                            },
+                    try:
+                        new_subscriptions = (
+                            attach_joint_state_subscriptions(
+                                node,
+                                health,
+                                {
+                                    name: _expected_joint_state_names(
+                                        robot
+                                    )
+                                    for name, robot
+                                    in newly_initialized.items()
+                                },
+                            )
                         )
-                    )
+                    except Exception as exc:
+                        reason = f"{type(exc).__name__}: {exc}"
+                        for robot_name in newly_initialized:
+                            current_failures[robot_name] = reason
+                        logger(
+                            "[safe-sleep] 重试初始化后的订阅创建失败；"
+                            f"保持未初始化状态: {reason}"
+                        )
+                    else:
+                        health_subscriptions.extend(new_subscriptions)
+                        robots.update(newly_initialized)
+                        for robot_name in newly_initialized:
+                            initialization_failures.pop(
+                                robot_name,
+                                None,
+                            )
+                initialization_failures.update(current_failures)
+                if newly_initialized and all(
+                    name in robots for name in newly_initialized
+                ):
                     try:
                         health.wait_for_fresh(
                             newly_initialized,

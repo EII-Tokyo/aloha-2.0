@@ -175,24 +175,19 @@ def retry_failed_initializations(
     failures: dict[str, str],
     create_robot: Callable[[dict], object],
     logger: Callable[[str], None],
-) -> dict[str, object]:
-    """Retry only configured arms that are still absent."""
+) -> tuple[dict[str, object], dict[str, str]]:
+    """Stage retries without mutating live robot/failure registries."""
 
     missing_configs = [
         config
         for config in arm_configs
-        if config["name"] not in robots
-    ]
-    newly_initialized, current_failures = (
-        initialize_robots_independently(
-            missing_configs,
-            create_robot=create_robot,
-            logger=logger,
+        if (
+            config["name"] not in robots
+            and config["name"] in failures
         )
+    ]
+    return initialize_robots_independently(
+        missing_configs,
+        create_robot=create_robot,
+        logger=logger,
     )
-    robots.update(newly_initialized)
-    for robot_name in newly_initialized:
-        failures.pop(robot_name, None)
-    for robot_name, reason in current_failures.items():
-        failures[robot_name] = reason
-    return newly_initialized

@@ -1,4 +1,6 @@
 import math
+import sys
+from types import ModuleType
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +33,16 @@ def make_monitor():
     monitor.register_robot("leader_left", {"waist", "shoulder", "gripper"})
     monitor.register_robot("leader_right", {"waist", "shoulder", "gripper"})
     return clock, monitor
+
+
+@pytest.fixture
+def sensor_msgs_stub(monkeypatch):
+    sensor_msgs = ModuleType("sensor_msgs")
+    sensor_msgs_msg = ModuleType("sensor_msgs.msg")
+    sensor_msgs_msg.JointState = object
+    sensor_msgs.msg = sensor_msgs_msg
+    monkeypatch.setitem(sys.modules, "sensor_msgs", sensor_msgs)
+    monkeypatch.setitem(sys.modules, "sensor_msgs.msg", sensor_msgs_msg)
 
 
 def test_valid_samples_require_consecutive_sequence_updates():
@@ -192,7 +204,9 @@ def test_duplicate_registration_is_rejected():
         monitor.register_robot("leader_left", {"waist"})
 
 
-def test_subscription_wiring_uses_joint_state_topics_without_bus_reads():
+def test_subscription_wiring_uses_joint_state_topics_without_bus_reads(
+    sensor_msgs_stub,
+):
     class FakeNode:
         def __init__(self):
             self.calls = []
@@ -219,4 +233,62 @@ def test_subscription_wiring_uses_joint_state_topics_without_bus_reads():
     subscriptions[0].callback(joint_state(0.1, 0.2, 0.3))
 
     assert [call.topic for call in node.calls] == ["/leader_left/joint_states"]
+    assert monitor.snapshot("leader_left").consecutive_valid == 1
+
+
+def test_subscription_wiring_rolls_back_and_can_retry_after_failure(
+    sensor_msgs_stub,
+):
+    class FakeNode:
+        def __init__(self):
+            self.fail = True
+            self.created = []
+            self.destroyed = []
+
+        def create_subscription(
+            self,
+            message_type,
+            topic,
+            callback,
+            qos,
+        ):
+            if self.fail and self.created:
+                raise RuntimeError("subscription unavailable")
+            subscription = SimpleNamespace(
+                message_type=message_type,
+                topic=topic,
+                callback=callback,
+                qos=qos,
+            )
+            self.created.append(subscription)
+            return subscription
+
+        def destroy_subscription(self, subscription):
+            self.destroyed.append(subscription)
+
+    monitor = RobotHealthMonitor(clock=FakeClock())
+    node = FakeNode()
+    expected = {
+        "leader_left": {"waist", "shoulder", "gripper"},
+        "leader_right": {"waist", "shoulder", "gripper"},
+    }
+
+    with pytest.raises(RuntimeError, match="subscription unavailable"):
+        attach_joint_state_subscriptions(node, monitor, expected)
+    with pytest.raises(KeyError, match="leader_left"):
+        monitor.snapshot("leader_left")
+    with pytest.raises(KeyError, match="leader_right"):
+        monitor.snapshot("leader_right")
+    assert len(node.destroyed) == 1
+
+    node.fail = False
+    node.created.clear()
+    subscriptions = attach_joint_state_subscriptions(
+        node,
+        monitor,
+        expected,
+    )
+
+    assert len(subscriptions) == 2
+    subscriptions[0].callback(joint_state(0.1, 0.2, 0.3))
     assert monitor.snapshot("leader_left").consecutive_valid == 1
