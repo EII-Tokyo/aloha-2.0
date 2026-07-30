@@ -1,9 +1,16 @@
 import pytest
+from pathlib import Path
+import json
+import subprocess
+import sys
 
 from aloha.container_stop_gate import (
     SafetyStateRejected,
     validate_stop_observation,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
+VALIDATOR = ROOT / "scripts" / "validate_safety_state.py"
 
 
 def state_payload(
@@ -114,3 +121,32 @@ def test_running_state_does_not_latch_unowned_recovery_id():
 
     assert observation.recovery_id is None
     assert not observation.safe_to_stop
+
+
+def test_validator_runs_by_absolute_path_from_an_unrelated_cwd(tmp_path):
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(state_payload()),
+        encoding="utf-8",
+    )
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(VALIDATOR),
+            str(state_path),
+            "123",
+            "abc",
+        ],
+        cwd=unrelated,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == (
+        "SAFE_TO_STOP|abc|123|recorder|true"
+    )
