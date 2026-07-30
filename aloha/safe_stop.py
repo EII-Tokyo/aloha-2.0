@@ -67,6 +67,57 @@ def publish_safety_state(
             pass
 
 
+def hold_unsafe_until_safe(
+    *,
+    controller: "SafeStopController",
+    report,
+    retry_recovery,
+    publish_state=publish_safety_state,
+    logger: Callable[[str], None] = print,
+    log_interval_seconds: float = 10.0,
+    retry_poll_seconds: float = 1.0,
+    clock: Callable[[], float] = time.monotonic,
+):
+    """Block runtime teardown until an explicit retry verifies every robot."""
+
+    controller.enter_unsafe_hold()
+    current_report = report
+    last_log = float("-inf")
+    while not current_report.safe_to_stop:
+        now = clock()
+        if now - last_log >= log_interval_seconds:
+            unresolved = [
+                name
+                for name, result in current_report.results.items()
+                if result.status.value != "slept_verified"
+            ]
+            logger(
+                "[UNSAFE_HOLD] 禁止关闭；未确认 sleep: "
+                f"{', '.join(sorted(unresolved))}. "
+                "反馈恢复后执行显式重试。"
+            )
+            last_log = now
+
+        if not controller.wait_for_safety_retry(
+            timeout=retry_poll_seconds
+        ):
+            continue
+
+        logger("[UNSAFE_HOLD] 收到显式重试，重新检查并逐臂回收。")
+        publish_state("RECOVERY_IN_PROGRESS", report=current_report)
+        try:
+            current_report = retry_recovery()
+        except Exception as exc:
+            logger(f"[UNSAFE_HOLD] 重试异常，继续保持运行: {exc}")
+            publish_state("UNSAFE_HOLD", report=current_report)
+            continue
+        if not current_report.safe_to_stop:
+            publish_state("UNSAFE_HOLD", report=current_report)
+
+    controller.leave_unsafe_hold()
+    return current_report
+
+
 def should_defer_s_wakeup(phase: RecordingPhase) -> bool:
     """Keep SIGINT out of robot return phases that own a motion thread."""
     return phase in {

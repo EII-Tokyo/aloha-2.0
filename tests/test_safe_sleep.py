@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from pathlib import Path
 
 from aloha.robot_health import RobotHealthSnapshot
 from aloha.safe_sleep import (
@@ -7,6 +8,10 @@ from aloha.safe_sleep import (
     SleepStatus,
     recover_robots_to_sleep,
 )
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SLEEP_SCRIPT = ROOT / "scripts" / "sleep.py"
 
 
 def snapshot(name, *, valid=True, age=0.01):
@@ -260,3 +265,14 @@ def test_default_sleep_rejects_position_outside_tolerance():
     assert result.status is SleepStatus.FAILED
     assert result.max_error_rad == 0.15
     assert not report.safe_to_stop
+
+
+def test_manual_sleep_uses_isolated_recovery_and_fails_closed():
+    source = SLEEP_SCRIPT.read_text(encoding="utf-8")
+
+    assert "recover_robots_to_sleep" in source
+    assert "sleep_arms" not in source
+    assert "for robot_name, result in report.results.items()" in source
+    assert "if not report.safe_to_stop:" in source
+    assert "UNSAFE_HOLD" in source
+    assert "robot_shutdown" in source

@@ -18,6 +18,7 @@ from aloha.safe_stop import (
 ROOT = Path(__file__).resolve().parents[1]
 RECORDER = ROOT / "scripts/record_episodes_copy.py"
 SERIALIZER = ROOT / "aloha/episode_serialization.py"
+SAFE_STOP_SCRIPT = ROOT / "scripts" / "safe_stop_container.sh"
 
 
 def make_controller():
@@ -127,6 +128,20 @@ def test_safety_state_is_published_atomically(tmp_path):
         "robots": {"leader_left": "unresponsive"},
     }
     assert list(tmp_path.iterdir()) == [state_path]
+
+
+def test_host_container_stop_wrapper_is_fail_closed():
+    source = SAFE_STOP_SCRIPT.read_text(encoding="utf-8")
+
+    assert "aloha2-collect" in source
+    assert "pgrep" in source
+    assert "kill -INT" in source
+    assert "aloha_recorder_safety.json" in source
+    assert "SAFE_TO_STOP" in source
+    assert "UNSAFE_HOLD" in source
+    assert "docker stop --time 120" in source
+    assert "docker kill" not in source
+    assert "docker rm" not in source
 
 
 def test_s_requests_main_thread_interrupt_without_skipping_sleep():
@@ -488,7 +503,7 @@ def test_script_wires_one_shared_command_lock_and_post_save_diagnostic_commit():
     diagnostic_worker = source.split(
         "def _motor6_diagnostics_worker(",
         1,
-    )[1].split("def _run_sleep_pose(", 1)[0]
+    )[1].split("def _load_random_start_positions(", 1)[0]
     assert "wait_for_diagnostic_interval(" in diagnostic_worker
     assert "time.sleep(" not in diagnostic_worker
     assert diagnostic_worker.count("if stop_event.is_set():") >= 4
@@ -538,22 +553,19 @@ def test_motor_diagnostics_are_opt_in_bounded_and_role_aware():
     assert 'args.get("motor6_diagnostics_rate_hz", 0.5)' in source
 
 
-def test_pre_sleep_paths_are_bounded_including_sleep_subprocess():
+def test_pre_sleep_paths_use_in_process_isolated_recovery():
     source = RECORDER.read_text(encoding="utf-8")
     accepted_pre_sleep = source.split(
         'print("[pre-sleep] leaders detected:"',
         1,
     )[1].split("# ====== 保存策略 ======", 1)[0]
-    sleep_runner = source.split("def _run_sleep_pose():", 1)[1].split(
-        "def _load_random_start_positions(",
-        1,
-    )[0]
 
     assert "robot_set_operating_modes" not in accepted_pre_sleep
     assert "_set_operating_modes_bounded(" in accepted_pre_sleep
     assert "_torque_on_bounded(" in accepted_pre_sleep
-    assert "timeout=SLEEP_COMMAND_TIMEOUT_SEC" in sleep_runner
-    assert "except subprocess.TimeoutExpired" in sleep_runner
+    assert "def _run_sleep_pose(" not in source
+    assert "recover_robots_to_sleep(" in source
+    assert "subprocess.run(" not in source
 
 
 def test_s_interrupts_a_blocked_main_thread_in_a_real_process():

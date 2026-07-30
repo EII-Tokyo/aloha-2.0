@@ -91,6 +91,7 @@ from aloha.safe_sleep import (
 )
 from aloha.safe_stop import (
     SafeStopController,
+    hold_unsafe_until_safe,
     publish_safety_state,
 )
 
@@ -112,7 +113,6 @@ from tqdm import tqdm
 # ★ 新增：信号、键盘、线程、子进程支持
 import signal
 import threading
-import subprocess
 
 disable_gravity_compensation = _robot_utils.disable_gravity_compensation
 enable_gravity_compensation = _robot_utils.enable_gravity_compensation
@@ -212,7 +212,6 @@ _COMMAND_COORDINATOR = None
 _KEY_ROUTER = None
 _COMMAND_LOCK = threading.RLock()
 INTERBOTIX_RETURN_SERVICE_TIMEOUT_SEC = 2.0
-SLEEP_COMMAND_TIMEOUT_SEC = 30.0
 ARM_JOINT_NAMES = [
     "waist",
     "shoulder",
@@ -592,34 +591,6 @@ def _motor6_diagnostics_worker(
                 stop_event,
                 max(0.0, interval - (time.time() - started)),
             )
-
-
-def _run_sleep_pose():
-    """
-    让机器人回到 sleep 位。
-    直接调用 sleep.py 脚本，附加一些可选参数；若失败打印错误。
-    """
-    try:
-        cmd = ["python3", str(Path(__file__).resolve().parent / "sleep.py")]
-        if _GLOBAL_ROBOT_BASE:
-            cmd += ["-r", _GLOBAL_ROBOT_BASE]
-        # 这些参数可由你的 sleep.py 选择性支持；支持则更稳
-        cmd += ["--all", "--skip-gravity-compensation", "--fast-sleep"]
-        print(f"[sleep] 执行 sleep 命令: {' '.join(cmd)}")
-        subprocess.run(
-            cmd,
-            check=True,
-            timeout=SLEEP_COMMAND_TIMEOUT_SEC,
-        )
-        print("[sleep] sleep 命令执行完成")
-    except subprocess.TimeoutExpired:
-        print(
-            "[sleep] sleep 命令超过 "
-            f"{SLEEP_COMMAND_TIMEOUT_SEC:.0f} 秒，子进程已终止；"
-            "机器人可能未完全到达 sleep 位。"
-        )
-    except Exception as ee:
-        print(f"[sleep] 执行 sleep 失败：{ee}")
 
 
 def _load_random_start_positions() -> List[Dict[str, object]]:
@@ -1759,41 +1730,15 @@ def _hold_unsafe_runtime(
     clock=time.monotonic,
 ) -> SafeSleepReport:
     """Keep ROS alive until the operator explicitly retries a safe recovery."""
-
-    _SAFE_STOP_CONTROLLER.enter_unsafe_hold()
-    last_log = float("-inf")
-    current_report = report
-    while not current_report.safe_to_stop:
-        now = clock()
-        if now - last_log >= log_interval_seconds:
-            unresolved = [
-                name
-                for name, result in current_report.results.items()
-                if result.status.value != "slept_verified"
-            ]
-            print(
-                "[UNSAFE_HOLD] 禁止关闭；未确认 sleep: "
-                f"{', '.join(sorted(unresolved))}. "
-                "反馈恢复后按 s 显式重试。"
-            )
-            last_log = now
-
-        if not _SAFE_STOP_CONTROLLER.wait_for_safety_retry(timeout=1.0):
-            continue
-
-        print("[UNSAFE_HOLD] 收到显式重试，重新检查并逐臂回收。")
-        publish_state("RECOVERY_IN_PROGRESS", report=current_report)
-        try:
-            current_report = recover_to_sleep(runtime=runtime)
-        except Exception as exc:
-            print(f"[UNSAFE_HOLD] 重试出现异常，继续保持运行: {exc}")
-            publish_state("UNSAFE_HOLD", report=current_report)
-            continue
-        if not current_report.safe_to_stop:
-            publish_state("UNSAFE_HOLD", report=current_report)
-
-    _SAFE_STOP_CONTROLLER.leave_unsafe_hold()
-    return current_report
+    return hold_unsafe_until_safe(
+        controller=_SAFE_STOP_CONTROLLER,
+        report=report,
+        retry_recovery=lambda: recover_to_sleep(runtime=runtime),
+        publish_state=publish_state,
+        logger=print,
+        log_interval_seconds=log_interval_seconds,
+        clock=clock,
+    )
 
 
 def finalize_recorder_runtime(
