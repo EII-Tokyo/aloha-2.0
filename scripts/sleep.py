@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Safely recover every responsive ALOHA arm to verified sleep."""
 
-import argparse
 from pathlib import Path
 import signal
 import sys
@@ -21,12 +20,18 @@ from aloha.robot_utils import (
     get_arm_joint_positions,
     load_yaml_file,
 )
+from aloha.recovery_lease import RecoveryLease
 from aloha.safe_sleep import recover_robots_to_sleep
+from aloha.safe_sleep_runtime import (
+    build_prepare_robot,
+    initialize_ros_context,
+    parse_sleep_args,
+)
 from aloha.safe_stop import (
     SafeStopController,
     hold_unsafe_until_safe,
-    publish_safety_state,
 )
+from aloha.safety_state import RecoveryIdentity, publish_safety_state
 from interbotix_common_modules.common_robot.robot import (
     create_interbotix_global_node,
     robot_shutdown,
@@ -38,6 +43,7 @@ from interbotix_xs_modules.xs_robot.arm import InterbotixManipulatorXS
 SERVICE_TIMEOUT_SECONDS = 2.0
 MOVING_TIMEOUT_SECONDS = 0.30
 IDLE_TIMEOUT_SECONDS = 0.75
+RECOVERY_LOG_MAX_BYTES = 1_000_000
 
 
 def _expected_joint_state_names(robot) -> set[str]:
@@ -58,50 +64,40 @@ def _keyboard_retry_worker(
             controller.request_from_s(wake_main=False)
 
 
-def _print_report(report) -> None:
+class _RecoveryLogger:
+    def __init__(self, recovery_id: str) -> None:
+        self.path = Path(
+            f"/tmp/aloha-safe-sleep-{recovery_id}.log"
+        )
+        self._file = self.path.open(
+            "a",
+            encoding="utf-8",
+            buffering=1,
+        )
+        self._written = self.path.stat().st_size
+
+    def __call__(self, message: str) -> None:
+        print(message, flush=True)
+        encoded_size = len((message + "\n").encode("utf-8"))
+        if self._written + encoded_size > RECOVERY_LOG_MAX_BYTES:
+            return
+        self._file.write(message + "\n")
+        self._written += encoded_size
+
+    def close(self) -> None:
+        self._file.close()
+
+
+def _print_report(report, logger=print) -> None:
     for robot_name, result in report.results.items():
-        print(
+        logger(
             f"[safe-sleep] {robot_name}: {result.status.value}; "
             f"{result.reason}"
         )
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="sleep",
-        description="Move all ALOHA arms to independently verified sleep.",
-    )
-    parser.add_argument(
-        "-a",
-        "--all",
-        action="store_true",
-        default=False,
-        help=(
-            "Compatibility flag. Safe shutdown always verifies every arm."
-        ),
-    )
-    parser.add_argument(
-        "-r",
-        "--robot",
-        required=True,
-        help="Robot configuration such as aloha_stationary.",
-    )
-    parser.add_argument(
-        "--skip-gravity-compensation",
-        action="store_true",
-        default=False,
-        help="Do not request gravity-compensation disable on leaders.",
-    )
-    parser.add_argument(
-        "--fast-sleep",
-        action="store_true",
-        default=False,
-        help=(
-            "Deprecated compatibility flag; the 4 second safety floor "
-            "is always enforced."
-        ),
-    )
-    args = parser.parse_args(argv)
+    args = parse_sleep_args(argv)
 
     base_path = Path(__file__).resolve().parent.parent / "config"
     config = load_yaml_file(
@@ -110,133 +106,172 @@ def main(argv=None) -> int:
         base_path,
     ).get("robot", {})
     dt = 1 / config.get("fps", 50)
-    node = create_interbotix_global_node("aloha")
-    robots = {}
-    for arm_config in (
-        list(config.get("leader_arms", []))
-        + list(config.get("follower_arms", []))
-    ):
-        name = arm_config["name"]
-        print(f"Initializing arm: {name}")
-        robots[name] = InterbotixManipulatorXS(
-            robot_model=arm_config["model"],
-            robot_name=name,
-            node=node,
-            iterative_update_fk=False,
-        )
-
-    robot_startup(node)
-    health = RobotHealthMonitor(watchdog_rate_hz=10.0)
-    health_subscriptions = attach_joint_state_subscriptions(
-        node,
-        health,
-        {
-            name: _expected_joint_state_names(robot)
-            for name, robot in robots.items()
-        },
+    lease = RecoveryLease.acquire(
+        source="standalone",
+        robot=args.robot,
+        recovery_id=args.recovery_id,
     )
-    health.start()
-    publish_safety_state("RUNNING")
-
-    stop_no_save = threading.Event()
-    stop_and_save = threading.Event()
-    skip_sleep = threading.Event()
-    controller = SafeStopController(
-        stop_no_save,
-        stop_and_save,
-        skip_sleep,
+    identity = RecoveryIdentity(
+        recovery_id=lease.metadata.recovery_id,
+        owner_pid=lease.metadata.owner_pid,
+        source=lease.metadata.source,
     )
-    signal.signal(signal.SIGINT, lambda *_: controller.handle_sigint())
-    signal.signal(signal.SIGTERM, lambda *_: controller.handle_sigterm())
-    if hasattr(signal, "SIGUSR1"):
-        signal.signal(
-            signal.SIGUSR1,
-            lambda *_: controller.request_from_s(wake_main=False),
-        )
-    threading.Thread(
-        target=_keyboard_retry_worker,
-        args=(controller,),
-        name="safe-sleep-retry-input",
-        daemon=True,
-    ).start()
-    controller.begin_cleanup()
-
+    logger = _RecoveryLogger(identity.recovery_id)
     try:
-        health.wait_for_fresh(
-            robots,
-            consecutive=3,
-            max_age=IDLE_TIMEOUT_SECONDS,
-            timeout=2.0,
-            stop_requested=lambda: False,
+        import rclpy
+        from rclpy.signals import SignalHandlerOptions
+
+        initialize_ros_context(
+            ok=rclpy.ok,
+            init=rclpy.init,
+            no_signal_handlers=SignalHandlerOptions.NO,
         )
-    except RobotHealthUnavailable as exc:
-        print(
-            "[safe-sleep] 初始健康门未全通过；仍将跳过失联臂并回收"
-            f"其余机械臂: {exc}"
+        node = create_interbotix_global_node("aloha")
+        robots = {}
+        for arm_config in (
+            list(config.get("leader_arms", []))
+            + list(config.get("follower_arms", []))
+        ):
+            name = arm_config["name"]
+            logger(f"Initializing arm: {name}")
+            robots[name] = InterbotixManipulatorXS(
+                robot_model=arm_config["model"],
+                robot_name=name,
+                node=node,
+                iterative_update_fk=False,
+            )
+
+        robot_startup(node)
+        health = RobotHealthMonitor(watchdog_rate_hz=10.0)
+        health_subscriptions = attach_joint_state_subscriptions(
+            node,
+            health,
+            {
+                name: _expected_joint_state_names(robot)
+                for name, robot in robots.items()
+            },
+        )
+        health.start()
+
+        def publish_state(state, *, report=None):
+            publish_safety_state(
+                state,
+                report=report,
+                recovery=identity,
+                context_ok=rclpy.ok(),
+            )
+
+        stop_no_save = threading.Event()
+        stop_and_save = threading.Event()
+        skip_sleep = threading.Event()
+        controller = SafeStopController(
+            stop_no_save,
+            stop_and_save,
+            skip_sleep,
+            logger=logger,
+        )
+        signal.signal(
+            signal.SIGINT,
+            lambda *_: controller.handle_sigint(),
+        )
+        signal.signal(
+            signal.SIGTERM,
+            lambda *_: controller.handle_sigterm(),
+        )
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(
+                signal.SIGUSR1,
+                lambda *_: controller.request_from_s(
+                    wake_main=False
+                ),
+            )
+        threading.Thread(
+            target=_keyboard_retry_worker,
+            args=(controller,),
+            name="safe-sleep-retry-input",
+            daemon=True,
+        ).start()
+        controller.begin_cleanup()
+
+        try:
+            health.wait_for_fresh(
+                robots,
+                consecutive=3,
+                max_age=IDLE_TIMEOUT_SECONDS,
+                timeout=2.0,
+                stop_requested=lambda: False,
+            )
+        except RobotHealthUnavailable as exc:
+            logger(
+                "[safe-sleep] 初始健康门未全通过；仍将跳过失联臂并回收"
+                f"其余机械臂: {exc}"
+            )
+
+        prepare_robot = build_prepare_robot(
+            gravity_compensation_active=(
+                args.gravity_compensation_active
+            ),
+            timeout_seconds=SERVICE_TIMEOUT_SECONDS,
+            set_gravity=set_gravity_compensation_with_timeout,
+            set_mode=set_operating_modes_with_timeout,
+            set_torque=torque_enable_with_timeout,
         )
 
-    def prepare_robot(robot_name, robot):
-        if (
-            robot_name.startswith("leader_")
-            and not args.skip_gravity_compensation
-        ):
-            set_gravity_compensation_with_timeout(
+        def torque_off_robot(_robot_name, robot):
+            torque_enable_with_timeout(
                 robot,
+                "group",
+                "arm",
                 False,
                 timeout_sec=SERVICE_TIMEOUT_SECONDS,
             )
-        set_operating_modes_with_timeout(
-            robot,
-            "group",
-            "arm",
-            "position",
-            timeout_sec=SERVICE_TIMEOUT_SECONDS,
-        )
-        torque_enable_with_timeout(
-            robot,
-            "group",
-            "arm",
-            True,
-            timeout_sec=SERVICE_TIMEOUT_SECONDS,
-        )
 
-    def recover():
-        return recover_robots_to_sleep(
-            robots=robots,
-            health=health,
-            prepare_robot=prepare_robot,
-            read_positions=get_arm_joint_positions,
-            dt=dt,
-            minimum_seconds=4.0,
-            max_joint_speed=0.4,
-            moving_timeout=MOVING_TIMEOUT_SECONDS,
-            idle_timeout=IDLE_TIMEOUT_SECONDS,
-            stop_requested=lambda: False,
-            logger=print,
-        )
+        def recover():
+            return recover_robots_to_sleep(
+                robots=robots,
+                health=health,
+                prepare_robot=prepare_robot,
+                torque_off_robot=torque_off_robot,
+                read_positions=get_arm_joint_positions,
+                safe_sleep_positions=config.get(
+                    "safe_sleep_positions",
+                    {},
+                ),
+                dt=dt,
+                minimum_seconds=4.0,
+                max_joint_speed=0.4,
+                moving_timeout=MOVING_TIMEOUT_SECONDS,
+                idle_timeout=IDLE_TIMEOUT_SECONDS,
+                stop_requested=lambda: False,
+                logger=logger,
+            )
 
-    publish_safety_state("RECOVERY_IN_PROGRESS")
-    report = recover()
-    _print_report(report)
-    if not report.safe_to_stop:
-        publish_safety_state("UNSAFE_HOLD", report=report)
-        print(
-            "[UNSAFE_HOLD] ROS 保持运行。反馈恢复后输入 s 回车，"
-            "或发送 SIGUSR1，显式重试。"
-        )
-        report = hold_unsafe_until_safe(
-            controller=controller,
-            report=report,
-            retry_recovery=recover,
-            publish_state=publish_safety_state,
-            logger=print,
-        )
-        _print_report(report)
+        publish_state("RECOVERY_IN_PROGRESS")
+        report = recover()
+        _print_report(report, logger)
+        if not report.safe_to_stop:
+            publish_state("UNSAFE_HOLD", report=report)
+            logger(
+                "[UNSAFE_HOLD] ROS 保持运行。反馈恢复后输入 s 回车，"
+                "或发送 SIGUSR1，显式重试。"
+            )
+            report = hold_unsafe_until_safe(
+                controller=controller,
+                report=report,
+                retry_recovery=recover,
+                publish_state=publish_state,
+                logger=logger,
+            )
+            _print_report(report, logger)
 
-    publish_safety_state("SAFE_TO_STOP", report=report)
-    health.stop()
-    robot_shutdown(node)
-    return 0
+        publish_state("SAFE_TO_STOP", report=report)
+        health.stop()
+        del health_subscriptions
+        robot_shutdown(node)
+        return 0
+    finally:
+        logger.close()
+        lease.release()
 
 
 if __name__ == "__main__":

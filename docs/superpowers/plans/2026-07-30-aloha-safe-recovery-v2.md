@@ -451,6 +451,7 @@ git commit -m "fix: verify arms after torque off"
 ### Task 5: Standalone recovery with explicit ROS and gravity ownership
 
 **Files:**
+- Create: `aloha/safe_sleep_runtime.py`
 - Modify: `scripts/sleep.py`
 - Modify: `tests/test_safe_sleep.py`
 - Create: `tests/test_sleep_cli.py`
@@ -511,7 +512,10 @@ parser.add_argument(
 parser.add_argument("--recovery-id")
 ```
 
-Call `initialize_ros_context()` before
+Keep `parse_sleep_args`, `initialize_ros_context`, and
+`build_prepare_robot` in `aloha/safe_sleep_runtime.py` so their policy is
+tested without importing ROS or Interbotix hardware packages. Call
+`initialize_ros_context()` before
 `create_interbotix_global_node("aloha")`, acquire `RecoveryLease`, pass the
 configured safe poses and a bounded arm-group torque-off callback, and publish
 all states with a `RecoveryIdentity` built from the lease metadata. All prints

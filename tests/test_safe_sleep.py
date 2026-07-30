@@ -481,6 +481,13 @@ def test_torque_off_failure_is_reported_and_not_verified():
 def test_manual_sleep_uses_isolated_recovery_and_fails_closed():
     source = SLEEP_SCRIPT.read_text(encoding="utf-8")
 
+    assert "initialize_ros_context(" in source
+    assert "SignalHandlerOptions.NO" in source
+    assert "RecoveryLease.acquire(" in source
+    assert "RecoveryIdentity(" in source
+    assert "gravity_compensation_active=" in source
+    assert '"safe_sleep_positions"' in source
+    assert "torque_off_robot=" in source
     assert "recover_robots_to_sleep" in source
     assert "sleep_arms" not in source
     assert "for robot_name, result in report.results.items()" in source
