@@ -18,10 +18,13 @@ def plan_motion_duration(
     minimum_seconds: float = 4.0,
     max_joint_speed: float = 0.4,
 ) -> float:
-    if minimum_seconds < 4.0:
-        raise ValueError(
-            "minimum_seconds must preserve the official 4.0 second floor"
-        )
+    if (
+        isinstance(minimum_seconds, bool)
+        or not isinstance(minimum_seconds, (int, float))
+        or minimum_seconds <= 0
+        or not math.isfinite(minimum_seconds)
+    ):
+        raise ValueError("minimum_seconds must be positive and finite")
     if max_joint_speed <= 0 or not math.isfinite(max_joint_speed):
         raise ValueError("max_joint_speed must be positive and finite")
     if len(current) == 0 or len(current) != len(target):
@@ -41,7 +44,10 @@ def plan_motion_duration(
             target_values,
         )
     )
-    return max(float(minimum_seconds), max_delta / float(max_joint_speed))
+    return max(
+        float(minimum_seconds),
+        max_delta / float(max_joint_speed),
+    )
 
 
 def move_robots_guarded(

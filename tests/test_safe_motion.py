@@ -22,12 +22,19 @@ def fake_robot(name, publishes, current=(0.0,)):
     return SimpleNamespace(arm=FakeArm())
 
 
-def test_duration_never_shorter_than_official_four_seconds():
+def test_duration_uses_caller_selected_two_second_floor():
     assert plan_motion_duration(
         current=[0.0, 0.0],
         target=[0.1, 0.2],
-        minimum_seconds=4.0,
+        minimum_seconds=2.0,
         max_joint_speed=0.4,
+    ) == 2.0
+
+
+def test_duration_default_remains_four_seconds():
+    assert plan_motion_duration(
+        current=[0.0],
+        target=[0.1],
     ) == 4.0
 
 
@@ -35,14 +42,25 @@ def test_duration_expands_for_large_joint_delta():
     assert plan_motion_duration(
         current=[0.0],
         target=[2.0],
-        minimum_seconds=4.0,
+        minimum_seconds=2.0,
         max_joint_speed=0.4,
     ) == 5.0
 
 
-def test_duration_rejects_short_floor_and_invalid_inputs():
-    with pytest.raises(ValueError, match="official 4.0 second floor"):
-        plan_motion_duration([0.0], [0.1], minimum_seconds=3.9)
+@pytest.mark.parametrize(
+    "minimum_seconds",
+    [0.0, -0.1, float("nan"), float("inf"), True],
+)
+def test_duration_rejects_invalid_minimum(minimum_seconds):
+    with pytest.raises(ValueError, match="minimum_seconds"):
+        plan_motion_duration(
+            [0.0],
+            [0.1],
+            minimum_seconds=minimum_seconds,
+        )
+
+
+def test_duration_rejects_invalid_speed_and_pose_lengths():
     with pytest.raises(ValueError, match="max_joint_speed"):
         plan_motion_duration([0.0], [0.1], max_joint_speed=0.0)
     with pytest.raises(ValueError, match="same non-zero length"):
