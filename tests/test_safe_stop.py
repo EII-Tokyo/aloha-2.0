@@ -451,7 +451,7 @@ def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
     recovery = finalizer.index("report = recover(runtime=runtime)", begin)
     unsafe_gate = finalizer.index("if not report.safe_to_stop:", recovery)
     safe_state = finalizer.index(
-        'publish_state("SAFE_TO_STOP"',
+        'publish_owned_state("SAFE_TO_STOP"',
         unsafe_gate,
     )
     restore_idle = finalizer.index(
@@ -469,7 +469,7 @@ def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
         < health_stop
         < shutdown
     )
-    assert 'publish_state("UNSAFE_HOLD"' in finalizer
+    assert 'publish_owned_state("UNSAFE_HOLD"' in finalizer
     assert "return report" in finalizer[unsafe_gate:safe_state]
 
 
@@ -629,6 +629,55 @@ def test_s_interrupts_a_blocked_main_thread_in_a_real_process():
     assert "stopped=True skip=False" in result.stdout
 
 
+def test_double_sigint_keeps_real_rclpy_context_valid():
+    pytest.importorskip("rclpy")
+    program = textwrap.dedent(
+        """
+        import signal
+        import threading
+
+        import rclpy
+        from rclpy.signals import SignalHandlerOptions
+
+        from aloha.safe_sleep_runtime import initialize_ros_context
+        from aloha.safe_stop import SafeStopController
+
+        initialize_ros_context(
+            ok=rclpy.ok,
+            init=rclpy.init,
+            no_signal_handlers=SignalHandlerOptions.NO,
+        )
+        stop = threading.Event()
+        save = threading.Event()
+        skip = threading.Event()
+        controller = SafeStopController(stop, save, skip)
+        signal.signal(
+            signal.SIGINT,
+            lambda *_: controller.handle_sigint(),
+        )
+        controller.handle_sigint()
+        try:
+            controller.handle_sigint()
+        except KeyboardInterrupt:
+            print(f"context_ok={rclpy.ok()}")
+        finally:
+            rclpy.shutdown()
+        """
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        timeout=3.0,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "context_ok=True" in result.stdout
+
+
 def test_robot_runtime_lifecycle_is_process_scoped():
     source = RECORDER.read_text(encoding="utf-8")
     runtime_factory = source.split(
@@ -653,8 +702,8 @@ def test_robot_runtime_lifecycle_is_process_scoped():
     assert runtime_factory.count("robot_startup(") == 1
     assert "_SAFE_STOP_CONTROLLER.begin_cleanup()" in runtime_finalizer
     assert "report = recover(runtime=runtime)" in runtime_finalizer
-    assert 'publish_state("UNSAFE_HOLD"' in runtime_finalizer
-    assert 'publish_state("SAFE_TO_STOP"' in runtime_finalizer
+    assert 'publish_owned_state("UNSAFE_HOLD"' in runtime_finalizer
+    assert 'publish_owned_state("SAFE_TO_STOP"' in runtime_finalizer
     assert "robot_shutdown()" in runtime_finalizer
 
     for process_scoped_call in (
@@ -669,6 +718,30 @@ def test_robot_runtime_lifecycle_is_process_scoped():
 
     assert main.count("create_recorder_runtime(") == 1
     assert main.count("finalize_recorder_runtime(") == 1
+
+
+def test_recorder_owns_ros_signals_and_gates_invalid_context():
+    source = RECORDER.read_text(encoding="utf-8")
+    main = source.split("def main(", 1)[1].split(
+        'if __name__ == "__main__":',
+        1,
+    )[0]
+    finalizer = source.split(
+        "def finalize_recorder_runtime(",
+        1,
+    )[1].split("def capture_one_episode(", 1)[0]
+
+    assert "SignalHandlerOptions.NO" in main
+    assert "initialize_ros_context(" in main
+    assert "RecoveryLease.acquire" in finalizer
+    assert "if context_ok():" in finalizer
+    assert "EXTERNAL_RECOVERY_REQUIRED" in finalizer
+    assert "run_external_recovery(" in source
+    invalid_branch = finalizer.split(
+        "        else:\n            publish_owned_state",
+        1,
+    )[1]
+    assert "recover(runtime=runtime" not in invalid_branch
 
 
 def test_recorder_wires_staging_validation_and_continuous_session():

@@ -228,6 +228,8 @@ def sleep_report(*, safe):
                 status=status,
                 max_error_rad=0.01 if safe else None,
                 reason="test",
+                phase="complete" if safe else "health_gate",
+                torque_off_verified=safe,
             )
         }
     )
@@ -279,6 +281,7 @@ def test_finalizer_sleeps_responsive_robots_after_opening_failure(
             calls.append("recover_to_sleep") or sleep_report(safe=True)
         ),
         publish_state=lambda *_args, **_kwargs: None,
+        context_ok=lambda: True,
     )
 
     assert calls[:2] == ["begin_cleanup", "recover_to_sleep"]
@@ -310,9 +313,10 @@ def test_finalizer_calls_shutdown_only_after_complete_verified_report(
         recorder.finalize_recorder_runtime(
             runtime,
             sleep_required=True,
-            recover_to_sleep=lambda **_kwargs: report,
-            publish_state=lambda *_args, **_kwargs: None,
-            unsafe_hold=lambda **_kwargs: None,
+                recover_to_sleep=lambda **_kwargs: report,
+                publish_state=lambda *_args, **_kwargs: None,
+                unsafe_hold=lambda **_kwargs: None,
+                context_ok=lambda: True,
         )
         return runtime, calls
 
@@ -347,15 +351,117 @@ def test_unsafe_report_enters_latched_hold_and_keeps_monitor_alive(
         runtime,
         sleep_required=True,
         recover_to_sleep=lambda **_kwargs: sleep_report(safe=False),
-        publish_state=lambda state, report=None: states.append(state),
+        publish_state=lambda state, report=None, **_kwargs: states.append(
+            state
+        ),
         unsafe_hold=lambda **kwargs: hold_reports.append(
             kwargs["report"]
         ),
+        context_ok=lambda: True,
     )
 
     assert states[-1] == "UNSAFE_HOLD"
     assert hold_reports
     assert not runtime.health.stopped
+
+
+def test_invalid_context_uses_external_recovery_without_parent_robot_calls(
+    monkeypatch,
+):
+    recorder = load_recorder()
+    runtime = fake_finalizer_runtime()
+    calls = []
+
+    class Lease:
+        metadata = SimpleNamespace(
+            recovery_id="fallback-1",
+            owner_pid=123,
+            source="recorder",
+        )
+
+        def release(self):
+            calls.append("release")
+
+    monkeypatch.setattr(
+        recorder,
+        "_SAFE_STOP_CONTROLLER",
+        SimpleNamespace(
+            begin_cleanup=lambda: calls.append("begin_cleanup"),
+            enter_unsafe_hold=lambda: calls.append("enter_external"),
+            leave_unsafe_hold=lambda: calls.append("leave_external"),
+        ),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "robot_shutdown",
+        lambda: pytest.fail(
+            "invalid parent context must not call robot_shutdown"
+        ),
+    )
+
+    report = recorder.finalize_recorder_runtime(
+        runtime,
+        sleep_required=True,
+        robot_name="aloha_stationary",
+        gravity_compensation_active=False,
+        context_ok=lambda: False,
+        lease_factory=lambda **_kwargs: Lease(),
+        recover_to_sleep=lambda **_kwargs: pytest.fail(
+            "invalid context must not run in-process recovery"
+        ),
+        external_recovery=lambda **kwargs: (
+            calls.append(("external", kwargs))
+            or sleep_report(safe=True)
+        ),
+        publish_state=lambda state, **kwargs: calls.append(
+            ("state", state, kwargs["context_ok"])
+        ),
+    )
+
+    assert report.safe_to_stop
+    assert (
+        "external",
+        {
+            "robot_name": "aloha_stationary",
+            "recovery_id": "fallback-1",
+            "gravity_compensation_active": False,
+        },
+    ) in calls
+    assert ("state", "EXTERNAL_RECOVERY_REQUIRED", False) in calls
+    assert calls.count("release") == 2
+    assert not runtime.health.stopped
+
+
+def test_recorder_safe_sleep_skips_gravity_service_when_inactive(
+    monkeypatch,
+):
+    recorder = load_recorder()
+    calls = []
+    monkeypatch.setattr(
+        recorder,
+        "_disable_gravity_compensation_bounded",
+        lambda _robot: pytest.fail(
+            "inactive gravity must not create or wait for a service"
+        ),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "_set_operating_modes_bounded",
+        lambda *_args, **_kwargs: calls.append("mode"),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "_torque_enable_bounded",
+        lambda *_args, **_kwargs: calls.append("torque"),
+    )
+
+    recorder._prepare_robot_for_safe_sleep(
+        "leader_left",
+        object(),
+        gravity_compensation_active=False,
+    )
+
+    assert calls == ["mode", "torque"]
 
 
 def test_prepare_episode_start_moves_home_once_then_rearms_current_pose():

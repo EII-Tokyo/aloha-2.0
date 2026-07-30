@@ -538,6 +538,8 @@ git commit -m "fix: make standalone safe sleep context independent"
 ### Task 6: Recorder context gate and external fallback
 
 **Files:**
+- Create: `aloha/external_recovery.py`
+- Create: `tests/test_external_recovery.py`
 - Modify: `aloha/safe_stop.py`
 - Modify: `scripts/record_episodes_copy.py`
 - Modify: `tests/test_safe_stop.py`
