@@ -19,10 +19,21 @@ DEFAULT_PEDAL_PATH = Path(
 
 
 class FootPedalEventDecoder:
-    """Decode complete Linux input records and emit accepted commands."""
+    """Decode complete Linux input records and emit debounced commands."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        debounce_seconds: float = 1.0,
+        logger: Callable[[str], None] = print,
+    ) -> None:
+        if debounce_seconds < 0:
+            raise ValueError("debounce_seconds must be non-negative")
         self._buffer = bytearray()
+        self._debounce_seconds = float(debounce_seconds)
+        self._logger = logger
+        self._pressed = False
+        self._last_accepted_at: Optional[float] = None
 
     def feed(self, data: bytes) -> list[str]:
         self._buffer.extend(data)
@@ -31,9 +42,37 @@ class FootPedalEventDecoder:
         while len(self._buffer) >= record_size:
             raw = bytes(self._buffer[:record_size])
             del self._buffer[:record_size]
-            _, _, event_type, code, value = INPUT_EVENT_STRUCT.unpack(raw)
-            if event_type == EV_KEY and code == KEY_B and value == 1:
-                commands.append("b")
+            seconds, microseconds, event_type, code, value = (
+                INPUT_EVENT_STRUCT.unpack(raw)
+            )
+            if event_type != EV_KEY or code != KEY_B:
+                continue
+            if value == 0:
+                self._pressed = False
+                continue
+            if value != 1:
+                continue
+            event_time = (
+                float(seconds) + float(microseconds) / 1_000_000.0
+            )
+            if self._pressed:
+                self._logger(
+                    "[foot-pedal] 丢弃重复按下事件（尚未释放）"
+                )
+                continue
+            self._pressed = True
+            if (
+                self._last_accepted_at is not None
+                and event_time - self._last_accepted_at
+                < self._debounce_seconds
+            ):
+                self._logger(
+                    "[foot-pedal] 丢弃防抖窗口内的重复触发"
+                )
+                continue
+            self._last_accepted_at = event_time
+            self._logger("[foot-pedal] 接受一次按下触发")
+            commands.append("b")
         return commands
 
 
@@ -51,10 +90,13 @@ class FootPedalListener:
         wait_readable: Callable = select.select,
         retry_interval: float = 1.0,
         poll_interval: float = 0.2,
+        debounce_seconds: float = 1.0,
         logger: Callable[[str], None] = print,
     ) -> None:
         if retry_interval <= 0 or poll_interval <= 0:
             raise ValueError("listener intervals must be positive")
+        if debounce_seconds < 0:
+            raise ValueError("debounce_seconds must be non-negative")
         self.path = Path(path)
         self._on_press = on_press
         self._open_device = open_device
@@ -63,6 +105,7 @@ class FootPedalListener:
         self._wait_readable = wait_readable
         self._retry_interval = retry_interval
         self._poll_interval = poll_interval
+        self._debounce_seconds = float(debounce_seconds)
         self._logger = logger
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -115,7 +158,10 @@ class FootPedalListener:
                 self._stop.wait(self._retry_interval)
 
     def _read_open_device(self, descriptor: int) -> None:
-        decoder = FootPedalEventDecoder()
+        decoder = FootPedalEventDecoder(
+            debounce_seconds=self._debounce_seconds,
+            logger=self._logger,
+        )
         while not self._stop.is_set():
             readable, _, _ = self._wait_readable(
                 [descriptor],

@@ -3,6 +3,8 @@ from pathlib import Path
 import struct
 import time
 
+import pytest
+
 from aloha.local_pedal import FootPedalEventDecoder, FootPedalListener
 from aloha.record_trigger import (
     RecordingEvents,
@@ -18,8 +20,22 @@ ROOT = Path(__file__).resolve().parents[1]
 RECORDER = ROOT / "scripts/record_episodes_copy.py"
 
 
-def event_bytes(event_type=EV_KEY, code=KEY_B, value=1):
-    return INPUT_EVENT.pack(0, 0, event_type, code, value)
+def event_bytes(
+    event_type=EV_KEY,
+    code=KEY_B,
+    value=1,
+    *,
+    timestamp=0.0,
+):
+    seconds = int(timestamp)
+    microseconds = int(round((timestamp - seconds) * 1_000_000))
+    return INPUT_EVENT.pack(
+        seconds,
+        microseconds,
+        event_type,
+        code,
+        value,
+    )
 
 
 def wait_until(predicate, timeout=1.0):
@@ -35,10 +51,14 @@ def test_decoder_accepts_only_key_b_press():
     decoder = FootPedalEventDecoder()
 
     assert decoder.feed(event_bytes()) == ["b"]
+    assert decoder.feed(event_bytes(value=1, timestamp=0.1)) == []
     assert decoder.feed(event_bytes(value=0)) == []
     assert decoder.feed(event_bytes(value=2)) == []
     assert decoder.feed(event_bytes(code=30)) == []
     assert decoder.feed(event_bytes(event_type=2)) == []
+    assert decoder.feed(
+        event_bytes(value=1, timestamp=1.1)
+    ) == ["b"]
 
 
 def test_decoder_reassembles_fragmented_input_event():
@@ -53,8 +73,50 @@ def test_decoder_handles_multiple_records_per_read():
     decoder = FootPedalEventDecoder()
 
     assert decoder.feed(
-        event_bytes(value=1) + event_bytes(value=0) + event_bytes(value=1)
+        event_bytes(value=1, timestamp=1.0)
+        + event_bytes(value=0, timestamp=1.1)
+        + event_bytes(value=1, timestamp=2.1)
     ) == ["b", "b"]
+
+
+def test_decoder_requires_release_before_accepting_another_press():
+    decoder = FootPedalEventDecoder(debounce_seconds=0.0)
+
+    assert decoder.feed(event_bytes(value=1, timestamp=1.0)) == ["b"]
+    assert decoder.feed(event_bytes(value=1, timestamp=1.1)) == []
+    assert decoder.feed(event_bytes(value=0, timestamp=1.2)) == []
+    assert decoder.feed(event_bytes(value=1, timestamp=1.3)) == ["b"]
+
+
+def test_decoder_drops_second_macro_inside_debounce_window():
+    decoder = FootPedalEventDecoder(debounce_seconds=1.0)
+
+    first = event_bytes(value=1, timestamp=10.0)
+    release = event_bytes(value=0, timestamp=10.1)
+    early_second = event_bytes(value=1, timestamp=10.2)
+    early_release = event_bytes(value=0, timestamp=10.3)
+    later_second = event_bytes(value=1, timestamp=11.1)
+
+    assert decoder.feed(
+        first + release + early_second + early_release
+    ) == ["b"]
+    assert decoder.feed(later_second) == ["b"]
+
+
+def test_decoder_ignores_key_repeat_without_rearming():
+    decoder = FootPedalEventDecoder(debounce_seconds=0.0)
+
+    assert decoder.feed(
+        event_bytes(value=1, timestamp=1.0)
+        + event_bytes(value=2, timestamp=1.1)
+        + event_bytes(value=0, timestamp=1.2)
+        + event_bytes(value=1, timestamp=1.3)
+    ) == ["b", "b"]
+
+
+def test_decoder_rejects_negative_debounce():
+    with pytest.raises(ValueError, match="non-negative"):
+        FootPedalEventDecoder(debounce_seconds=-0.1)
 
 
 def test_listener_delivers_one_callback_for_one_press():
@@ -73,6 +135,39 @@ def test_listener_delivers_one_callback_for_one_press():
             os.write(write_fd, event_bytes(value=1) + event_bytes(value=0))
             wait_until(lambda: received == ["b"])
     finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_listener_drops_a_second_macro_inside_debounce_window():
+    read_fd, write_fd = os.pipe()
+    received = []
+    logs = []
+    listener = FootPedalListener(
+        "/unused",
+        lambda: received.append("b"),
+        open_device=lambda path, flags: read_fd,
+        close_device=lambda fd: None,
+        retry_interval=0.01,
+        poll_interval=0.01,
+        debounce_seconds=1.0,
+        logger=logs.append,
+    )
+    try:
+        listener.start()
+        os.write(
+            write_fd,
+            event_bytes(value=1, timestamp=10.0)
+            + event_bytes(value=0, timestamp=10.1)
+            + event_bytes(value=1, timestamp=10.2)
+            + event_bytes(value=0, timestamp=10.3),
+        )
+        wait_until(
+            lambda: any("丢弃防抖窗口" in item for item in logs)
+        )
+        assert received == ["b"]
+    finally:
+        listener.close()
         os.close(read_fd)
         os.close(write_fd)
 
@@ -168,9 +263,17 @@ def test_two_pedal_presses_share_recording_trigger_controller():
     )
     try:
         listener.start()
-        os.write(write_fd, event_bytes())
+        os.write(
+            write_fd,
+            event_bytes(value=1, timestamp=10.0)
+            + event_bytes(value=0, timestamp=10.1),
+        )
         wait_until(lambda: results == [TriggerResult.STARTED])
-        os.write(write_fd, event_bytes())
+        os.write(
+            write_fd,
+            event_bytes(value=1, timestamp=11.1)
+            + event_bytes(value=0, timestamp=11.2),
+        )
         wait_until(
             lambda: results == [TriggerResult.STARTED, TriggerResult.STOPPED]
         )
