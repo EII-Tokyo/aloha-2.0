@@ -124,9 +124,12 @@ python3 record_episodes_copy.py \
 `record_episodes_copy.py` 默认流程：
 - 启动后双臂移动到固定初始臂位姿，夹爪随机张合。
 - 闭合两侧 leader 夹爪后，follower 开始跟随，同时立即开始采集数据。
-- 采集中按 `b` 结束采集，并由 leader 带 follower 回到初始位置。
-- 回到初始位置时，夹爪先张开，再移动到随机张合状态。
-- 默认会把“回到初始位置”这段过程数据也保存进数据集。
+- 采集中按 `b` 结束采集；follower 停在最后命令位置，episode 交给后台
+  worker 保存，默认不回 HOME。
+- 默认以 `best-effort` 尝试锁定 leader；若 SDK 拒绝当前位姿，leader 保持
+  自由，但本条 episode 仍会保存。
+- 两侧 leader 夹爪完成一次明确的打开再闭合手势后，可在当前位置恢复
+  follower 跟随并准备下一条采集。
 - 默认启用第 4/6 关节连续角度处理：leader 侧会展开 `forearm_roll` 和
   `wrist_rotate` 的跨圈角度，follower 侧会把这两个关节切到 Dynamixel
   `ext_position` 模式，用于避免超过一圈后的位置跳变/失控。
@@ -192,8 +195,13 @@ codex --sandbox danger-full-access --ask-for-approval never
 - `--random-start-positions`：使用 `config/sampled_start_positions_1000_structured.json` 中采样的随机初始臂位姿。不加该参数时使用固定初始臂位姿。
 - `--start-trigger gripper`：默认值。闭合两侧 leader 夹爪后立即开始采集。
 - `--start-trigger b`：闭合两侧 leader 夹爪后 follower 先跟随，但不写入数据；第一次按 `b` 开始采集，第二次按 `b` 结束采集。
-- `--no-save-return-to-start-on-b`：按 `b` 结束后仍然回到初始位置，但不保存回程过程，只保存正式操作段。
+- `--no-save-return-to-start-on-b`：在回 HOME 兼容流程中不保存回程过程，只保存正式操作段。
 - `--return-home-between-episodes`：恢复每条 accepted episode 后回 HOME 的兼容流程；默认不加，保持结束位置。
+- `--leader-hold-policy strict|best-effort|off`：停止采集时的 leader
+  当前位姿锁定策略。默认 `best-effort`；`strict` 在锁定失败时不保存；
+  `off` 完全跳过锁定。
+- `--pedal-debounce-seconds <秒>`：103 本地 PCsensor 脚踏板两次有效触发的
+  最小间隔，默认 `1.0` 秒；不影响键盘和 Unix socket 触发。
 - `--video-encoder auto|nvenc|cpu`：选择 MP4 编码器；默认 `auto`，实际探测 NVENC 后自动回退 CPU。
 - `--rearm-max-joint-error-rad <值>`：当前位置唤醒前允许的最大 leader/follower 单关节误差，默认 `0.1`。
 - `--rearm-debounce-samples <N>`：双 leader 夹爪打开和闭合各自需要的连续采样数，默认 `3`。
@@ -223,7 +231,10 @@ cd /root/interbotix_ws/src/aloha/scripts/
 python3 record_episodes_copy.py \
   --task_name aloha_stationary \
   --robot aloha_stationary \
-  --start-trigger b
+  --start-trigger b \
+  --video-encoder nvenc \
+  --leader-hold-policy best-effort \
+  --pedal-debounce-seconds 1.0
 ```
 
 看到以下两条信息后，脚踏板已经就绪：
@@ -234,9 +245,10 @@ python3 record_episodes_copy.py \
 ```
 
 1. 第一次踩踏：输出 `[b] 开始采集 episode 数据`。
-2. 第二次踩踏：停止采集，leader 和 follower 臂固定在当前位置，并把 episode
-   移交后台保存 worker；正常连续采集不再自动回 HOME。leader 夹爪保持无扭矩，
-   仍可执行唤醒手势。
+2. 第二次踩踏：停止采集，follower 停在最后命令位置，并把 episode 移交后台
+   保存 worker；正常连续采集不再自动回 HOME。程序会尝试锁定 leader 当前
+   位姿；如果 SDK 拒绝该位姿，默认 `best-effort` 会打印警告并继续保存，
+   leader 保持自由。
 3. 操作者摆放瓶子。离开机器人工作区后，将两侧 leader 夹爪明确打开，再同时
    闭合。
 4. 程序记录两侧 leader/follower 的 6 个臂关节误差用于诊断，但不再使用默认
@@ -245,11 +257,27 @@ python3 record_episodes_copy.py \
 5. 在当前位置遥操作到下一条数据的起点，踩脚踏板开始采集；再踩一次结束。
    同一采集进程可重复此流程。
 
-只接受按下事件；松开、repeat、其他按键和其他输入设备不会触发。终端手动输入
-`b` 和私有 Unix socket 触发仍然可用，并与脚踏板共享同一个加锁的状态控制器。
-停止到 worker 接管完成前的多余踩踏会被忽略。后台 worker 编码、写盘、验证和
-原子发布时，机器人状态机仍可完成当前位置重唤醒和遥操作；脚踏板只在重新进入
-等待采集状态后才会开始下一条数据。
+本地脚踏板使用按下/松开边沿状态和默认 `1.0` 秒防抖，只接受完整物理动作的
+一次按下；松开、repeat、未松开时的重复按下、其他按键和其他输入设备不会触发。
+正常接受会打印 `[foot-pedal] 接受一次按下触发`；硬件在窗口内重复发码会打印
+`[foot-pedal] 丢弃防抖窗口内的重复触发`，被丢弃事件不会改变采集状态。
+终端手动输入 `b` 和私有 Unix socket 触发仍然可用，并与脚踏板共享同一个加锁
+的状态控制器，但不受本地 PCsensor 防抖参数影响。停止到 worker 接管完成前的
+多余踩踏会被忽略。后台 worker 编码、写盘、验证和原子发布时，机器人状态机
+仍可完成当前位置重唤醒和遥操作；脚踏板只在重新进入等待采集状态后才会开始
+下一条数据。
+
+Leader 当前位姿锁定策略：
+
+- `best-effort`（默认）：尝试锁定；失败时明确警告“Leader 未被机械锁定”，
+  但 episode 继续保存。
+- `off`：完全跳过锁定，使用 `--leader-hold-policy off` 显式绕过严格的
+  Leader 当前位姿锁定。
+- `strict`：保留旧的失败关闭行为；锁定失败时强制不保存并进入安全清理。
+
+在 `best-effort` 锁定失败或 `off` 模式下，leader 没有机械锁定；follower
+停在最后命令位置。操作员必须控制 leader，并在继续摆放物体时与机械臂保持
+安全距离。
 
 保存 worker 同时最多持有一条未完成的 episode，避免原始 RGB 图像无限占用
 内存。如果上一条尚未完成而当前条已经结束，主流程会让 follower 保持当前位置
