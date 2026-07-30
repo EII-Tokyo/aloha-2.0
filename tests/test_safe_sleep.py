@@ -100,6 +100,65 @@ def test_model_pose_is_used_when_no_machine_override_exists():
     ) == (0.2, -1.0)
 
 
+def test_model_pose_inside_true_limit_but_inside_margin_is_accepted():
+    info = group_info(
+        names=("shoulder",),
+        sleep=(-1.880,),
+        lower=(-1.885,),
+        upper=(1.990,),
+    )
+
+    assert resolve_safe_sleep_target(
+        "leader_left",
+        info,
+        {},
+        limit_margin_rad=0.010,
+    ) == (-1.880,)
+
+
+def test_configured_pose_inside_margin_is_rejected():
+    info = group_info(
+        names=("shoulder",),
+        sleep=(-1.880,),
+        lower=(-1.885,),
+        upper=(1.990,),
+    )
+
+    with pytest.raises(ValueError, match="inside limits"):
+        resolve_safe_sleep_target(
+            "leader_left",
+            info,
+            {"leader_left": {"shoulder": -1.880}},
+            limit_margin_rad=0.010,
+        )
+
+
+@pytest.mark.parametrize(
+    "lower,upper,sleep,match",
+    [
+        ((1.0,), (-1.0,), (0.0,), "ordered"),
+        ((float("nan"),), (1.0,), (0.0,), "finite"),
+        ((-1.0,), (float("inf"),), (0.0,), "finite"),
+        ((-1.0,), (1.0,), (1.1,), "inside limits"),
+    ],
+)
+def test_invalid_model_limit_metadata_or_pose_is_rejected(
+    lower,
+    upper,
+    sleep,
+    match,
+):
+    info = group_info(
+        names=("shoulder",),
+        sleep=sleep,
+        lower=lower,
+        upper=upper,
+    )
+
+    with pytest.raises(ValueError, match=match):
+        resolve_safe_sleep_target("leader_left", info, {})
+
+
 @pytest.mark.parametrize(
     "configured,match",
     [

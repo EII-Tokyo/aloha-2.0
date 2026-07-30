@@ -433,9 +433,20 @@ def resolve_safe_sleep_target(
                 f"{robot_name} {label} length does not match joint names"
             )
 
+    if (
+        isinstance(limit_margin_rad, bool)
+        or not isinstance(limit_margin_rad, (int, float))
+        or not math.isfinite(limit_margin_rad)
+        or limit_margin_rad < 0
+    ):
+        raise ValueError(
+            "limit_margin_rad must be non-negative and finite"
+        )
+
     configured_pose = configured.get(robot_name)
     if configured_pose is None:
         target = model_sleep
+        active_margin = 0.0
     else:
         if set(configured_pose) != set(names):
             missing = sorted(set(names) - set(configured_pose))
@@ -445,14 +456,8 @@ def resolve_safe_sleep_target(
                 f"missing={missing}, extra={extra}"
             )
         target = tuple(float(configured_pose[name]) for name in names)
+        active_margin = float(limit_margin_rad)
 
-    if (
-        not math.isfinite(limit_margin_rad)
-        or limit_margin_rad < 0
-    ):
-        raise ValueError(
-            "limit_margin_rad must be non-negative and finite"
-        )
     for name, value, lower, upper in zip(
         names,
         target,
@@ -463,11 +468,16 @@ def resolve_safe_sleep_target(
             raise ValueError(
                 f"{robot_name}.{name} target and limits must be finite"
             )
-        if value < lower + limit_margin_rad or value > upper - limit_margin_rad:
+        if lower > upper:
+            raise ValueError(
+                f"{robot_name}.{name} limits must be ordered "
+                f"[{lower:.3f}, {upper:.3f}]"
+            )
+        if value < lower + active_margin or value > upper - active_margin:
             raise ValueError(
                 f"{robot_name}.{name} target {value:.3f} must remain "
                 f"inside limits [{lower:.3f}, {upper:.3f}] by "
-                f"{limit_margin_rad:.3f} rad"
+                f"{active_margin:.3f} rad"
             )
     return target
 
