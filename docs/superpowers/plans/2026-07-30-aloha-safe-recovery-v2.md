@@ -767,7 +767,7 @@ git add scripts/safe_stop_container.sh tests/test_safe_stop.py docs/superpowers/
 git commit -m "fix: require owned verified state before container stop"
 ```
 
-- [ ] **Step 7: Review the final diff against the design**
+- [x] **Step 7: Review the final diff against the design**
 
 Run:
 
