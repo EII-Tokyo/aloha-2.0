@@ -125,7 +125,7 @@ def _stop_calls(calls):
 def test_wrapper_stops_only_after_live_owner_safe_proof(tmp_path):
     completed, calls = _run_wrapper(
         tmp_path,
-        [_observation("SAFE_TO_STOP", "rid-1", "7001", "recorder", True)],
+        [_observation("SAFE_TO_STOP", "rid-1", "4242", "recorder", True)],
     )
 
     assert completed.returncode == 0

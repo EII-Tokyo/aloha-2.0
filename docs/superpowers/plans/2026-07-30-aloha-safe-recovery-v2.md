@@ -390,7 +390,7 @@ def test_post_torque_drift_fails_closed():
     result = report.results["leader_left"]
     assert result.status is SleepStatus.FAILED
     assert result.phase == "verify_settle"
-    assert result.torque_off_verified is True
+    assert result.torque_off_verified is False
     assert "drift" in result.reason
 ```
 
@@ -409,30 +409,30 @@ phase: str = "unknown"
 torque_off_verified: bool = False
 ```
 
-After the pre-torque pose check:
+After three individually validated pre-torque pose samples:
 
 ```python
 torque_off_robot(robot_name, robot)
-torque_off_verified = True
 settle_sleep(settle_seconds)
-health.wait_for_fresh(
-    {robot_name},
-    consecutive=3,
-    max_age=idle_timeout,
-    timeout=gate_timeout,
-    stop_requested=stop_requested,
-)
-settled_positions = tuple(float(v) for v in read_positions(robot))
-settle_error = maximum_joint_error(settled_positions, target_sleep)
-if settle_error > settle_error_rad:
-    return RobotSleepResult(
-        robot_name,
-        SleepStatus.FAILED,
-        settle_error,
-        f"post-torque drift {settle_error:.3f} rad exceeds {settle_error_rad:.3f} rad",
-        phase="verify_settle",
-        torque_off_verified=True,
+for sample_index in range(3):
+    health.wait_for_fresh(
+        {robot_name},
+        consecutive=1,
+        max_age=idle_timeout,
+        timeout=gate_timeout,
+        stop_requested=stop_requested,
     )
+    settled_positions = tuple(float(v) for v in read_positions(robot))
+    settle_error = maximum_joint_error(settled_positions, target_sleep)
+    if settle_error > settle_error_rad:
+        return RobotSleepResult(
+            robot_name,
+            SleepStatus.FAILED,
+            settle_error,
+            f"post-torque drift at sample {sample_index + 1}/3",
+            phase="verify_settle",
+            torque_off_verified=False,
+        )
 ```
 
 - [x] **Step 4: Verify GREEN**
