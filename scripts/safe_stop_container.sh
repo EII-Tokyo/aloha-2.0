@@ -12,6 +12,29 @@ if [ -z "$container_name" ]; then
     exit 2
 fi
 
+timeout_seconds="${ALOHA_SAFE_STOP_TIMEOUT_SECONDS:-180}"
+poll_seconds="${ALOHA_SAFE_STOP_POLL_SECONDS:-1}"
+case "$timeout_seconds" in
+    ''|*[!0-9]*)
+        echo "ALOHA_SAFE_STOP_TIMEOUT_SECONDS must be a positive integer" >&2
+        exit 2
+        ;;
+esac
+case "$poll_seconds" in
+    ''|*[!0-9]*)
+        echo "ALOHA_SAFE_STOP_POLL_SECONDS must be a non-negative integer" >&2
+        exit 2
+        ;;
+esac
+if [ "$timeout_seconds" -le 0 ]; then
+    echo "ALOHA_SAFE_STOP_TIMEOUT_SECONDS must be a positive integer" >&2
+    exit 2
+fi
+poll_advance="$poll_seconds"
+if [ "$poll_advance" -eq 0 ]; then
+    poll_advance=1
+fi
+
 container_ids="$(
     docker ps -a \
         --filter "name=^/${container_name}$" \
@@ -53,7 +76,7 @@ docker exec "$container_id" kill -INT "$recorder_pid"
 elapsed=0
 expected_recovery_id="-"
 validator_path="/root/interbotix_ws/src/aloha/scripts/validate_safety_state.py"
-while [ "$elapsed" -lt 180 ]; do
+while [ "$elapsed" -lt "$timeout_seconds" ]; do
     set +e
     observation="$(
         docker exec "$container_id" \
@@ -67,8 +90,8 @@ while [ "$elapsed" -lt 180 ]; do
     set -e
     if [ "$validation_status" -ne 0 ]; then
         echo "waiting: safety state is absent or invalid: ${observation}" >&2
-        sleep 1
-        elapsed=$((elapsed + 1))
+        sleep "$poll_seconds"
+        elapsed=$((elapsed + poll_advance))
         continue
     fi
 
@@ -104,9 +127,9 @@ EOF
             echo "waiting: unknown safety state '${state}'" >&2
             ;;
     esac
-    sleep 1
-    elapsed=$((elapsed + 1))
+    sleep "$poll_seconds"
+    elapsed=$((elapsed + poll_advance))
 done
 
-echo "refusing to stop: no SAFE_TO_STOP state after 180 seconds" >&2
+echo "refusing to stop: no SAFE_TO_STOP state after ${timeout_seconds} seconds" >&2
 exit 4
