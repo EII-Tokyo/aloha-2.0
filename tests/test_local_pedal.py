@@ -295,3 +295,11 @@ def test_recorder_owns_local_pedal_listener_for_b_mode():
     assert "with TriggerSocketServer" in source
     assert "pedal_context" in source
     assert '"--pedal-device"' in source
+
+
+def test_recorder_wires_pedal_debounce_option():
+    source = RECORDER.read_text(encoding="utf-8")
+
+    assert '"--pedal-debounce-seconds"' in source
+    assert 'args.get("pedal_debounce_seconds", 1.0)' in source
+    assert "debounce_seconds=pedal_debounce_seconds" in source

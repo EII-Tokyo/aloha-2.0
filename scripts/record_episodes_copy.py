@@ -1481,6 +1481,7 @@ def capture_one_episode(
     motor6_diagnostics_rate_hz: float = 0.5,
     return_home_between_episodes: bool = False,
     video_encoder_backend: str = "auto",
+    leader_hold_policy: str = "best-effort",
     rearm_max_joint_error_rad: float = _REARM_MAX_JOINT_ERROR_RAD,
     rearm_debounce_samples: int = _REARM_DEBOUNCE_SAMPLES,
 ) -> SessionOutcome:
@@ -1735,6 +1736,7 @@ def capture_one_episode(
                     attempt,
                     robots=env.robots,
                     gravity_compensation=gravity_compensation,
+                    leader_hold_policy=leader_hold_policy,
                     stop_diagnostics=stop_attempt_diagnostics,
                     force_no_save=_SAFE_STOP_CONTROLLER.force_no_save,
                 )
@@ -2096,6 +2098,18 @@ def main(args: Dict[str, any]) -> None:
         args.get("return_home_between_episodes", False)
     )
     _VIDEO_ENCODER_BACKEND = args.get("video_encoder", "auto")
+    leader_hold_policy = args.get("leader_hold_policy", "best-effort")
+    if leader_hold_policy not in {"strict", "best-effort", "off"}:
+        raise ValueError(
+            "leader_hold_policy must be one of: strict, best-effort, off"
+        )
+    pedal_debounce_seconds = float(
+        args.get("pedal_debounce_seconds", 1.0)
+    )
+    if pedal_debounce_seconds < 0:
+        raise ValueError(
+            "pedal_debounce_seconds must be non-negative"
+        )
     _REARM_MAX_JOINT_ERROR_RAD = float(
         args.get("rearm_max_joint_error_rad", 0.1)
     )
@@ -2185,6 +2199,8 @@ def main(args: Dict[str, any]) -> None:
     print(f"  - save_return_to_start_data_on_b={_SAVE_RETURN_TO_START_DATA_ON_B}")
     print(f"  - return_home_between_episodes={_RETURN_HOME_BETWEEN_EPISODES}")
     print(f"  - video_encoder={_VIDEO_ENCODER_BACKEND}")
+    print(f"  - leader_hold_policy={leader_hold_policy}")
+    print(f"  - pedal_debounce_seconds={pedal_debounce_seconds}")
     print(f"  - rearm_max_joint_error_rad={_REARM_MAX_JOINT_ERROR_RAD}")
     print(f"  - rearm_debounce_samples={_REARM_DEBOUNCE_SAMPLES}")
     print(f"  - continuous_roll_joints={continuous_roll_joints}")
@@ -2202,6 +2218,7 @@ def main(args: Dict[str, any]) -> None:
         FootPedalListener(
             args.get("pedal_device", DEFAULT_PEDAL_PATH),
             lambda: _handle_b_trigger("foot-pedal"),
+            debounce_seconds=pedal_debounce_seconds,
         )
         if _START_RECORDING_TRIGGER == "b"
         else nullcontext()
@@ -2241,6 +2258,7 @@ def main(args: Dict[str, any]) -> None:
                         _RETURN_HOME_BETWEEN_EPISODES
                     ),
                     video_encoder_backend=_VIDEO_ENCODER_BACKEND,
+                    leader_hold_policy=leader_hold_policy,
                     rearm_max_joint_error_rad=(
                         _REARM_MAX_JOINT_ERROR_RAD
                     ),
@@ -2299,6 +2317,15 @@ if __name__ == "__main__":
         help="Stable Linux input path for the local PCsensor foot switch.",
     )
     parser.add_argument(
+        "--pedal-debounce-seconds",
+        type=float,
+        default=1.0,
+        help=(
+            "Minimum interval between accepted local PCsensor presses. "
+            "Default: 1.0 seconds."
+        ),
+    )
+    parser.add_argument(
         "--random-start-positions",
         action="store_true",
         dest="enable_random_start_positions",
@@ -2323,6 +2350,15 @@ if __name__ == "__main__":
             "Compatibility mode: return HOME after each accepted episode. "
             "By default the follower holds the stop pose and the next episode "
             "uses the dual-leader-gripper open-to-close rearm gesture."
+        ),
+    )
+    parser.add_argument(
+        "--leader-hold-policy",
+        choices=("strict", "best-effort", "off"),
+        default="best-effort",
+        help=(
+            "Current-pose Leader hold behavior: strict aborts saving on "
+            "hold failure; best-effort warns and saves; off skips the hold."
         ),
     )
     parser.add_argument(

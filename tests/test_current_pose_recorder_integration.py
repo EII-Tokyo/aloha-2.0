@@ -311,3 +311,12 @@ def test_default_b_stop_message_describes_current_pose_hold(capsys):
     output = capsys.readouterr().out
     assert "保持当前位置" in output
     assert "回到初始位置并保存" not in output
+
+
+def test_recorder_wires_leader_hold_policy_option():
+    source = RECORDER.read_text(encoding="utf-8")
+
+    assert '"--leader-hold-policy"' in source
+    assert 'choices=("strict", "best-effort", "off")' in source
+    assert 'args.get("leader_hold_policy", "best-effort")' in source
+    assert "leader_hold_policy=leader_hold_policy" in source
