@@ -487,6 +487,7 @@ def test_manual_sleep_uses_isolated_recovery_and_fails_closed():
     assert "RecoveryIdentity(" in source
     assert "initialize_robots_independently(" in source
     assert "merge_initialization_failures(" in source
+    assert "retry_failed_initializations(" in source
     assert "gravity_compensation_active=" in source
     assert '"safe_sleep_positions"' in source
     assert "torque_off_robot=" in source

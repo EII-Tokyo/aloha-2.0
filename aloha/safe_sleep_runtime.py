@@ -166,3 +166,33 @@ def merge_initialization_failures(
             torque_off_verified=False,
         )
     return SafeSleepReport(results=results)
+
+
+def retry_failed_initializations(
+    arm_configs: Sequence[dict],
+    *,
+    robots: dict[str, object],
+    failures: dict[str, str],
+    create_robot: Callable[[dict], object],
+    logger: Callable[[str], None],
+) -> dict[str, object]:
+    """Retry only configured arms that are still absent."""
+
+    missing_configs = [
+        config
+        for config in arm_configs
+        if config["name"] not in robots
+    ]
+    newly_initialized, current_failures = (
+        initialize_robots_independently(
+            missing_configs,
+            create_robot=create_robot,
+            logger=logger,
+        )
+    )
+    robots.update(newly_initialized)
+    for robot_name in newly_initialized:
+        failures.pop(robot_name, None)
+    for robot_name, reason in current_failures.items():
+        failures[robot_name] = reason
+    return newly_initialized

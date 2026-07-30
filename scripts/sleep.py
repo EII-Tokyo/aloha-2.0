@@ -29,6 +29,7 @@ from aloha.safe_sleep_runtime import (
     initialize_ros_context,
     merge_initialization_failures,
     parse_sleep_args,
+    retry_failed_initializations,
 )
 from aloha.safe_stop import (
     SafeStopController,
@@ -237,7 +238,46 @@ def main(argv=None) -> int:
                 timeout_sec=SERVICE_TIMEOUT_SECONDS,
             )
 
+        recovery_attempt = 0
+
         def recover():
+            nonlocal recovery_attempt
+            if recovery_attempt > 0 and initialization_failures:
+                newly_initialized = retry_failed_initializations(
+                    arm_configs,
+                    robots=robots,
+                    failures=initialization_failures,
+                    create_robot=create_robot,
+                    logger=logger,
+                )
+                if newly_initialized:
+                    health_subscriptions.extend(
+                        attach_joint_state_subscriptions(
+                            node,
+                            health,
+                            {
+                                name: _expected_joint_state_names(
+                                    robot
+                                )
+                                for name, robot
+                                in newly_initialized.items()
+                            },
+                        )
+                    )
+                    try:
+                        health.wait_for_fresh(
+                            newly_initialized,
+                            consecutive=3,
+                            max_age=IDLE_TIMEOUT_SECONDS,
+                            timeout=2.0,
+                            stop_requested=lambda: False,
+                        )
+                    except RobotHealthUnavailable as exc:
+                        logger(
+                            "[safe-sleep] 重试初始化后的健康门未通过: "
+                            f"{exc}"
+                        )
+            recovery_attempt += 1
             return merge_initialization_failures(
                 recover_robots_to_sleep(
                     robots=robots,

@@ -6,6 +6,7 @@ from aloha.safe_sleep_runtime import (
     initialize_ros_context,
     merge_initialization_failures,
     parse_sleep_args,
+    retry_failed_initializations,
 )
 from aloha.safe_sleep import (
     RobotSleepResult,
@@ -177,3 +178,33 @@ def test_initialization_failure_keeps_complete_recovery_unsafe():
         is SleepStatus.UNRESPONSIVE
     )
     assert report.results["leader_left"].phase == "initialize"
+
+
+def test_explicit_retry_can_reinitialize_a_previously_missing_arm():
+    configs = [
+        {"name": "leader_left", "model": "leader"},
+        {"name": "leader_right", "model": "leader"},
+    ]
+    existing_right = object()
+    recovered_left = object()
+    robots = {"leader_right": existing_right}
+    failures = {"leader_left": "RuntimeError: no status packet"}
+    attempted = []
+
+    newly_initialized = retry_failed_initializations(
+        configs,
+        robots=robots,
+        failures=failures,
+        create_robot=lambda config: (
+            attempted.append(config["name"]) or recovered_left
+        ),
+        logger=lambda _message: None,
+    )
+
+    assert attempted == ["leader_left"]
+    assert newly_initialized == {"leader_left": recovered_left}
+    assert robots == {
+        "leader_left": recovered_left,
+        "leader_right": existing_right,
+    }
+    assert failures == {}
