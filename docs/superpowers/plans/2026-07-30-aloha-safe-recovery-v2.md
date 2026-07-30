@@ -673,6 +673,9 @@ git commit -m "fix: recover through a fresh ROS context when required"
 ### Task 7: Fail-closed host stop gate and complete verification
 
 **Files:**
+- Create: `aloha/container_stop_gate.py`
+- Create: `scripts/validate_safety_state.py`
+- Create: `tests/test_container_stop_gate.py`
 - Modify: `scripts/safe_stop_container.sh`
 - Modify: `tests/test_safe_stop.py`
 - Modify: `docs/superpowers/plans/2026-07-30-aloha-safe-recovery-v2.md`

@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import sys
 import threading
+import time
 
 from aloha.interbotix_service import (
     set_gravity_compensation_with_timeout,
@@ -24,7 +25,9 @@ from aloha.recovery_lease import RecoveryLease
 from aloha.safe_sleep import recover_robots_to_sleep
 from aloha.safe_sleep_runtime import (
     build_prepare_robot,
+    initialize_robots_independently,
     initialize_ros_context,
+    merge_initialization_failures,
     parse_sleep_args,
 )
 from aloha.safe_stop import (
@@ -44,6 +47,7 @@ SERVICE_TIMEOUT_SECONDS = 2.0
 MOVING_TIMEOUT_SECONDS = 0.30
 IDLE_TIMEOUT_SECONDS = 0.75
 RECOVERY_LOG_MAX_BYTES = 1_000_000
+SAFE_STATE_OWNER_GRACE_SECONDS = 2.0
 
 
 def _expected_joint_state_names(robot) -> set[str]:
@@ -127,20 +131,27 @@ def main(argv=None) -> int:
             no_signal_handlers=SignalHandlerOptions.NO,
         )
         node = create_interbotix_global_node("aloha")
-        robots = {}
-        for arm_config in (
+        arm_configs = (
             list(config.get("leader_arms", []))
             + list(config.get("follower_arms", []))
-        ):
-            name = arm_config["name"]
-            logger(f"Initializing arm: {name}")
-            robots[name] = InterbotixManipulatorXS(
+        )
+
+        def create_robot(arm_config):
+            logger(f"Initializing arm: {arm_config['name']}")
+            return InterbotixManipulatorXS(
                 robot_model=arm_config["model"],
-                robot_name=name,
+                robot_name=arm_config["name"],
                 node=node,
                 iterative_update_fk=False,
             )
 
+        robots, initialization_failures = (
+            initialize_robots_independently(
+                arm_configs,
+                create_robot=create_robot,
+                logger=logger,
+            )
+        )
         robot_startup(node)
         health = RobotHealthMonitor(watchdog_rate_hz=10.0)
         health_subscriptions = attach_joint_state_subscriptions(
@@ -227,23 +238,26 @@ def main(argv=None) -> int:
             )
 
         def recover():
-            return recover_robots_to_sleep(
-                robots=robots,
-                health=health,
-                prepare_robot=prepare_robot,
-                torque_off_robot=torque_off_robot,
-                read_positions=get_arm_joint_positions,
-                safe_sleep_positions=config.get(
-                    "safe_sleep_positions",
-                    {},
+            return merge_initialization_failures(
+                recover_robots_to_sleep(
+                    robots=robots,
+                    health=health,
+                    prepare_robot=prepare_robot,
+                    torque_off_robot=torque_off_robot,
+                    read_positions=get_arm_joint_positions,
+                    safe_sleep_positions=config.get(
+                        "safe_sleep_positions",
+                        {},
+                    ),
+                    dt=dt,
+                    minimum_seconds=4.0,
+                    max_joint_speed=0.4,
+                    moving_timeout=MOVING_TIMEOUT_SECONDS,
+                    idle_timeout=IDLE_TIMEOUT_SECONDS,
+                    stop_requested=lambda: False,
+                    logger=logger,
                 ),
-                dt=dt,
-                minimum_seconds=4.0,
-                max_joint_speed=0.4,
-                moving_timeout=MOVING_TIMEOUT_SECONDS,
-                idle_timeout=IDLE_TIMEOUT_SECONDS,
-                stop_requested=lambda: False,
-                logger=logger,
+                initialization_failures,
             )
 
         publish_state("RECOVERY_IN_PROGRESS")
@@ -265,6 +279,7 @@ def main(argv=None) -> int:
             _print_report(report, logger)
 
         publish_state("SAFE_TO_STOP", report=report)
+        time.sleep(SAFE_STATE_OWNER_GRACE_SECONDS)
         health.stop()
         del health_subscriptions
         robot_shutdown(node)

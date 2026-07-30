@@ -161,6 +161,9 @@ def test_host_container_stop_wrapper_is_fail_closed():
     assert "pgrep" in source
     assert "kill -INT" in source
     assert "aloha_recorder_safety.json" in source
+    assert "validate_safety_state.py" in source
+    assert "expected_recovery_id" in source
+    assert "kill -0" in source
     assert "SAFE_TO_STOP" in source
     assert "UNSAFE_HOLD" in source
     assert "docker stop --time 120" in source

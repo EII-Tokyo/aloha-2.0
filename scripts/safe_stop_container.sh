@@ -51,14 +51,44 @@ echo "requesting fail-safe recorder shutdown: container=${container_name} pid=${
 docker exec "$container_id" kill -INT "$recorder_pid"
 
 elapsed=0
+expected_recovery_id="-"
+validator_path="/root/interbotix_ws/src/aloha/scripts/validate_safety_state.py"
 while [ "$elapsed" -lt 180 ]; do
-    state="$(
-        docker exec "$container_id" python3 -c \
-            'import json; print(json.load(open("/tmp/aloha_recorder_safety.json", encoding="utf-8"))["state"])' \
-            2>/dev/null || true
+    set +e
+    observation="$(
+        docker exec "$container_id" \
+            python3 "$validator_path" \
+            /tmp/aloha_recorder_safety.json \
+            "$recorder_pid" \
+            "$expected_recovery_id" \
+            2>&1
     )"
+    validation_status=$?
+    set -e
+    if [ "$validation_status" -ne 0 ]; then
+        echo "waiting: safety state is absent or invalid: ${observation}" >&2
+        sleep 1
+        elapsed=$((elapsed + 1))
+        continue
+    fi
+
+    IFS='|' read -r state recovery_id owner_pid owner_source safe_to_stop <<EOF
+$observation
+EOF
+    if [ "$expected_recovery_id" = "-" ] && [ "$recovery_id" != "-" ]; then
+        expected_recovery_id="$recovery_id"
+    fi
+
     case "$state" in
         SAFE_TO_STOP)
+            if [ "$safe_to_stop" != "true" ] || [ "$recovery_id" = "-" ]; then
+                echo "refusing to stop: incomplete SAFE_TO_STOP proof" >&2
+                exit 3
+            fi
+            if ! docker exec "$container_id" kill -0 "$owner_pid" 2>/dev/null; then
+                echo "refusing to stop: recovery owner ${owner_pid} is not live" >&2
+                exit 3
+            fi
             echo "all arms verified sleep; stopping container ${container_name}"
             docker stop --time 120 "$container_id"
             exit 0
@@ -68,7 +98,7 @@ while [ "$elapsed" -lt 180 ]; do
             echo "restore robot feedback, then request explicit retry from the recorder" >&2
             exit 3
             ;;
-        RUNNING|RECOVERY_IN_PROGRESS|"")
+        RUNNING|RECOVERY_IN_PROGRESS|EXTERNAL_RECOVERY_REQUIRED|"")
             ;;
         *)
             echo "waiting: unknown safety state '${state}'" >&2

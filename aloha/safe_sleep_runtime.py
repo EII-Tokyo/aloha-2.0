@@ -6,6 +6,12 @@ import argparse
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from aloha.safe_sleep import (
+    RobotSleepResult,
+    SafeSleepReport,
+    SleepStatus,
+)
+
 
 def parse_sleep_args(
     argv: Sequence[str] | None = None,
@@ -117,3 +123,46 @@ def build_prepare_robot(
         )
 
     return prepare_robot
+
+
+def initialize_robots_independently(
+    arm_configs: Sequence[dict],
+    *,
+    create_robot: Callable[[dict], object],
+    logger: Callable[[str], None],
+) -> tuple[dict[str, object], dict[str, str]]:
+    """Attempt every configured arm even when an earlier arm fails."""
+
+    robots = {}
+    failures = {}
+    for arm_config in arm_configs:
+        robot_name = arm_config["name"]
+        try:
+            robots[robot_name] = create_robot(arm_config)
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+            failures[robot_name] = reason
+            logger(
+                f"[safe-sleep] {robot_name} initialization failed: "
+                f"{reason}"
+            )
+    return robots, failures
+
+
+def merge_initialization_failures(
+    report: SafeSleepReport,
+    failures: dict[str, str],
+) -> SafeSleepReport:
+    """Preserve missing configured arms as fail-closed report entries."""
+
+    results = dict(report.results)
+    for robot_name, reason in failures.items():
+        results[robot_name] = RobotSleepResult(
+            robot_name=robot_name,
+            status=SleepStatus.UNRESPONSIVE,
+            max_error_rad=None,
+            reason=reason,
+            phase="initialize",
+            torque_off_verified=False,
+        )
+    return SafeSleepReport(results=results)

@@ -485,9 +485,18 @@ def test_manual_sleep_uses_isolated_recovery_and_fails_closed():
     assert "SignalHandlerOptions.NO" in source
     assert "RecoveryLease.acquire(" in source
     assert "RecoveryIdentity(" in source
+    assert "initialize_robots_independently(" in source
+    assert "merge_initialization_failures(" in source
     assert "gravity_compensation_active=" in source
     assert '"safe_sleep_positions"' in source
     assert "torque_off_robot=" in source
+    safe_publish = source.index('publish_state("SAFE_TO_STOP"')
+    owner_grace = source.index(
+        "SAFE_STATE_OWNER_GRACE_SECONDS",
+        safe_publish,
+    )
+    shutdown = source.index("robot_shutdown(node)", owner_grace)
+    assert safe_publish < owner_grace < shutdown
     assert "recover_robots_to_sleep" in source
     assert "sleep_arms" not in source
     assert "for robot_name, result in report.results.items()" in source

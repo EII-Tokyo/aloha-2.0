@@ -2,8 +2,15 @@ import pytest
 
 from aloha.safe_sleep_runtime import (
     build_prepare_robot,
+    initialize_robots_independently,
     initialize_ros_context,
+    merge_initialization_failures,
     parse_sleep_args,
+)
+from aloha.safe_sleep import (
+    RobotSleepResult,
+    SafeSleepReport,
+    SleepStatus,
 )
 
 
@@ -118,3 +125,55 @@ def test_existing_ros_context_is_not_reinitialized():
         init=lambda **_kwargs: pytest.fail("context already initialized"),
         no_signal_handlers="NO",
     )
+
+
+def test_one_initialization_failure_does_not_block_later_arms():
+    configs = [
+        {"name": "leader_left", "model": "leader"},
+        {"name": "leader_right", "model": "leader"},
+        {"name": "follower_left", "model": "follower"},
+    ]
+    attempted = []
+
+    def create_robot(config):
+        attempted.append(config["name"])
+        if config["name"] == "leader_left":
+            raise RuntimeError("no status packet")
+        return object()
+
+    robots, failures = initialize_robots_independently(
+        configs,
+        create_robot=create_robot,
+        logger=lambda _message: None,
+    )
+
+    assert attempted == [
+        "leader_left",
+        "leader_right",
+        "follower_left",
+    ]
+    assert set(robots) == {"leader_right", "follower_left"}
+    assert "no status packet" in failures["leader_left"]
+
+
+def test_initialization_failure_keeps_complete_recovery_unsafe():
+    safe_result = RobotSleepResult(
+        robot_name="leader_right",
+        status=SleepStatus.SLEPT_VERIFIED,
+        max_error_rad=0.01,
+        reason="verified",
+        phase="complete",
+        torque_off_verified=True,
+    )
+
+    report = merge_initialization_failures(
+        SafeSleepReport({"leader_right": safe_result}),
+        {"leader_left": "RuntimeError: no status packet"},
+    )
+
+    assert not report.safe_to_stop
+    assert (
+        report.results["leader_left"].status
+        is SleepStatus.UNRESPONSIVE
+    )
+    assert report.results["leader_left"].phase == "initialize"
