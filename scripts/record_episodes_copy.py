@@ -80,6 +80,7 @@ from aloha.record_trigger import (
 from aloha.remote_trigger import DEFAULT_SOCKET_PATH, TriggerSocketServer
 from aloha.robot_health import (
     RobotHealthMonitor,
+    RobotHealthUnavailable,
     attach_joint_state_subscriptions,
 )
 from aloha.safe_motion import move_robots_guarded, plan_motion_duration
@@ -1010,6 +1011,12 @@ def _wait_for_health_gate(
     max_age: float,
     stop_requested,
 ) -> None:
+    if health.fault_event.is_set():
+        fault = health.first_fault
+        raise RobotHealthUnavailable(
+            "opening blocked by latched health fault: "
+            f"{fault.robot_name}/{fault.phase}/{fault.reason}"
+        )
     snapshots = health.wait_for_fresh(
         robot_names,
         consecutive=_HEALTH_REQUIRED_CONSECUTIVE,
@@ -1017,6 +1024,12 @@ def _wait_for_health_gate(
         timeout=_HEALTH_GATE_TIMEOUT_SECONDS,
         stop_requested=stop_requested,
     )
+    if health.fault_event.is_set():
+        fault = health.first_fault
+        raise RobotHealthUnavailable(
+            "opening blocked by latched health fault: "
+            f"{fault.robot_name}/{fault.phase}/{fault.reason}"
+        )
     for robot_name in sorted(snapshots):
         snapshot = snapshots[robot_name]
         print(

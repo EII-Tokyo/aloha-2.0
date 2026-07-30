@@ -165,6 +165,33 @@ def test_opening_defaults_preserve_official_floor_and_speed_limit():
     assert recorder._OPENING_MAX_JOINT_SPEED == 0.4
 
 
+def test_opening_gate_rejects_a_previously_latched_health_fault():
+    recorder = load_recorder()
+    health = SimpleNamespace(
+        fault_event=SimpleNamespace(is_set=lambda: True),
+        first_fault=SimpleNamespace(
+            robot_name="leader_left",
+            phase="joint_state_callback",
+            reason="invalid_all_minus_pi",
+        ),
+        wait_for_fresh=lambda *_args, **_kwargs: pytest.fail(
+            "latched fault must fail before waiting"
+        ),
+    )
+
+    with pytest.raises(
+        recorder.RobotHealthUnavailable,
+        match="invalid_all_minus_pi",
+    ):
+        recorder._wait_for_health_gate(
+            health,
+            {"leader_left"},
+            phase="pre_mode:left",
+            max_age=0.75,
+            stop_requested=lambda: False,
+        )
+
+
 def test_health_expected_names_come_from_initialized_robot_interfaces():
     recorder = load_recorder()
     robot = SimpleNamespace(
