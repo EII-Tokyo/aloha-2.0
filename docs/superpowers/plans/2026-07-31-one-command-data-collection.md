@@ -1910,7 +1910,7 @@ docker run --rm \
 
 Expected: all feature tests pass with zero failures.
 
-- [ ] **Step 3: Run the complete repository suite device-free**
+- [ ] **Step 3: Run the complete formal test suite device-free**
 
 ```bash
 docker run --rm \
@@ -1921,12 +1921,15 @@ docker run --rm \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q
+    python3 -m pytest -q tests
   '
 ```
 
-Expected: zero failures. Existing intentional skips are acceptable only when
-their printed reasons are unrelated to the launcher.
+Expected: zero failures under `tests/`. Existing intentional skips are
+acceptable only when their printed reasons are unrelated to the launcher.
+Do not run bare `pytest` from the repository root because it also collects
+`scripts/h5py_test.py`, a manual utility that opens a hard-coded historical
+dataset during import.
 
 - [ ] **Step 4: Inspect scope and safety**
 
