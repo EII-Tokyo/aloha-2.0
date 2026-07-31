@@ -1,4 +1,5 @@
 from collections import deque
+import threading
 import time
 from typing import Sequence
 import os
@@ -13,7 +14,23 @@ from interbotix_xs_msgs.msg import JointGroupCommand, JointSingleCommand
 import numpy as np
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.node import Node
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
 from sensor_msgs.msg import Image, JointState
+
+
+def latest_image_qos() -> QoSProfile:
+    """Use sensor semantics: retain the newest frame and drop stale work."""
+    return QoSProfile(
+        history=HistoryPolicy.KEEP_LAST,
+        depth=1,
+        reliability=ReliabilityPolicy.BEST_EFFORT,
+        durability=DurabilityPolicy.VOLATILE,
+    )
 
 
 class ImageRecorder:
@@ -27,6 +44,8 @@ class ImageRecorder:
         self.bridge = CvBridge()
         self.camera_callback_groups = {}
         self.camera_subscriptions = {}
+        self._snapshot_lock = threading.Lock()
+        self.image_qos = latest_image_qos()
 
         camera_config = config.get('cameras', {})
         # Get camera names from config dictionary
@@ -52,7 +71,7 @@ class ImageRecorder:
                 Image,
                 topic,
                 callback_func,
-                20,
+                self.image_qos,
                 callback_group=callback_group,
             )
             camera_name = str(cam_name)
@@ -73,26 +92,31 @@ class ImageRecorder:
 
     def image_cb(self, cam_name: str, data: Image):
         """Handles the incoming image data for the specified camera."""
-        setattr(
-            self,
-            f'{cam_name}_image',
-            self.bridge.imgmsg_to_cv2(data, desired_encoding='passthrough')
+        image = self.bridge.imgmsg_to_cv2(
+            data,
+            desired_encoding='passthrough',
         )
-        setattr(self, f'{cam_name}_secs', data.header.stamp.sec)
-        setattr(self, f'{cam_name}_nsecs', data.header.stamp.nanosec)
+        with self._snapshot_lock:
+            setattr(self, f'{cam_name}_image', image)
+            setattr(self, f'{cam_name}_secs', data.header.stamp.sec)
+            setattr(self, f'{cam_name}_nsecs', data.header.stamp.nanosec)
 
-        if self.is_debug:
-            getattr(
+            if self.is_debug:
+                getattr(
                 self,
                 f'{cam_name}_timestamps'
-            ).append(data.header.stamp.sec + data.header.stamp.sec * 1e-9)
+                ).append(
+                    data.header.stamp.sec
+                    + data.header.stamp.sec * 1e-9
+                )
 
     def get_images(self):
         """Returns a dictionary of the latest images from all cameras."""
-        image_dict = {}
-        for cam_name in self.camera_names:
-            image_dict[cam_name] = getattr(self, f'{cam_name}_image')
-        return image_dict
+        with self._snapshot_lock:
+            return {
+                cam_name: getattr(self, f'{cam_name}_image')
+                for cam_name in self.camera_names
+            }
 
     def print_diagnostics(self):
         """Prints diagnostic information such as image frequency for each camera."""
