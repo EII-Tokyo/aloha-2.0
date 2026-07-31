@@ -24,6 +24,7 @@ def make_coordinator():
         logger=lambda _message: None,
     )
     coordinator = RecorderCommandCoordinator(trigger, safe_stop, lock=lock)
+    assert trigger.complete_preparation() is True
     return events, trigger, safe_stop, coordinator, interrupts
 
 
@@ -53,6 +54,7 @@ def test_m_winning_before_d_makes_later_d_ignored():
 def test_s_phase_snapshot_and_deferred_request_share_one_lock():
     events, trigger, _, coordinator, interrupts = make_coordinator()
     assert coordinator.handle_b() is TriggerResult.STARTED
+    assert trigger.mark_sample_recorded() is True
     assert coordinator.handle_b() is TriggerResult.STOPPED
     assert trigger.phase is RecordingPhase.RETURNING_TO_SAVE
     assert events.return_to_start.is_set()

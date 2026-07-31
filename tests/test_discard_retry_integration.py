@@ -51,6 +51,7 @@ def test_listener_and_router_keep_s_available_while_retry_blocks_other_keys():
     events = RecordingEvents.create()
     program_exit = threading.Event()
     controller = RecordingTriggerController(events, start_trigger="b")
+    assert controller.complete_preparation() is True
     calls = {"b": 0, "d": 0, "m": 0, "s": 0, "r": 0}
     ignored = []
     results = []
@@ -124,6 +125,7 @@ def test_listener_and_router_keep_s_available_while_retry_blocks_other_keys():
 
         os.write(master_fd, b"b")
         _wait_until(lambda: controller.phase is RecordingPhase.RECORDING)
+        assert controller.mark_sample_recorded() is True
         os.write(master_fd, b"b")
         _wait_until(lambda: controller.phase is RecordingPhase.RETURNING_TO_SAVE)
 

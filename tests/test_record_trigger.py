@@ -9,9 +9,57 @@ from aloha.record_trigger import (
 )
 
 
-def make_controller(start_trigger="b"):
+def make_controller(start_trigger="b", *, ready=True):
     events = RecordingEvents.create()
-    return events, RecordingTriggerController(events, start_trigger=start_trigger)
+    controller = RecordingTriggerController(events, start_trigger=start_trigger)
+    if ready:
+        assert controller.complete_preparation() is True
+    return events, controller
+
+
+def test_new_controller_rejects_b_until_preparation_completes():
+    events, controller = make_controller(ready=False)
+
+    assert controller.phase is RecordingPhase.PREPARING
+    assert controller.handle_b() is TriggerResult.NOT_READY
+    assert not events.recording_started.is_set()
+    assert not events.return_to_start.is_set()
+
+    assert controller.complete_preparation() is True
+    assert controller.phase is RecordingPhase.WAITING_FOR_B
+    assert controller.handle_b() is TriggerResult.STARTED
+
+
+def test_preparation_can_auto_start_gripper_recording():
+    events, controller = make_controller(start_trigger="gripper", ready=False)
+
+    assert controller.complete_preparation(auto_start=True) is True
+
+    assert controller.phase is RecordingPhase.RECORDING
+    assert events.recording_started.is_set()
+    assert not events.return_to_start.is_set()
+
+
+def test_b_before_first_sample_does_not_stop_or_create_return_event():
+    events, controller = make_controller()
+    assert controller.handle_b() is TriggerResult.STARTED
+
+    assert controller.handle_b() is TriggerResult.NO_SAMPLES
+
+    assert controller.phase is RecordingPhase.RECORDING
+    assert events.recording_started.is_set()
+    assert not events.return_to_start.is_set()
+
+
+def test_b_after_first_sample_keeps_normal_stop_transition():
+    events, controller = make_controller()
+    assert controller.handle_b() is TriggerResult.STARTED
+
+    assert controller.mark_sample_recorded() is True
+    assert controller.handle_b() is TriggerResult.STOPPED
+
+    assert controller.phase is RecordingPhase.RETURNING_TO_SAVE
+    assert events.return_to_start.is_set()
 
 
 def test_existing_five_event_constructor_gets_clear_discard_event():
@@ -35,6 +83,7 @@ def test_two_b_presses_start_then_stop():
     assert controller.phase is RecordingPhase.RECORDING
     assert events.recording_started.is_set()
 
+    assert controller.mark_sample_recorded() is True
     assert controller.handle_b() is TriggerResult.STOPPED
     assert controller.phase is RecordingPhase.RETURNING_TO_SAVE
     assert events.return_to_start.is_set()
@@ -55,6 +104,7 @@ def test_b_stops_after_gripper_started_recording():
     events, controller = make_controller(start_trigger="gripper")
     events.recording_started.set()
 
+    assert controller.mark_sample_recorded() is True
     assert controller.handle_b() is TriggerResult.STOPPED
     assert controller.phase is RecordingPhase.RETURNING_TO_SAVE
     assert events.return_to_start.is_set()
@@ -66,6 +116,7 @@ def test_b_stops_after_gripper_started_recording():
 def test_commands_after_stop_are_ignored():
     _, controller = make_controller()
     controller.handle_b()
+    controller.mark_sample_recorded()
     controller.handle_b()
 
     assert controller.handle_b() is TriggerResult.IGNORED
@@ -154,13 +205,15 @@ def test_complete_retry_preserves_retry_state_after_process_stop():
 def test_complete_save_resets_state_and_allows_another_b():
     events, controller = make_controller()
     assert controller.handle_b() is TriggerResult.STARTED
+    assert controller.mark_sample_recorded() is True
     assert controller.handle_b() is TriggerResult.STOPPED
 
     assert controller.complete_save() is True
 
-    assert controller.phase is RecordingPhase.WAITING_FOR_B
+    assert controller.phase is RecordingPhase.PREPARING
     assert not events.recording_started.is_set()
     assert not events.return_to_start.is_set()
+    assert controller.complete_preparation() is True
     assert controller.handle_b() is TriggerResult.STARTED
     assert controller.phase is RecordingPhase.RECORDING
 
@@ -168,19 +221,33 @@ def test_complete_save_resets_state_and_allows_another_b():
 def test_complete_save_handoff_allows_rearm_before_publication():
     events, controller = make_controller()
     assert controller.handle_b() is TriggerResult.STARTED
+    assert controller.mark_sample_recorded() is True
     assert controller.handle_b() is TriggerResult.STOPPED
 
     assert controller.complete_save_handoff() is True
 
-    assert controller.phase is RecordingPhase.WAITING_FOR_B
+    assert controller.phase is RecordingPhase.PREPARING
     assert not events.recording_started.is_set()
     assert not events.return_to_start.is_set()
+
+
+def test_sample_latch_resets_after_save_handoff_and_next_preparation():
+    _, controller = make_controller()
+    assert controller.handle_b() is TriggerResult.STARTED
+    assert controller.mark_sample_recorded() is True
+    assert controller.handle_b() is TriggerResult.STOPPED
+    assert controller.complete_save_handoff() is True
+    assert controller.complete_preparation() is True
+    assert controller.handle_b() is TriggerResult.STARTED
+
+    assert controller.handle_b() is TriggerResult.NO_SAMPLES
 
 
 def test_complete_save_preserves_return_state_when_process_stop_wins():
     for stop_event_name in ("stop_no_save", "stop_and_save"):
         events, controller = make_controller()
         controller.handle_b()
+        controller.mark_sample_recorded()
         controller.handle_b()
         getattr(events, stop_event_name).set()
 
@@ -205,6 +272,7 @@ def test_external_process_stop_events_reject_d():
 def test_d_is_ignored_after_second_b_commits_save():
     events, controller = make_controller()
     assert controller.handle_b() is TriggerResult.STARTED
+    assert controller.mark_sample_recorded() is True
     assert controller.handle_b() is TriggerResult.STOPPED
 
     assert controller.handle_d() is TriggerResult.IGNORED
@@ -215,6 +283,7 @@ def test_d_is_ignored_after_second_b_commits_save():
 def test_concurrent_b_and_d_choose_exactly_one_return_transition():
     events, controller = make_controller()
     assert controller.handle_b() is TriggerResult.STARTED
+    assert controller.mark_sample_recorded() is True
     barrier = threading.Barrier(8)
 
     def press_b():
@@ -255,6 +324,7 @@ def test_concurrent_b_and_d_choose_exactly_one_return_transition():
 def test_concurrent_second_press_stops_once():
     events, controller = make_controller()
     assert controller.handle_b() is TriggerResult.STARTED
+    assert controller.mark_sample_recorded() is True
     barrier = threading.Barrier(8)
 
     def press():

@@ -791,3 +791,50 @@ def test_recorder_wires_staging_validation_and_continuous_session():
     assert "run_continuous_session(" in main
     assert "find_next_available_episode_index(" in main
     assert "allow_existing=index == initial_episode_idx" in main
+
+
+def test_recorder_enables_trigger_only_after_episode_preparation():
+    source = RECORDER.read_text(encoding="utf-8")
+    capture = source.split(
+        "def capture_one_episode(",
+        1,
+    )[1].split("def get_auto_index(", 1)[0]
+
+    preparation_index = capture.index("prepare_episode_start(")
+    camera_validation_index = capture.index("if none_cameras:")
+    enable_trigger_index = capture.index(
+        "_TRIGGER_CONTROLLER.complete_preparation("
+    )
+    attempt_loop_index = capture.index("accepted_attempt = {}")
+
+    assert preparation_index < camera_validation_index
+    assert camera_validation_index < enable_trigger_index < attempt_loop_index
+
+
+def test_recorder_marks_sample_only_after_action_is_appended():
+    source = RECORDER.read_text(encoding="utf-8")
+    capture = source.split(
+        "def capture_one_episode(",
+        1,
+    )[1].split("def get_auto_index(", 1)[0]
+
+    append_index = capture.index("attempt.actions.append(action)")
+    mark_index = capture.index("_TRIGGER_CONTROLLER.mark_sample_recorded()")
+
+    assert append_index < mark_index
+
+
+def test_recorder_rejects_empty_actions_before_save_worker_handoff():
+    source = RECORDER.read_text(encoding="utf-8")
+    capture = source.split(
+        "def capture_one_episode(",
+        1,
+    )[1].split("def get_auto_index(", 1)[0]
+
+    empty_guard_index = capture.index("if not actions:")
+    payload_index = capture.index("payload = EpisodeSavePayload(")
+    submit_index = capture.index("save_worker.submit(", payload_index)
+    empty_guard = capture[empty_guard_index:payload_index]
+
+    assert empty_guard_index < payload_index < submit_index
+    assert "SessionOutcome.EXIT_DISCARD_AND_SLEEP" in empty_guard

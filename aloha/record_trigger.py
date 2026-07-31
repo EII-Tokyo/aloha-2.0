@@ -12,11 +12,14 @@ class TriggerResult(Enum):
     STOPPED = "stopped"
     DISCARD_STARTED = "discard_started"
     NOT_RECORDING = "not_recording"
+    NOT_READY = "not_ready"
+    NO_SAMPLES = "no_samples"
     WRONG_START_MODE = "wrong_start_mode"
     IGNORED = "ignored"
 
 
 class RecordingPhase(Enum):
+    PREPARING = "preparing"
     WAITING_FOR_B = "waiting_for_b"
     RECORDING = "recording"
     RETURNING_TO_RETRY = "returning_to_retry"
@@ -59,7 +62,8 @@ class RecordingTriggerController:
         self._events = events
         self._start_trigger = start_trigger
         self._lock = lock or threading.RLock()
-        self._phase = RecordingPhase.WAITING_FOR_B
+        self._phase = RecordingPhase.PREPARING
+        self._sample_recorded = False
 
     @property
     def phase(self) -> RecordingPhase:
@@ -72,6 +76,35 @@ class RecordingTriggerController:
             and self._events.recording_started.is_set()
         ):
             self._phase = RecordingPhase.RECORDING
+            self._sample_recorded = False
+
+    def complete_preparation(self, *, auto_start: bool = False) -> bool:
+        """Enable recording input only after robot and camera preparation."""
+        with self._lock:
+            if (
+                self._phase is not RecordingPhase.PREPARING
+                or self._events.stop_and_save.is_set()
+                or self._events.stop_no_save.is_set()
+            ):
+                return False
+            self._events.return_to_start.clear()
+            self._events.recording_started.clear()
+            self._sample_recorded = False
+            if auto_start:
+                self._events.recording_started.set()
+                self._phase = RecordingPhase.RECORDING
+            else:
+                self._phase = RecordingPhase.WAITING_FOR_B
+            return True
+
+    def mark_sample_recorded(self) -> bool:
+        """Latch that at least one action belongs to the active attempt."""
+        with self._lock:
+            self._sync_external_recording_start()
+            if self._phase is not RecordingPhase.RECORDING:
+                return False
+            self._sample_recorded = True
+            return True
 
     def handle_b(self) -> TriggerResult:
         with self._lock:
@@ -83,15 +116,22 @@ class RecordingTriggerController:
 
             self._sync_external_recording_start()
 
+            if self._phase is RecordingPhase.PREPARING:
+                return TriggerResult.NOT_READY
+
             if self._phase is RecordingPhase.WAITING_FOR_B:
                 if self._start_trigger != "b":
                     return TriggerResult.WRONG_START_MODE
                 self._events.recording_started.set()
                 self._phase = RecordingPhase.RECORDING
+                self._sample_recorded = False
                 return TriggerResult.STARTED
 
             if self._phase is not RecordingPhase.RECORDING:
                 return TriggerResult.IGNORED
+
+            if not self._sample_recorded:
+                return TriggerResult.NO_SAMPLES
 
             self._events.return_to_start.set()
             self._phase = RecordingPhase.RETURNING_TO_SAVE
@@ -107,6 +147,8 @@ class RecordingTriggerController:
 
             self._sync_external_recording_start()
 
+            if self._phase is RecordingPhase.PREPARING:
+                return TriggerResult.NOT_READY
             if self._phase is RecordingPhase.WAITING_FOR_B:
                 return TriggerResult.NOT_RECORDING
             if self._phase is not RecordingPhase.RECORDING:
@@ -132,7 +174,8 @@ class RecordingTriggerController:
                 return False
             self._events.return_to_start.clear()
             self._events.recording_started.clear()
-            self._phase = RecordingPhase.WAITING_FOR_B
+            self._sample_recorded = False
+            self._phase = RecordingPhase.PREPARING
             return True
 
     def complete_retry(self, *, auto_start: bool = False) -> bool:
@@ -145,6 +188,7 @@ class RecordingTriggerController:
                 return False
             self._events.discard_and_retry.clear()
             self._events.return_to_start.clear()
+            self._sample_recorded = False
             if auto_start:
                 self._events.recording_started.set()
                 self._phase = RecordingPhase.RECORDING

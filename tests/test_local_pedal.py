@@ -252,6 +252,7 @@ def test_two_pedal_presses_share_recording_trigger_controller():
         RecordingEvents.create(),
         start_trigger="b",
     )
+    assert controller.complete_preparation() is True
     results = []
     listener = FootPedalListener(
         "/unused",
@@ -269,6 +270,7 @@ def test_two_pedal_presses_share_recording_trigger_controller():
             + event_bytes(value=0, timestamp=10.1),
         )
         wait_until(lambda: results == [TriggerResult.STARTED])
+        assert controller.mark_sample_recorded() is True
         os.write(
             write_fd,
             event_bytes(value=1, timestamp=11.1)

@@ -715,6 +715,16 @@ def _handle_b_trigger(source: str) -> TriggerResult:
             )
     elif result is TriggerResult.WRONG_START_MODE:
         print("\n[b] 当前为双夹爪闭合开始采集模式；采集开始后按 b 才会结束。")
+    elif result is TriggerResult.NOT_READY:
+        print(
+            f"\n[{source}] 当前 episode 尚未准备完成，忽略本次 b；"
+            "请等待准备完成提示后再踩脚踏。"
+        )
+    elif result is TriggerResult.NO_SAMPLES:
+        print(
+            f"\n[{source}] 尚未写入首个数据时间步，忽略本次停止；"
+            "采集已继续。"
+        )
     elif result is TriggerResult.STOPPED:
         if not _RETURN_HOME_BETWEEN_EPISODES:
             print(
@@ -2086,10 +2096,19 @@ def capture_one_episode(
         else:
             print(f"[相机验证] ✓ 所有相机就绪（共 {len(camera_names_yaml)} 个）")
 
+        if _TRIGGER_CONTROLLER is None:
+            raise RuntimeError("触发控制器未初始化，无法开放采集")
+        preparation_completed = _TRIGGER_CONTROLLER.complete_preparation(
+            auto_start=_START_RECORDING_TRIGGER == "gripper",
+        )
+        if not preparation_completed:
+            save_worker.raise_if_failed()
+            print("[采集] episode 准备完成前已收到退出请求，不开放采集。")
+            return SessionOutcome.EXIT_DISCARD_AND_SLEEP
+
         if _START_RECORDING_TRIGGER == "gripper":
             print("[采集] 双 leader 夹爪已闭合，默认模式：立即开始采集 episode 数据。")
             print("[采集] 再按 b 将结束采集，并按参数决定是否记录回到初始位置的数据。")
-            RECORDING_STARTED_EVENT.set()
         else:
             print("[采集] 准备完成。follower 已进入跟随状态，但尚未写入 episode 数据。")
             print("[采集] 请调整 leader 到采集起点，然后按 b 开始采集；再次按 b 结束采集。")
@@ -2169,6 +2188,7 @@ def capture_one_episode(
                 t2 = time.time()
                 attempt.timesteps.append(ts)
                 attempt.actions.append(action)
+                _TRIGGER_CONTROLLER.mark_sample_recorded()
                 attempt.dt_history.append([t0, t1, t2])
                 time.sleep(max(0, DT - (time.time() - t0)))
             else:
@@ -2394,6 +2414,13 @@ def capture_one_episode(
         if not STOP_AND_SAVE_EVENT.is_set() and freq_mean < MIN_FPS_THRESHOLD and len(actions) >= 10:
             print(f"\n\nfreq_mean is {freq_mean}, lower than 30; discarding and exiting safely.\n\n")
             return SessionOutcome.EXIT_FAILURE_AND_SLEEP
+
+        if not actions:
+            print(
+                "[采集] 本轮没有写入 action；丢弃 staging，"
+                "不提交后台保存，并进入安全清理。"
+            )
+            return SessionOutcome.EXIT_DISCARD_AND_SLEEP
 
         camera_names = [
             camera["name"]

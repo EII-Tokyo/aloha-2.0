@@ -793,6 +793,28 @@ def test_default_b_stop_message_describes_current_pose_hold(capsys):
     assert "回到初始位置并保存" not in output
 
 
+@pytest.mark.parametrize(
+    ("result_name", "expected"),
+    [
+        ("NOT_READY", "尚未准备完成"),
+        ("NO_SAMPLES", "首个数据时间步"),
+    ],
+)
+def test_b_handler_explains_nonfatal_trigger_rejection(
+    result_name,
+    expected,
+    capsys,
+):
+    recorder = load_recorder()
+    recorder._COMMAND_COORDINATOR = SimpleNamespace(
+        handle_b=lambda: getattr(recorder.TriggerResult, result_name)
+    )
+
+    recorder._handle_b_trigger("foot-pedal")
+
+    assert expected in capsys.readouterr().out
+
+
 def test_recorder_wires_leader_hold_policy_option():
     source = RECORDER.read_text(encoding="utf-8")
 
