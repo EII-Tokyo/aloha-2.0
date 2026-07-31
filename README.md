@@ -81,6 +81,46 @@ If realsense-viewer is not already installed on your machine, follow these steps
 
 ## Operation Commands
 
+### 103 日常采集：一条命令启动
+
+在 103 宿主机执行：
+
+```bash
+cd /home/eii/aloha-2.0
+./scripts/collect.sh
+```
+
+脚本会创建或复用 `aloha2-collect`，检查 Docker/NVIDIA 配置，启动或
+复用 ROS bringup，等待 4 个机械臂和 4 个相机都有实时数据，然后在当前
+终端进入 `record_episodes_copy.py`。默认参数与 103 当前采集流程一致：
+`--start-trigger b --video-encoder nvenc --leader-hold-policy best-effort
+--pedal-debounce-seconds 1.0`。
+
+只读查看当前状态：
+
+```bash
+./scripts/collect.sh --status
+```
+
+只预览将执行的命令：
+
+```bash
+./scripts/collect.sh --dry-run
+```
+
+传递额外 recorder 参数：
+
+```bash
+./scripts/collect.sh -- --random-start-positions
+```
+
+若脚本报告容器不匹配、ROS 部分启动或已有 recorder，它会拒绝自动清理。
+先按输出诊断，不要使用 `docker kill`、`docker rm -f` 或 `kill -9`。
+
+### 故障排查备用流程
+
+以下手动 Docker、ROS 和 recorder 命令只用于诊断与恢复。
+
 - Start docker and bring up the robot
 ```bash
 docker run --rm -it --memory=48g --network=host -v /dev:/dev -v .:/root/interbotix_ws/src/aloha --privileged lyl472324464/robot:aloha-2.0

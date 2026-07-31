@@ -34,20 +34,23 @@ install host packages. Run Python tests inside a device-free container without
 docker run --rm \
   --name aloha-collect-device-free-tests \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q \
+    python3 -m pytest -q -p no:cacheprovider \
       tests/test_collect_ready.py \
       tests/test_collect_launcher.py \
       tests/test_collect_docs.py
   '
 ```
 
-Each task narrows this command to the test files it has introduced. Never
-mount `/dev` or attach robot devices for RED/GREEN or regression tests.
+Each task narrows this command to the test files it has introduced. Keep the
+feature worktree mounted read-only, disable Python bytecode and the pytest
+cache, and never mount `/dev` or attach robot devices for RED/GREEN or
+regression tests.
 
 ### Task 1: Build the pure readiness policy
 
@@ -223,12 +226,13 @@ Run:
 docker run --rm \
   --name aloha-collect-ready-red \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests/test_collect_ready.py
+    python3 -m pytest -q -p no:cacheprovider tests/test_collect_ready.py
   '
 ```
 
@@ -509,12 +513,13 @@ Run:
 docker run --rm \
   --name aloha-collect-wait-red \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests/test_collect_ready.py
+    python3 -m pytest -q -p no:cacheprovider tests/test_collect_ready.py
   '
 ```
 
@@ -749,12 +754,13 @@ python3 -m py_compile scripts/check_collect_ready.py
 docker run --rm \
   --name aloha-collect-ready-green \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests/test_collect_ready.py
+    python3 -m pytest -q -p no:cacheprovider tests/test_collect_ready.py
   '
 ```
 
@@ -1239,12 +1245,13 @@ Run:
 docker run --rm \
   --name aloha-collect-launcher-red \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests/test_collect_launcher.py
+    python3 -m pytest -q -p no:cacheprovider tests/test_collect_launcher.py
   '
 ```
 
@@ -1695,12 +1702,13 @@ bash -n scripts/collect.sh
 docker run --rm \
   --name aloha-collect-launcher-green \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q \
+    python3 -m pytest -q -p no:cacheprovider \
       tests/test_collect_launcher.py \
       tests/test_collect_ready.py
   '
@@ -1786,12 +1794,13 @@ Run in a device-free container:
 docker run --rm \
   --name aloha-collect-docs-red \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests/test_collect_docs.py
+    python3 -m pytest -q -p no:cacheprovider tests/test_collect_docs.py
   '
 ```
 
@@ -1853,12 +1862,13 @@ Run:
 docker run --rm \
   --name aloha-collect-docs-green \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q \
+    python3 -m pytest -q -p no:cacheprovider \
       tests/test_collect_docs.py \
       tests/test_collect_ready.py \
       tests/test_collect_launcher.py
@@ -1885,7 +1895,7 @@ git commit -m "docs: recommend one-command data collection"
 ```bash
 bash -n scripts/collect.sh
 python3 -m py_compile scripts/check_collect_ready.py
-git diff --check 97c9ce3..HEAD
+git diff --check 47701a5..HEAD
 ```
 
 Expected: all commands exit 0.
@@ -1896,12 +1906,13 @@ Expected: all commands exit 0.
 docker run --rm \
   --name aloha-collect-feature-final \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q \
+    python3 -m pytest -q -p no:cacheprovider \
       tests/test_collect_ready.py \
       tests/test_collect_launcher.py \
       tests/test_collect_docs.py
@@ -1910,35 +1921,41 @@ docker run --rm \
 
 Expected: all feature tests pass with zero failures.
 
-- [ ] **Step 3: Run the complete repository suite device-free**
+- [ ] **Step 3: Run the complete formal test suite device-free**
 
 ```bash
 docker run --rm \
   --name aloha-collect-regression-final \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q
+    python3 -m pytest -q -p no:cacheprovider tests
   '
 ```
 
-Expected: zero failures. Existing intentional skips are acceptable only when
-their printed reasons are unrelated to the launcher.
+Expected: zero failures under `tests/`. Existing intentional skips are
+acceptable only when their printed reasons are unrelated to the launcher.
+Do not run bare `pytest` from the repository root because it also collects
+`scripts/h5py_test.py`, a manual utility that opens a hard-coded historical
+dataset during import.
 
 - [ ] **Step 4: Inspect scope and safety**
 
 ```bash
 git status --short
-git diff 97c9ce3..HEAD --stat
+git diff 47701a5..HEAD --stat
 git log -5 --oneline
 ```
 
-Expected: the worktree is clean; the diff since the approved design contains
-only the two production scripts, three test files, fake Docker helper, README,
-and this plan. No robot control or recorder implementation file changed.
+Expected: the worktree is clean; the diff since the feature worktree baseline
+`47701a5` contains only the two production scripts, three test files, fake
+Docker helper, README, and this plan. No robot control or recorder
+implementation file changed. The earlier design commit `97c9ce3` predates a
+merge already present in the baseline, so it is not a valid scope boundary.
 
 ### Task 7: Perform separately authorized machine-103 acceptance
 
