@@ -245,6 +245,26 @@ def test_require_fresh_rejects_invalid_current_sample():
         )
 
 
+def test_require_fresh_rejects_latched_malformed_then_valid_sample():
+    _, monitor = make_monitor()
+    monitor.accept(
+        "leader_left",
+        joint_state(-math.pi, -math.pi, -math.pi),
+    )
+    monitor.accept("leader_left", joint_state(0.1, 0.2, 0.3))
+    assert monitor.snapshot("leader_left").valid
+
+    with pytest.raises(
+        RobotHealthUnavailable,
+        match="invalid_all_minus_pi",
+    ):
+        monitor.require_fresh(
+            {"leader_left"},
+            max_age=0.10,
+            phase="episode_collection",
+        )
+
+
 def test_duplicate_registration_is_rejected():
     _, monitor = make_monitor()
 

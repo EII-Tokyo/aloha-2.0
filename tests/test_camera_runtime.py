@@ -15,10 +15,17 @@ class FakeNode:
 
 
 class FakeExecutor:
-    def __init__(self, events, *, shutdown_error=None):
+    def __init__(
+        self,
+        events,
+        *,
+        shutdown_error=None,
+        shutdown_result=True,
+    ):
         self.events = events
         self.node = None
         self.shutdown_error = shutdown_error
+        self.shutdown_result = shutdown_result
 
     def add_node(self, node):
         self.node = node
@@ -33,11 +40,11 @@ class FakeExecutor:
         self.events.append("spin")
 
     def shutdown(self, *, timeout_sec):
-        assert timeout_sec == 1.0
+        assert timeout_sec in (None, 1.0)
         self.events.append("executor_shutdown")
         if self.shutdown_error is not None:
             raise self.shutdown_error
-        return True
+        return self.shutdown_result
 
 
 class FakeThread:
@@ -64,10 +71,15 @@ def dependencies(
     image_error=None,
     thread_alive=False,
     shutdown_error=None,
+    shutdown_result=True,
 ):
     events = []
     node = FakeNode(events)
-    executor = FakeExecutor(events, shutdown_error=shutdown_error)
+    executor = FakeExecutor(
+        events,
+        shutdown_error=shutdown_error,
+        shutdown_result=shutdown_result,
+    )
     image_recorder = SimpleNamespace(name="isolated-images")
     thread_holder = {}
 
@@ -186,7 +198,7 @@ def test_constructor_rollback_destroys_node_when_executor_shutdown_fails():
     assert "destroy_node" in events
 
 
-def test_camera_runtime_cleans_node_when_thread_does_not_stop():
+def test_camera_runtime_does_not_destroy_node_while_spin_thread_is_alive():
     events, factories, *_rest = dependencies(thread_alive=True)
     runtime = CameraRuntime.create(
         config={"cameras": {}},
@@ -199,8 +211,43 @@ def test_camera_runtime_cleans_node_when_thread_does_not_stop():
 
     assert "executor_shutdown" in events
     assert "thread_join" in events
-    assert "remove_node" in events
-    assert "destroy_node" in events
+    assert "remove_node" not in events
+    assert "destroy_node" not in events
+    assert not runtime._closed
+
+
+def test_camera_runtime_close_can_retry_after_spin_thread_stops():
+    events, factories, *_rest = dependencies(thread_alive=True)
+    runtime = CameraRuntime.create(
+        config={"cameras": {}},
+        context=object(),
+        **factories,
+    )
+    with pytest.raises(RuntimeError, match="did not stop"):
+        runtime.close()
+
+    runtime.thread.alive = False
+    runtime.close()
+
+    assert events.count("remove_node") == 1
+    assert events.count("destroy_node") == 1
+    assert runtime._closed
+
+
+def test_camera_runtime_does_not_destroy_node_when_shutdown_is_incomplete():
+    events, factories, *_rest = dependencies(shutdown_result=False)
+    runtime = CameraRuntime.create(
+        config={"cameras": {}},
+        context=object(),
+        **factories,
+    )
+
+    with pytest.raises(RuntimeError, match="shutdown did not complete"):
+        runtime.close()
+
+    assert "remove_node" not in events
+    assert "destroy_node" not in events
+    assert not runtime._closed
 
 
 def test_real_env_uses_injected_image_recorder(monkeypatch):

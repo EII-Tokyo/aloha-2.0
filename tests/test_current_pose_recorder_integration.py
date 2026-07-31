@@ -570,6 +570,9 @@ def test_invalid_context_uses_external_recovery_without_parent_robot_calls(
     recorder = load_recorder()
     runtime = fake_finalizer_runtime()
     calls = []
+    runtime.camera_runtime = SimpleNamespace(
+        close=lambda: calls.append("camera_close"),
+    )
 
     class Lease:
         metadata = SimpleNamespace(
@@ -628,6 +631,7 @@ def test_invalid_context_uses_external_recovery_without_parent_robot_calls(
     ) in calls
     assert ("state", "EXTERNAL_RECOVERY_REQUIRED", False) in calls
     assert calls.count("release") == 2
+    assert calls.count("camera_close") == 1
     assert not runtime.health.stopped
 
 

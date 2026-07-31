@@ -213,3 +213,41 @@ def test_wait_returns_without_restoring_when_stop_is_requested():
 
     assert not accepted
     assert restored == []
+
+
+def test_wait_rechecks_health_until_restore_and_rejects_new_staleness():
+    grippers = iter(
+        [
+            {"left": 0.4, "right": 0.4},
+            {"left": -0.05, "right": -0.05},
+        ]
+    )
+    health_checks = []
+    restored = []
+
+    def health_check():
+        health_checks.append(len(health_checks) + 1)
+        if len(health_checks) == 2:
+            raise RuntimeError("leader state became stale")
+
+    with pytest.raises(RuntimeError, match="became stale"):
+        wait_for_safe_current_pose_rearm(
+            read_grippers=lambda: next(grippers),
+            read_leader_positions=lambda: {
+                "left": [0.0] * 6,
+                "right": [0.0] * 6,
+            },
+            read_follower_positions=lambda: {
+                "left": [0.0] * 6,
+                "right": [0.0] * 6,
+            },
+            restore_teleop=lambda: restored.append(True),
+            stop_requested=lambda: False,
+            health_check=health_check,
+            max_joint_error_rad=0.1,
+            debounce_samples=1,
+            sleep=lambda _seconds: None,
+        )
+
+    assert health_checks == [1, 2]
+    assert restored == []
