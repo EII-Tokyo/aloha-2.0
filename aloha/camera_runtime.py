@@ -84,10 +84,13 @@ class CameraRuntime:
                 image_recorder=image_recorder,
             )
             thread.start()
-            logger(
-                "[camera-runtime] isolated executor started; "
-                "QoS=BEST_EFFORT/KEEP_LAST/depth=1"
-            )
+            try:
+                logger(
+                    "[camera-runtime] isolated executor started; "
+                    "QoS=BEST_EFFORT/KEEP_LAST/depth=1"
+                )
+            except Exception:
+                pass
             return runtime
         except BaseException:
             if executor is not None:
