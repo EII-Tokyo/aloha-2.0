@@ -26,6 +26,20 @@ class AttemptOutcome(Enum):
     EXIT_NO_SAVE = "exit_no_save"
 
 
+def guarded_teleop_step(
+    *,
+    health_check: Callable[[], None],
+    read_action: Callable[[], Any],
+    command: Callable[[Any], Any],
+    clock: Callable[[], float],
+) -> tuple[Any, Any, float]:
+    """Check source freshness before reading and commanding one action."""
+    health_check()
+    action = read_action()
+    action_read_time = clock()
+    return action, command(action), action_read_time
+
+
 @dataclass(frozen=True)
 class EpisodeIndexDecision:
     """Separate permission to proceed from confirmed replacement authority."""

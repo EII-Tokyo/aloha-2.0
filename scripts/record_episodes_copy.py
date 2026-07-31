@@ -57,6 +57,7 @@ from aloha.episode_attempt import (
     check_episode_index,
     cleanup_attempt_artifact,
     find_next_available_episode_index,
+    guarded_teleop_step,
     join_motion_thread_safely,
     prepare_return_modes,
     restore_teleop_modes,
@@ -1606,6 +1607,24 @@ def prepare_episode_start(
     )
 
 
+def _require_fresh_leaders(
+    runtime: RecorderRuntime,
+    *,
+    phase: str,
+) -> None:
+    """Reject a control iteration before reading any stale leader cache."""
+    leaders = {
+        robot_name
+        for robot_name in runtime.env.robots
+        if robot_name.startswith("leader_")
+    }
+    runtime.health.require_fresh(
+        leaders,
+        max_age=_TELEOP_LEADER_MAX_AGE_SECONDS,
+        phase=phase,
+    )
+
+
 def should_return_attempt_to_home(
     decision: AttemptDecision,
     *,
@@ -2167,12 +2186,22 @@ def capture_one_episode(
                 if STOP_NO_SAVE_EVENT.is_set() or STOP_AND_SAVE_EVENT.is_set():
                     return
                 t0 = time.time()
-                action = get_action(
-                    env.robots,
-                    joint_unwrapper=joint_unwrapper,
-                    use_continuous_joints=continuous_roll_joints,
+                action, _, _ = guarded_teleop_step(
+                    health_check=lambda: _require_fresh_leaders(
+                        runtime,
+                        phase="teleop_wait",
+                    ),
+                    read_action=lambda: get_action(
+                        env.robots,
+                        joint_unwrapper=joint_unwrapper,
+                        use_continuous_joints=continuous_roll_joints,
+                    ),
+                    command=lambda value: env.step(
+                        value,
+                        get_obs=False,
+                    ),
+                    clock=time.time,
                 )
-                env.step(action, get_obs=False)
                 time.sleep(max(0, DT - (time.time() - t0)))
 
         def stop_attempt_diagnostics(attempt):
@@ -2223,13 +2252,19 @@ def capture_one_episode(
                 ):
                     break
                 t0 = time.time()
-                action = get_action(
-                    env.robots,
-                    joint_unwrapper=joint_unwrapper,
-                    use_continuous_joints=continuous_roll_joints,
+                action, ts, t1 = guarded_teleop_step(
+                    health_check=lambda: _require_fresh_leaders(
+                        runtime,
+                        phase="episode_collection",
+                    ),
+                    read_action=lambda: get_action(
+                        env.robots,
+                        joint_unwrapper=joint_unwrapper,
+                        use_continuous_joints=continuous_roll_joints,
+                    ),
+                    command=env.step,
+                    clock=time.time,
                 )
-                t1 = time.time()
-                ts = env.step(action)
                 t2 = time.time()
                 store_attempt_timestep(attempt, ts)
                 attempt.actions.append(action)
