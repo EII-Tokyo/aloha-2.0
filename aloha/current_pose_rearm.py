@@ -184,6 +184,7 @@ def wait_for_safe_current_pose_rearm(
     debounce_samples: int = 3,
     poll_interval: float = 0.01,
     sleep: Callable[[float], None],
+    health_check: Callable[[], None] = lambda: None,
     logger: Callable[[str], None] = print,
 ) -> bool:
     """Wait for a safe gesture and restore following without a HOME move."""
@@ -195,6 +196,7 @@ def wait_for_safe_current_pose_rearm(
         "to enable follower following"
     )
     while not stop_requested():
+        health_check()
         if detector.update(read_grippers()):
             report = evaluate_joint_alignment(
                 read_leader_positions(),
@@ -209,6 +211,7 @@ def wait_for_safe_current_pose_rearm(
                     "continuing because the stop-pose hold owns the "
                     "transition"
                 )
+            health_check()
             restore_teleop()
             logger(
                 "[current-pose rearm] accepted; maximum arm joint "

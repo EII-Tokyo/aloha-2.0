@@ -1505,6 +1505,7 @@ def rearm_current_pose(
     max_joint_error_rad: float = _REARM_MAX_JOINT_ERROR_RAD,
     debounce_samples: int = _REARM_DEBOUNCE_SAMPLES,
     abort_requested=lambda: False,
+    health_check=lambda: None,
 ) -> bool:
     """Restore teleoperation only after a safe current-pose gesture."""
     leader_bots = {
@@ -1549,6 +1550,7 @@ def rearm_current_pose(
         max_joint_error_rad=max_joint_error_rad,
         debounce_samples=debounce_samples,
         sleep=time.sleep,
+        health_check=health_check,
     )
 
 
@@ -1974,6 +1976,8 @@ def finalize_recorder_runtime(
                 )
             finally:
                 _SAFE_STOP_CONTROLLER.leave_unsafe_hold()
+                if runtime.camera_runtime is not None:
+                    runtime.camera_runtime.close()
     finally:
         lease.release()
 
@@ -2092,6 +2096,11 @@ def capture_one_episode(
                 max_joint_error_rad=rearm_max_joint_error_rad,
                 debounce_samples=rearm_debounce_samples,
                 abort_requested=lambda: save_worker.failed,
+                health_check=lambda: runtime.health.require_fresh(
+                    set(runtime.env.robots),
+                    max_age=_TELEOP_LEADER_MAX_AGE_SECONDS,
+                    phase="current_pose_rearm_wait",
+                ),
             ),
         )
         if not episode_ready:

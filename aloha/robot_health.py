@@ -183,6 +183,15 @@ class RobotHealthMonitor:
         if max_age <= 0:
             raise ValueError("max_age must be positive")
 
+        with self._lock:
+            fault = self.first_fault
+        if fault is not None:
+            raise RobotHealthUnavailable(
+                f"{fault.robot_name} failed health check during {phase}: "
+                f"{fault.reason} "
+                f"(message age={fault.message_age:.3f}s)"
+            )
+
         snapshots = {
             robot_name: self.snapshot(robot_name)
             for robot_name in names

@@ -25,6 +25,21 @@ class CameraRuntime:
         default_factory=threading.Lock,
         repr=False,
     )
+    _shutdown_thread: threading.Thread | None = field(
+        default=None,
+        init=False,
+        repr=False,
+    )
+    _shutdown_result: bool | None = field(
+        default=None,
+        init=False,
+        repr=False,
+    )
+    _shutdown_error: BaseException | None = field(
+        default=None,
+        init=False,
+        repr=False,
+    )
 
     @classmethod
     def create(
@@ -106,35 +121,51 @@ class CameraRuntime:
         with self._close_lock:
             if self._closed:
                 return
+
+            if self._shutdown_thread is None:
+                def shutdown_executor() -> None:
+                    try:
+                        self._shutdown_result = self.executor.shutdown(
+                            timeout_sec=None,
+                        )
+                    except BaseException as exc:
+                        self._shutdown_error = exc
+
+                self._shutdown_thread = threading.Thread(
+                    target=shutdown_executor,
+                    name="aloha-camera-executor-shutdown",
+                    daemon=True,
+                )
+                self._shutdown_thread.start()
+
+            self._shutdown_thread.join(timeout=1.0)
+            if self._shutdown_thread.is_alive():
+                raise RuntimeError(
+                    "camera executor shutdown did not complete"
+                )
+            if self._shutdown_error is not None:
+                raise self._shutdown_error
+            if self._shutdown_result is not True:
+                raise RuntimeError(
+                    "camera executor shutdown did not complete"
+                )
+
+            self.thread.join(timeout=1.0)
+            if self.thread.is_alive():
+                raise RuntimeError("camera executor thread did not stop")
+
+            first_error = None
+            try:
+                self.executor.remove_node(self.node)
+            except BaseException as exc:
+                first_error = exc
+            finally:
+                try:
+                    self.node.destroy_node()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
             self._closed = True
 
-        first_error = None
-        try:
-            self.executor.shutdown(timeout_sec=1.0)
-        except BaseException as exc:
-            first_error = exc
-
-        try:
-            self.thread.join(timeout=1.0)
-            if self.thread.is_alive() and first_error is None:
-                first_error = RuntimeError(
-                    "camera executor thread did not stop"
-                )
-        except BaseException as exc:
-            if first_error is None:
-                first_error = exc
-
-        try:
-            self.executor.remove_node(self.node)
-        except BaseException as exc:
-            if first_error is None:
-                first_error = exc
-        finally:
-            try:
-                self.node.destroy_node()
-            except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
-
-        if first_error is not None:
-            raise first_error
+            if first_error is not None:
+                raise first_error
