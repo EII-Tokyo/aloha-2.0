@@ -762,6 +762,64 @@ def test_current_pose_rearm_requires_post_pause_joint_states(monkeypatch):
     ]
 
 
+def test_require_fresh_leaders_uses_initialized_leader_interfaces():
+    recorder = load_recorder()
+    calls = []
+    health = SimpleNamespace(
+        require_fresh=lambda names, **kwargs: calls.append(
+            (frozenset(names), kwargs)
+        ),
+    )
+    runtime = recorder.RecorderRuntime(
+        node=object(),
+        env=SimpleNamespace(
+            robots={
+                "leader_left": object(),
+                "leader_right": object(),
+                "follower_left": object(),
+            },
+        ),
+        health=health,
+        health_subscriptions=[],
+    )
+
+    recorder._require_fresh_leaders(
+        runtime,
+        phase="episode_collection",
+    )
+
+    assert calls == [
+        (
+            frozenset({"leader_left", "leader_right"}),
+            {
+                "max_age": recorder._TELEOP_LEADER_MAX_AGE_SECONDS,
+                "phase": "episode_collection",
+            },
+        )
+    ]
+
+
+def test_wait_and_collection_loops_use_guarded_fresh_actions():
+    source = RECORDER.read_text(encoding="utf-8")
+    capture = source.split("def capture_one_episode(", 1)[1].split(
+        "def get_auto_index(",
+        1,
+    )[0]
+    wait_loop = capture.split(
+        "def wait_for_attempt_start(",
+        1,
+    )[1].split("def stop_attempt_diagnostics(", 1)[0]
+    collection_loop = capture.split(
+        "def collect_attempt(",
+        1,
+    )[1].split("def return_attempt_to_start(", 1)[0]
+
+    assert "guarded_teleop_step(" in wait_loop
+    assert 'phase="teleop_wait"' in wait_loop
+    assert "guarded_teleop_step(" in collection_loop
+    assert 'phase="episode_collection"' in collection_loop
+
+
 def test_compatibility_flag_returns_home_between_saved_episodes():
     recorder = load_recorder()
     runtime = recorder.RecorderRuntime(

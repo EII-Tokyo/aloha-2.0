@@ -6,6 +6,7 @@ from aloha.episode_attempt import (
     AttemptArtifact,
     check_episode_index,
     find_next_available_episode_index,
+    guarded_teleop_step,
 )
 
 
@@ -78,6 +79,45 @@ def test_create_allocates_unique_hidden_artifacts(tmp_path):
     assert second.diagnostic_path.name.startswith(".episode_4.attempt-")
     assert first.diagnostic_path.exists()
     assert second.diagnostic_path.exists()
+
+
+def test_guarded_teleop_step_checks_health_before_action_and_command():
+    calls = []
+    action = object()
+
+    result = guarded_teleop_step(
+        health_check=lambda: calls.append("health"),
+        read_action=lambda: calls.append("action") or action,
+        command=lambda value: calls.append(("command", value)) or "ts",
+        clock=lambda: calls.append("clock") or 123.0,
+    )
+
+    assert calls == [
+        "health",
+        "action",
+        "clock",
+        ("command", action),
+    ]
+    assert result == (action, "ts", 123.0)
+
+
+def test_guarded_teleop_step_never_commands_after_stale_health():
+    def stale():
+        raise RuntimeError("leader_left stale")
+
+    with pytest.raises(RuntimeError, match="leader_left stale"):
+        guarded_teleop_step(
+            health_check=stale,
+            read_action=lambda: pytest.fail(
+                "must not read stale leader cache"
+            ),
+            command=lambda _action: pytest.fail(
+                "must not command follower"
+            ),
+            clock=lambda: pytest.fail(
+                "must not timestamp a rejected action"
+            ),
+        )
 
 
 def test_commit_refuses_preexisting_episode_directory_without_overwriting(tmp_path):
