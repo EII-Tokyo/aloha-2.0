@@ -13,6 +13,7 @@ import numpy as np
 
 from aloha.episode_validation import validate_episode_outputs
 from aloha.video_encoding import encode_cameras_parallel
+from aloha.episode_image_spool import EpisodeImageSpool
 
 
 CAMERA_SAVE_NAMES = {
@@ -48,6 +49,7 @@ class EpisodeSavePayload:
     video_backend: str = "auto"
     ffmpeg_bin: str = "ffmpeg"
     artifact: Any | None = None
+    image_spool: EpisodeImageSpool | None = None
 
 
 def _write_hdf5(
@@ -158,14 +160,34 @@ def save_episode(
     start_time = time.monotonic()
     try:
         encode_start = time.monotonic()
+        encode_kwargs = {
+            "fps": payload.video_fps,
+            "backend": payload.video_backend,
+            "ffmpeg_bin": payload.ffmpeg_bin,
+        }
+        if payload.image_spool is not None:
+            if (
+                payload.image_spool.selected_frame_count
+                != timestep_count
+            ):
+                raise ValueError(
+                    "image spool selected frame count does not match actions"
+                )
+            if set(payload.image_spool.camera_names) != set(
+                payload.camera_map
+            ):
+                raise ValueError(
+                    "image spool cameras do not match episode camera map"
+                )
+            encode_kwargs["frame_source"] = payload.image_spool.frames
         video_paths = encode_videos(
             payload.timesteps,
             payload.camera_map,
             staging_path,
-            fps=payload.video_fps,
-            backend=payload.video_backend,
-            ffmpeg_bin=payload.ffmpeg_bin,
+            **encode_kwargs,
         )
+        if payload.image_spool is not None:
+            payload.image_spool.discard()
         logger(
             f"[保存:{payload.dataset_name}] 视频编码完成: "
             f"{time.monotonic() - encode_start:.2f}s"

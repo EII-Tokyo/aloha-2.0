@@ -147,6 +147,48 @@ def test_parallel_failure_removes_all_owned_video_outputs(tmp_path):
     assert list(tmp_path.glob("*.mp4")) == []
 
 
+def test_parallel_encoder_can_read_frames_from_external_source(tmp_path):
+    camera_map = {
+        "camera_high": "cam_high",
+        "camera_low": "cam_low",
+    }
+    source_values = {
+        "camera_high": (1, 2, 3),
+        "camera_low": (11, 12, 13),
+    }
+    seen = {}
+
+    def frame_source(camera_name):
+        for value in source_values[camera_name]:
+            yield np.full((4, 5, 3), value, dtype=np.uint8)
+
+    def fake_encoder(path, frames, *, fps, codec, ffmpeg_bin):
+        seen[Path(path).stem] = [
+            int(frame[0, 0, 0])
+            for frame in frames
+        ]
+        Path(path).write_bytes(b"mp4")
+        return len(seen[Path(path).stem])
+
+    encode_cameras_parallel(
+        [
+            SimpleNamespace(observation={"images": {}})
+            for _ in range(3)
+        ],
+        camera_map,
+        tmp_path,
+        fps=50,
+        backend="cpu",
+        encode_camera=fake_encoder,
+        frame_source=frame_source,
+    )
+
+    assert seen == {
+        "cam_high": [1, 2, 3],
+        "cam_low": [11, 12, 13],
+    }
+
+
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg unavailable")
 def test_real_ffmpeg_encodes_four_readable_cpu_mp4_files(tmp_path):
     camera_map = {

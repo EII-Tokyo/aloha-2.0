@@ -230,6 +230,7 @@ def encode_cameras_parallel(
     max_workers: int = 4,
     encode_camera: Callable[..., int] = encode_rgb_frames,
     logger: Callable[[str], None] = print,
+    frame_source: Callable[[str], Iterable[np.ndarray]] | None = None,
 ) -> dict[str, Path]:
     """Encode all configured cameras concurrently from immutable timesteps."""
     steps = tuple(timesteps)
@@ -254,6 +255,14 @@ def encode_cameras_parallel(
     }
 
     def frames_for(camera_name: str) -> Iterable[np.ndarray]:
+        if frame_source is not None:
+            for frame_idx, frame in enumerate(frame_source(camera_name)):
+                yield validate_rgb_frame(
+                    frame,
+                    camera_name=camera_name,
+                    frame_idx=frame_idx,
+                )
+            return
         for frame_idx, timestep in enumerate(steps):
             try:
                 frame = timestep.observation["images"][camera_name]

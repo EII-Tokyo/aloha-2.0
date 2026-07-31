@@ -33,11 +33,14 @@ from aloha.continuous_recorder import (
     run_continuous_session,
 )
 from aloha.episode_storage import EpisodeClaimCollision, StagedEpisode
+from aloha.episode_image_spool import (
+    EpisodeImageSpoolWriter,
+    strip_and_spool_timestep,
+)
 from aloha.external_recovery import run_external_recovery
 from aloha.episode_serialization import (
     EpisodeSavePayload,
     build_camera_map,
-    save_episode,
 )
 from aloha.current_pose_rearm import (
     hold_leader_arms_at_current_pose,
@@ -820,6 +823,7 @@ def _return_to_start_position(
     start_arm_pose: Dict[str, object] = None,
     continuous_roll_joints: bool = False,
     joint_unwrapper=None,
+    timestep_transform=None,
 ) -> tuple:
     """
     让机器人回到初始位置，并记录整个过程的数据。
@@ -956,7 +960,9 @@ def _return_to_start_position(
             # ★ 关键：使用 env.step 让 follower 跟随 leader
             ts = env.step(action, get_obs=True)
 
-            return_to_start_timesteps.append(ts)
+            return_to_start_timesteps.append(
+                timestep_transform(ts) if timestep_transform else ts
+            )
             return_to_start_actions.append(action)
 
             time.sleep(max(0, dt - (time.time() - t0)))
@@ -988,7 +994,9 @@ def _return_to_start_position(
             use_continuous_joints=continuous_roll_joints,
         )
         ts = env.step(action, get_obs=True)
-        return_to_start_timesteps.append(ts)
+        return_to_start_timesteps.append(
+            timestep_transform(ts) if timestep_transform else ts
+        )
         return_to_start_actions.append(action)
         time.sleep(max(0, dt - (time.time() - t0)))
 
@@ -1604,16 +1612,9 @@ def handoff_episode_save(
     save_worker: SaveWorker,
     payload: EpisodeSavePayload,
     trigger_controller: RecordingTriggerController,
-    *,
-    save_fn=save_episode,
 ) -> bool:
     """Transfer episode ownership before releasing the next pedal cycle."""
-    save_worker.submit(
-        SaveJob(
-            payload.dataset_name,
-            lambda: save_fn(payload),
-        )
-    )
+    save_worker.submit(SaveJob(payload.dataset_name, payload))
     return trigger_controller.complete_save_handoff()
 
 
@@ -2116,6 +2117,18 @@ def capture_one_episode(
         accepted_attempt = {}
         active_attempt = {"value": None}
 
+        def store_attempt_timestep(attempt, timestep):
+            writer = attempt.resources.get("image_spool_writer")
+            if writer is None:
+                writer = EpisodeImageSpoolWriter(
+                    staged.staging_path,
+                    tuple(camera_names_yaml),
+                )
+                attempt.resources["image_spool_writer"] = writer
+            attempt.timesteps.append(
+                strip_and_spool_timestep(writer, timestep)
+            )
+
         def wait_for_attempt_start(_attempt):
             while not RECORDING_STARTED_EVENT.is_set():
                 save_worker.raise_if_failed()
@@ -2142,7 +2155,7 @@ def capture_one_episode(
                 discount=None,
                 observation=ts,
             )
-            attempt.timesteps.append(ts)
+            store_attempt_timestep(attempt, ts)
             attempt.resources["start_time"] = time.time()
 
             if motor6_diagnostics:
@@ -2186,7 +2199,7 @@ def capture_one_episode(
                 t1 = time.time()
                 ts = env.step(action)
                 t2 = time.time()
-                attempt.timesteps.append(ts)
+                store_attempt_timestep(attempt, ts)
                 attempt.actions.append(action)
                 _TRIGGER_CONTROLLER.mark_sample_recorded()
                 attempt.dt_history.append([t0, t1, t2])
@@ -2245,6 +2258,16 @@ def capture_one_episode(
                     start_arm_pose=attempt.start_pose,
                     continuous_roll_joints=continuous_roll_joints,
                     joint_unwrapper=joint_unwrapper,
+                    timestep_transform=(
+                        (
+                            lambda timestep: strip_and_spool_timestep(
+                                attempt.resources["image_spool_writer"],
+                                timestep,
+                            )
+                        )
+                        if save_return_data
+                        else None
+                    ),
                 )
             except Exception as exc:
                 print(f"[{label}] 回到初始位置失败，将不保存并进入安全清理: {exc}")
@@ -2298,6 +2321,9 @@ def capture_one_episode(
                 force_no_save=_SAFE_STOP_CONTROLLER.force_no_save,
                 logger=print,
             )
+            spool_writer = attempt.resources.get("image_spool_writer")
+            if spool_writer is not None:
+                spool_writer.discard()
             attempt.timesteps.clear()
             attempt.actions.clear()
             attempt.dt_history.clear()
@@ -2430,6 +2456,12 @@ def capture_one_episode(
             )
         ]
         camera_map = build_camera_map(camera_names)
+        spool_writer = attempt.resources.get("image_spool_writer")
+        if spool_writer is None:
+            raise RuntimeError("accepted attempt has no image spool")
+        image_spool = spool_writer.seal(
+            selected_frame_count=len(actions)
+        )
         payload = EpisodeSavePayload(
             staged=staged,
             dataset_name=dataset_name,
@@ -2443,6 +2475,7 @@ def capture_one_episode(
             allow_existing=allow_existing,
             video_backend=video_encoder_backend,
             artifact=attempt.resources.get("artifact"),
+            image_spool=image_spool,
         )
         max_timesteps_reached = bool(
             attempt.resources.get("max_timesteps_reached")
@@ -2451,12 +2484,7 @@ def capture_one_episode(
             STOP_AND_SAVE_EVENT.is_set() or max_timesteps_reached
         )
         if terminal_save:
-            save_worker.submit(
-                SaveJob(
-                    payload.dataset_name,
-                    lambda: save_episode(payload),
-                )
-            )
+            save_worker.submit(SaveJob(payload.dataset_name, payload))
             handoff_completed = True
         else:
             if _TRIGGER_CONTROLLER is None:
@@ -2470,6 +2498,9 @@ def capture_one_episode(
         # Ownership now belongs to the worker; this frame must not discard it.
         active_attempt["value"] = None
         staged = None
+        attempt.timesteps.clear()
+        attempt.actions.clear()
+        attempt.dt_history.clear()
         if not handoff_completed:
             _SAFE_STOP_CONTROLLER.force_no_save(
                 "save handoff trigger transition failed"

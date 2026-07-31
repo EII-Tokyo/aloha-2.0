@@ -1,12 +1,13 @@
-"""Bounded background execution for accepted episode save jobs."""
+"""Bounded child-process execution for accepted episode save jobs."""
 
 from __future__ import annotations
 
-import queue
+import multiprocessing
 import threading
 import time
+import traceback
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 
 @dataclass(frozen=True)
@@ -14,40 +15,98 @@ class SaveJob:
     """One accepted episode whose ownership transfers to the save worker."""
 
     name: str
-    run: Callable[[], None]
+    payload: Any
+
+
+@dataclass(frozen=True)
+class _PendingSave:
+    name: str
+    staged: Any | None
+    artifact: Any | None
+
+
+def _default_save(payload: Any) -> None:
+    from aloha.episode_serialization import save_episode
+
+    save_episode(payload)
+
+
+def _save_process_main(connection: Any, save_fn: Callable[[Any], None]) -> None:
+    """Receive small descriptors and execute saves in a clean interpreter."""
+    try:
+        while True:
+            message = connection.recv()
+            if message is None:
+                return
+            job_id, job = message
+            try:
+                save_fn(job.payload)
+            except BaseException as exc:
+                connection.send(
+                    (
+                        job_id,
+                        False,
+                        type(exc).__name__,
+                        str(exc),
+                        traceback.format_exc(),
+                    )
+                )
+            else:
+                connection.send((job_id, True, "", "", ""))
+    except (EOFError, BrokenPipeError, OSError):
+        return
+    finally:
+        connection.close()
 
 
 class SaveWorker:
-    """Run accepted save jobs off the robot control thread with bounded memory."""
+    """Run accepted save jobs in a persistent spawned process."""
 
-    def __init__(self, *, capacity: int = 1) -> None:
+    def __init__(
+        self,
+        *,
+        capacity: int = 1,
+        save_fn: Callable[[Any], None] | None = None,
+    ) -> None:
         if capacity < 1:
             raise ValueError("capacity must be at least one")
+        context = multiprocessing.get_context("spawn")
+        parent_connection, child_connection = context.Pipe(duplex=True)
+        self._connection = parent_connection
         self._capacity = threading.BoundedSemaphore(capacity)
-        self._queue: queue.Queue[SaveJob | None] = queue.Queue()
         self._condition = threading.Condition()
-        self._pending = 0
+        self._send_lock = threading.Lock()
+        self._pending: dict[int, _PendingSave] = {}
+        self._next_job_id = 1
         self._closed = False
-        self._failure: tuple[str, BaseException] | None = None
-        self._thread = threading.Thread(
-            target=self._run,
-            name="aloha-episode-save-worker",
+        self._failure: tuple[str, str] | None = None
+        self._process = context.Process(
+            target=_save_process_main,
+            args=(child_connection, save_fn or _default_save),
+            name="aloha-episode-save-process",
             daemon=False,
         )
-        self._thread.start()
+        self._process.start()
+        child_connection.close()
+        self._monitor = threading.Thread(
+            target=self._monitor_results,
+            name="aloha-save-process-monitor",
+            daemon=False,
+        )
+        self._monitor.start()
 
     @property
-    def thread_ident(self) -> int | None:
-        return self._thread.ident
+    def process_pid(self) -> int | None:
+        return self._process.pid
 
     @property
     def is_alive(self) -> bool:
-        return self._thread.is_alive()
+        return self._process.is_alive()
 
     @property
     def is_busy(self) -> bool:
         with self._condition:
-            return self._pending > 0
+            return bool(self._pending)
 
     @property
     def failed(self) -> bool:
@@ -59,9 +118,9 @@ class SaveWorker:
             failure = self._failure
         if failure is None:
             return None
-        job_name, error = failure
+        job_name, detail = failure
         return RuntimeError(
-            f"background save failed for {job_name}: {error}"
+            f"background save failed for {job_name}: {detail}"
         )
 
     def raise_if_failed(self) -> None:
@@ -77,45 +136,124 @@ class SaveWorker:
             if self._closed:
                 raise RuntimeError("save worker has been shut down")
 
-        if timeout is None:
-            acquired = self._capacity.acquire()
-        else:
-            acquired = self._capacity.acquire(
-                timeout=max(0.0, float(timeout))
-            )
+        acquired = (
+            self._capacity.acquire()
+            if timeout is None
+            else self._capacity.acquire(timeout=max(0.0, float(timeout)))
+        )
         if not acquired:
             raise TimeoutError("save worker capacity is still occupied")
 
+        job_id: int | None = None
         try:
             self.raise_if_failed()
             with self._condition:
                 if self._closed:
                     raise RuntimeError("save worker has been shut down")
-                self._pending += 1
-            self._queue.put_nowait(job)
+                job_id = self._next_job_id
+                self._next_job_id += 1
+                self._pending[job_id] = _PendingSave(
+                    name=job.name,
+                    staged=getattr(job.payload, "staged", None),
+                    artifact=getattr(job.payload, "artifact", None),
+                )
+            with self._send_lock:
+                self._connection.send((job_id, job))
         except BaseException:
-            self._capacity.release()
+            if job_id is not None:
+                with self._condition:
+                    removed = self._pending.pop(job_id, None)
+                    self._condition.notify_all()
+                if removed is not None:
+                    self._capacity.release()
+            else:
+                self._capacity.release()
             raise
 
-    def _run(self) -> None:
+    def _monitor_results(self) -> None:
         while True:
-            job = self._queue.get()
             try:
-                if job is None:
-                    return
-                try:
-                    job.run()
-                except BaseException as exc:
-                    with self._condition:
-                        if self._failure is None:
-                            self._failure = (job.name, exc)
-            finally:
-                if job is not None:
-                    with self._condition:
-                        self._pending -= 1
+                if self._connection.poll(0.05):
+                    result = self._connection.recv()
+                    self._complete_result(result)
+                    continue
+            except (EOFError, BrokenPipeError, OSError):
+                pass
+
+            if not self._process.is_alive():
+                self._process.join(timeout=0)
+                with self._condition:
+                    pending = tuple(self._pending.items())
+                    closed = self._closed
+                    if (
+                        not pending
+                        and not closed
+                        and self._failure is None
+                    ):
+                        self._failure = (
+                            "<save-process>",
+                            "save process exited unexpectedly with "
+                            f"exit code {self._process.exitcode}",
+                        )
                         self._condition.notify_all()
-                    self._capacity.release()
-                self._queue.task_done()
+                if pending:
+                    exit_code = self._process.exitcode
+                    for job_id, job in pending:
+                        self._complete_abnormal_exit(
+                            job_id,
+                            job,
+                            exit_code,
+                        )
+                if closed or not pending:
+                    return
+
+    def _complete_result(self, result: tuple[Any, ...]) -> None:
+        job_id, succeeded, error_type, message, remote_traceback = result
+        with self._condition:
+            job = self._pending.pop(job_id, None)
+            if job is None:
+                return
+            if not succeeded and self._failure is None:
+                detail = f"{error_type}: {message}"
+                if remote_traceback:
+                    detail = f"{detail}\n{remote_traceback}"
+                self._failure = (job.name, detail)
+            self._condition.notify_all()
+        self._capacity.release()
+
+    def _complete_abnormal_exit(
+        self,
+        job_id: int,
+        job: _PendingSave,
+        exit_code: int | None,
+    ) -> None:
+        self._discard_job_ownership(job)
+        with self._condition:
+            removed = self._pending.pop(job_id, None)
+            if removed is None:
+                return
+            if self._failure is None:
+                self._failure = (
+                    job.name,
+                    f"save process exited with exit code {exit_code}",
+                )
+            self._condition.notify_all()
+        self._capacity.release()
+
+    @staticmethod
+    def _discard_job_ownership(job: _PendingSave) -> None:
+        staged = job.staged
+        if staged is not None:
+            try:
+                staged.discard()
+            except BaseException:
+                pass
+        artifact = job.artifact
+        if artifact is not None:
+            try:
+                artifact.discard()
+            except BaseException:
+                pass
 
     def drain(self, *, timeout: float | None = None) -> None:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -150,10 +288,17 @@ class SaveWorker:
         except BaseException as exc:
             drain_error = exc
         finally:
-            self._queue.put(None)
-            self._thread.join(timeout=timeout)
+            if self._process.is_alive():
+                try:
+                    with self._send_lock:
+                        self._connection.send(None)
+                except (BrokenPipeError, EOFError, OSError):
+                    pass
+            self._process.join(timeout=timeout)
+            self._monitor.join(timeout=timeout)
+            self._connection.close()
 
-        if self._thread.is_alive():
+        if self._process.is_alive() or self._monitor.is_alive():
             raise TimeoutError("save worker did not shut down")
         if drain_error is not None and raise_failure:
             raise drain_error

@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import pickle
 import shutil
 
 import h5py
@@ -10,7 +11,9 @@ from aloha.episode_serialization import (
     build_camera_map,
     save_episode,
 )
+from aloha.episode_image_spool import EpisodeImageSpoolWriter
 from aloha.episode_storage import StagedEpisode
+from aloha.episode_attempt import AttemptArtifact
 
 
 def _payload(tmp_path, *, index=2, frame_count=3):
@@ -129,6 +132,91 @@ def test_validation_failure_discards_staging_and_releases_claim(tmp_path):
     assert not (tmp_path / "episode_7").exists()
     assert not payload.staged.staging_path.exists()
     assert not (tmp_path / ".episode_7.claim").exists()
+
+
+def test_save_episode_reads_images_from_spool_and_removes_transport_files(
+    tmp_path,
+):
+    payload = _payload(tmp_path, index=9, frame_count=3)
+    writer = EpisodeImageSpoolWriter(
+        payload.staged.staging_path,
+        tuple(payload.camera_map),
+    )
+    stripped_timesteps = []
+    for timestep in payload.timesteps:
+        writer.append(timestep.observation["images"])
+        observation = dict(timestep.observation)
+        observation["images"] = {}
+        stripped_timesteps.append(
+            SimpleNamespace(observation=observation)
+        )
+    spool = writer.seal(selected_frame_count=len(payload.actions))
+    payload = EpisodeSavePayload(
+        **{
+            **payload.__dict__,
+            "timesteps": tuple(stripped_timesteps),
+            "image_spool": spool,
+        }
+    )
+    seen = {}
+
+    def fake_spool_encode(
+        timesteps,
+        camera_map,
+        output_dir,
+        *,
+        frame_source=None,
+        **_kwargs,
+    ):
+        seen["timesteps"] = timesteps
+        seen["frames"] = {
+            camera_name: [frame.copy() for frame in frame_source(camera_name)]
+            for camera_name in camera_map
+        }
+        return _fake_encode(timesteps, camera_map, output_dir)
+
+    final_path = save_episode(
+        payload,
+        encode_videos=fake_spool_encode,
+        validate_outputs=lambda *_args, **_kwargs: None,
+    )
+
+    assert all(
+        timestep.observation["images"] == {}
+        for timestep in seen["timesteps"]
+    )
+    assert [int(frame[0, 0, 0]) for frame in seen["frames"]["camera_high"]] == [
+        0,
+        1,
+        2,
+    ]
+    assert not any(path.name.startswith(".image-spool-") for path in final_path.iterdir())
+
+
+def test_spooled_payload_is_picklable_for_spawn_transport(tmp_path):
+    payload = _payload(tmp_path, index=10, frame_count=2)
+    artifact = AttemptArtifact.create(tmp_path, "episode_10")
+    writer = EpisodeImageSpoolWriter(
+        payload.staged.staging_path,
+        tuple(payload.camera_map),
+    )
+    for timestep in payload.timesteps:
+        writer.append(timestep.observation["images"])
+    payload = EpisodeSavePayload(
+        **{
+            **payload.__dict__,
+            "artifact": artifact,
+            "image_spool": writer.seal(selected_frame_count=2),
+        }
+    )
+
+    restored = pickle.loads(pickle.dumps(payload))
+
+    assert restored.dataset_name == "episode_10"
+    assert restored.image_spool.selected_frame_count == 2
+    assert restored.staged.staging_path == payload.staged.staging_path
+    payload.staged.discard()
+    artifact.discard()
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg unavailable")

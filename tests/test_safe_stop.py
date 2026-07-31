@@ -838,3 +838,23 @@ def test_recorder_rejects_empty_actions_before_save_worker_handoff():
 
     assert empty_guard_index < payload_index < submit_index
     assert "SessionOutcome.EXIT_DISCARD_AND_SLEEP" in empty_guard
+
+
+def test_recorder_spools_images_before_retaining_each_timestep():
+    source = RECORDER.read_text(encoding="utf-8")
+    capture = source.split(
+        "def capture_one_episode(",
+        1,
+    )[1].split("def get_auto_index(", 1)[0]
+
+    assert "EpisodeImageSpoolWriter(" in capture
+    assert capture.count("store_attempt_timestep(attempt, ts)") == 2
+    assert "strip_and_spool_timestep(writer, timestep)" in capture
+    assert "timestep_transform=(" in capture
+    seal_index = capture.index("image_spool = spool_writer.seal(")
+    payload_index = capture.index("payload = EpisodeSavePayload(")
+    submit_index = capture.index("save_worker.submit(", payload_index)
+    clear_index = capture.index("attempt.timesteps.clear()", submit_index)
+
+    assert seal_index < payload_index < submit_index < clear_index
+    assert "lambda: save_episode(" not in capture

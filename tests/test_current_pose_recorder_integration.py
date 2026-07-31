@@ -590,19 +590,15 @@ def test_save_handoff_queues_owned_payload_before_trigger_reset():
             return True
 
     payload = SimpleNamespace(dataset_name="episode_9")
-    saved = []
-
     recorder.handoff_episode_save(
         Worker(),
         payload,
         Trigger(),
-        save_fn=lambda value: saved.append(value),
     )
 
     assert calls == ["submit", "complete_handoff"]
     assert queued[0].name == "episode_9"
-    queued[0].run()
-    assert saved == [payload]
+    assert queued[0].payload is payload
 
 
 def test_leader_hold_adapter_publishes_current_pose_before_arm_torque():
