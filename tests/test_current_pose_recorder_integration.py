@@ -273,8 +273,177 @@ def fake_finalizer_runtime():
     return SimpleNamespace(
         env=SimpleNamespace(robots={"leader_left": object()}),
         health=Health(),
+        camera_runtime=None,
         dt=0.02,
     )
+
+
+def test_runtime_creation_injects_isolated_image_recorder(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+    node = SimpleNamespace(context=object())
+    camera = SimpleNamespace(
+        image_recorder=object(),
+        close=lambda: calls.append("camera_close"),
+    )
+    robot = SimpleNamespace(
+        core=SimpleNamespace(robot_name="leader_left"),
+        arm=SimpleNamespace(
+            group_info=SimpleNamespace(joint_names=["waist"]),
+        ),
+        gripper=SimpleNamespace(
+            gripper_info=SimpleNamespace(joint_names=["gripper"]),
+        ),
+    )
+    env = SimpleNamespace(robots={"leader_left": robot})
+
+    class Health:
+        fault_event = threading.Event()
+        first_fault = None
+
+        def start(self):
+            calls.append("health_start")
+
+        def stop(self):
+            calls.append("health_stop")
+
+    monkeypatch.setattr(
+        recorder,
+        "create_interbotix_global_node",
+        lambda name: calls.append(("create_node", name)) or node,
+    )
+    monkeypatch.setattr(
+        recorder,
+        "CameraRuntime",
+        SimpleNamespace(
+            create=lambda **kwargs: (
+                calls.append(("camera_create", kwargs)) or camera
+            ),
+        ),
+        raising=False,
+    )
+    captured = {}
+    monkeypatch.setattr(
+        recorder,
+        "make_real_env",
+        lambda **kwargs: captured.update(kwargs) or env,
+    )
+    monkeypatch.setattr(
+        recorder,
+        "robot_startup",
+        lambda value: calls.append(("robot_startup", value)),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "RobotHealthMonitor",
+        lambda **_kwargs: Health(),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "attach_joint_state_subscriptions",
+        lambda *_args, **_kwargs: [],
+    )
+    monkeypatch.setattr(
+        recorder,
+        "publish_safety_state",
+        lambda *_args, **_kwargs: None,
+    )
+
+    runtime = recorder.create_recorder_runtime(
+        config={"fps": 50, "base": False},
+        torque_base=False,
+        continuous_roll_joints=True,
+    )
+
+    assert captured["image_recorder"] is camera.image_recorder
+    assert runtime.camera_runtime is camera
+    assert ("camera_create", {
+        "config": {"fps": 50, "base": False},
+        "context": node.context,
+    }) in calls
+
+
+def test_finalizer_closes_camera_after_health_before_robot_shutdown(
+    monkeypatch,
+):
+    recorder = load_recorder()
+    calls = []
+    runtime = fake_finalizer_runtime()
+    runtime.health.stop = lambda: calls.append("health_stop")
+    runtime.camera_runtime = SimpleNamespace(
+        close=lambda: calls.append("camera_close"),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "_SAFE_STOP_CONTROLLER",
+        SimpleNamespace(begin_cleanup=lambda: None),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "_restore_post_session_gripper_idle_modes",
+        lambda _robots: None,
+    )
+    monkeypatch.setattr(
+        recorder,
+        "robot_shutdown",
+        lambda: calls.append("robot_shutdown"),
+    )
+
+    recorder.finalize_recorder_runtime(
+        runtime,
+        sleep_required=True,
+        recover_to_sleep=lambda **_kwargs: sleep_report(safe=True),
+        publish_state=lambda *_args, **_kwargs: None,
+        context_ok=lambda: True,
+        owner_grace_sleep=lambda _seconds: None,
+    )
+
+    assert calls[-3:] == [
+        "health_stop",
+        "camera_close",
+        "robot_shutdown",
+    ]
+
+
+def test_finalizer_still_shuts_robot_down_when_camera_close_fails(
+    monkeypatch,
+):
+    recorder = load_recorder()
+    calls = []
+    runtime = fake_finalizer_runtime()
+
+    def fail_camera_close():
+        calls.append("camera_close")
+        raise RuntimeError("camera close failed")
+
+    runtime.camera_runtime = SimpleNamespace(close=fail_camera_close)
+    monkeypatch.setattr(
+        recorder,
+        "_SAFE_STOP_CONTROLLER",
+        SimpleNamespace(begin_cleanup=lambda: None),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "_restore_post_session_gripper_idle_modes",
+        lambda _robots: None,
+    )
+    monkeypatch.setattr(
+        recorder,
+        "robot_shutdown",
+        lambda: calls.append("robot_shutdown"),
+    )
+
+    with pytest.raises(RuntimeError, match="camera close failed"):
+        recorder.finalize_recorder_runtime(
+            runtime,
+            sleep_required=True,
+            recover_to_sleep=lambda **_kwargs: sleep_report(safe=True),
+            publish_state=lambda *_args, **_kwargs: None,
+            context_ok=lambda: True,
+            owner_grace_sleep=lambda _seconds: None,
+        )
+
+    assert calls[-2:] == ["camera_close", "robot_shutdown"]
 
 
 def test_finalizer_sleeps_responsive_robots_after_opening_failure(

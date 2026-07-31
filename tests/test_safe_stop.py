@@ -462,7 +462,11 @@ def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
         safe_state,
     )
     health_stop = finalizer.index("runtime.health.stop()", restore_idle)
-    shutdown = finalizer.index("robot_shutdown()", health_stop)
+    camera_close = finalizer.index(
+        "runtime.camera_runtime.close()",
+        health_stop,
+    )
+    shutdown = finalizer.index("robot_shutdown()", camera_close)
     assert (
         begin
         < recovery
@@ -470,6 +474,7 @@ def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
         < safe_state
         < restore_idle
         < health_stop
+        < camera_close
         < shutdown
     )
     assert 'publish_owned_state("UNSAFE_HOLD"' in finalizer

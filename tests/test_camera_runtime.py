@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from aloha import real_env
 from aloha.camera_runtime import CameraRuntime
 
 
@@ -200,3 +201,32 @@ def test_camera_runtime_cleans_node_when_thread_does_not_stop():
     assert "thread_join" in events
     assert "remove_node" in events
     assert "destroy_node" in events
+
+
+def test_real_env_uses_injected_image_recorder(monkeypatch):
+    supplied = object()
+    monkeypatch.setattr(
+        real_env,
+        "ImageRecorder",
+        lambda **_kwargs: pytest.fail(
+            "must not create a shared-node image recorder"
+        ),
+    )
+    monkeypatch.setattr(
+        real_env,
+        "InterbotixManipulatorXS",
+        lambda **_kwargs: SimpleNamespace(),
+    )
+
+    env = real_env.RealEnv(
+        node=object(),
+        setup_robots=False,
+        config={
+            "leader_arms": [
+                {"name": "leader_left", "model": "wx250s"},
+            ],
+        },
+        image_recorder=supplied,
+    )
+
+    assert env.image_recorder is supplied
