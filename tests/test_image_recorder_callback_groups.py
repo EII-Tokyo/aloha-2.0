@@ -2,10 +2,16 @@ import threading
 import time
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from aloha import robot_utils
 from aloha.robot_utils import ImageRecorder
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    ReliabilityPolicy,
+)
 
 
 def camera_config(*names):
@@ -63,7 +69,20 @@ def test_each_camera_uses_a_distinct_retained_mutually_exclusive_group(
         "camera_high/camera/color/image_raw",
         "camera_low/camera/color/image_raw",
     ]
-    assert [call.qos for call in node.calls] == [20, 20]
+    qos_profiles = [call.qos for call in node.calls]
+    assert all(profile.depth == 1 for profile in qos_profiles)
+    assert all(
+        profile.history == HistoryPolicy.KEEP_LAST
+        for profile in qos_profiles
+    )
+    assert all(
+        profile.reliability == ReliabilityPolicy.BEST_EFFORT
+        for profile in qos_profiles
+    )
+    assert all(
+        profile.durability == DurabilityPolicy.VOLATILE
+        for profile in qos_profiles
+    )
     groups = [call.callback_group for call in node.calls]
     assert all(
         isinstance(group, MutuallyExclusiveCallbackGroup)
@@ -78,6 +97,89 @@ def test_each_camera_uses_a_distinct_retained_mutually_exclusive_group(
         "camera_high": node.calls[0],
         "camera_low": node.calls[1],
     }
+
+
+def test_callback_replaces_latest_frame_and_preserves_previous_snapshot(
+    monkeypatch,
+):
+    monkeypatch.setattr(robot_utils.time, "sleep", lambda _seconds: None)
+    node = FakeNode()
+    recorder = ImageRecorder(
+        config=camera_config("camera_high"),
+        node=node,
+    )
+    frames = [
+        np.full((2, 3, 3), 1, dtype=np.uint8),
+        np.full((2, 3, 3), 2, dtype=np.uint8),
+    ]
+    recorder.bridge = SimpleNamespace(
+        imgmsg_to_cv2=(
+            lambda message, desired_encoding: frames[message.index]
+        ),
+    )
+    callback = node.calls[0].callback
+
+    callback(
+        SimpleNamespace(
+            index=0,
+            header=SimpleNamespace(
+                stamp=SimpleNamespace(sec=10, nanosec=100),
+            ),
+        )
+    )
+    first = recorder.get_images()
+    callback(
+        SimpleNamespace(
+            index=1,
+            header=SimpleNamespace(
+                stamp=SimpleNamespace(sec=11, nanosec=200),
+            ),
+        )
+    )
+    second = recorder.get_images()
+
+    assert np.all(first["camera_high"] == 1)
+    assert np.all(second["camera_high"] == 2)
+    assert recorder.camera_high_secs == 11
+    assert recorder.camera_high_nsecs == 200
+
+
+def test_callback_and_reader_share_snapshot_lock(monkeypatch):
+    class CountingLock:
+        def __init__(self):
+            self.entries = 0
+
+        def __enter__(self):
+            self.entries += 1
+
+        def __exit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(robot_utils.time, "sleep", lambda _seconds: None)
+    node = FakeNode()
+    recorder = ImageRecorder(
+        config=camera_config("camera_high"),
+        node=node,
+    )
+    recorder.bridge = SimpleNamespace(
+        imgmsg_to_cv2=lambda *_args, **_kwargs: np.zeros(
+            (2, 3, 3),
+            dtype=np.uint8,
+        ),
+    )
+    lock = CountingLock()
+    recorder._snapshot_lock = lock
+
+    node.calls[0].callback(
+        SimpleNamespace(
+            header=SimpleNamespace(
+                stamp=SimpleNamespace(sec=10, nanosec=100),
+            ),
+        )
+    )
+    recorder.get_images()
+
+    assert lock.entries == 2
 
 
 def test_blocked_camera_callback_does_not_block_default_group_robot_callback(
