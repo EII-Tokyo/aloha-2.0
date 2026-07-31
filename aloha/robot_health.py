@@ -169,6 +169,40 @@ class RobotHealthMonitor:
                 reason=state.reason,
             )
 
+    def require_fresh(
+        self,
+        robot_names: Iterable[str],
+        *,
+        max_age: float,
+        phase: str,
+    ) -> Mapping[str, RobotHealthSnapshot]:
+        """Return current snapshots or reject stale/invalid robot state."""
+        names = frozenset(robot_names)
+        if not names:
+            raise ValueError("robot_names must not be empty")
+        if max_age <= 0:
+            raise ValueError("max_age must be positive")
+
+        snapshots = {
+            robot_name: self.snapshot(robot_name)
+            for robot_name in names
+        }
+        for robot_name in sorted(snapshots):
+            snapshot = snapshots[robot_name]
+            if snapshot.valid and snapshot.message_age <= max_age:
+                continue
+            reason = (
+                snapshot.reason
+                if not snapshot.valid
+                else "joint_state_stale"
+            )
+            raise RobotHealthUnavailable(
+                f"{robot_name} failed health check during {phase}: "
+                f"{reason} "
+                f"(message age={snapshot.message_age:.3f}s)"
+            )
+        return snapshots
+
     def wait_for_fresh(
         self,
         robot_names: Iterable[str],

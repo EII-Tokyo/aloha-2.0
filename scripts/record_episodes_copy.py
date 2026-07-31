@@ -212,6 +212,7 @@ _JOINT_STATE_IDLE_TIMEOUT = 0.75
 _HEALTH_WATCHDOG_RATE_HZ = 10.0
 _HEALTH_GATE_TIMEOUT_SECONDS = 2.0
 _HEALTH_REQUIRED_CONSECUTIVE = 3
+_TELEOP_LEADER_MAX_AGE_SECONDS = 0.10
 _SAFE_STATE_OWNER_GRACE_SECONDS = 2.0
 
 # ★ 开始采集触发方式：
@@ -1588,6 +1589,16 @@ def prepare_episode_start(
         return not (
             STOP_NO_SAVE_EVENT.is_set() or STOP_AND_SAVE_EVENT.is_set()
         )
+    _wait_for_health_gate(
+        runtime.health,
+        set(robots),
+        phase="current_pose_rearm",
+        max_age=_TELEOP_LEADER_MAX_AGE_SECONDS,
+        stop_requested=lambda: (
+            STOP_NO_SAVE_EVENT.is_set()
+            or STOP_AND_SAVE_EVENT.is_set()
+        ),
+    )
     return rearm(
         robots=robots,
         gravity_compensation=gravity_compensation,

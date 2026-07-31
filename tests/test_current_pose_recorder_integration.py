@@ -663,8 +663,15 @@ def test_recorder_safe_sleep_skips_gravity_service_when_inactive(
     assert calls == ["mode", "torque"]
 
 
-def test_prepare_episode_start_moves_home_once_then_rearms_current_pose():
+def test_prepare_episode_start_moves_home_once_then_rearms_current_pose(
+    monkeypatch,
+):
     recorder = load_recorder()
+    monkeypatch.setattr(
+        recorder,
+        "_wait_for_health_gate",
+        lambda *_args, **_kwargs: None,
+    )
     runtime = recorder.RecorderRuntime(
         node=object(),
         env=object(),
