@@ -24,6 +24,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 import dm_env
 from aloha.async_save_worker import SaveJob, SaveWorker
+from aloha.camera_runtime import CameraRuntime
 from aloha.real_env import get_action, make_real_env
 from aloha import robot_utils as _robot_utils
 from aloha.keyboard_commands import RecorderKeyRouter
@@ -1396,6 +1397,7 @@ class RecorderRuntime:
     env: object
     health: RobotHealthMonitor
     health_subscriptions: list[object]
+    camera_runtime: object | None = None
     dt: float = 0.02
     home_initialized: bool = False
 
@@ -1628,7 +1630,12 @@ def create_recorder_runtime(
     """创建进程级 ROS/机器人运行时；失败时回滚已启动的全局资源。"""
     node = create_interbotix_global_node("aloha")
     health = None
+    camera_runtime = None
     try:
+        camera_runtime = CameraRuntime.create(
+            config=config,
+            context=node.context,
+        )
         env = make_real_env(
             node=node,
             setup_robots=False,
@@ -1636,6 +1643,7 @@ def create_recorder_runtime(
             torque_base=torque_base,
             config=config,
             continuous_roll_joints=continuous_roll_joints,
+            image_recorder=camera_runtime.image_recorder,
         )
         robot_startup(node)
         health = RobotHealthMonitor(
@@ -1663,6 +1671,14 @@ def create_recorder_runtime(
                     "[startup-rollback] 健康监控停止失败: "
                     f"{health_stop_error}"
                 )
+        if camera_runtime is not None:
+            try:
+                camera_runtime.close()
+            except BaseException as camera_stop_error:
+                print(
+                    "[startup-rollback] 相机运行时停止失败: "
+                    f"{camera_stop_error}"
+                )
         try:
             robot_shutdown()
         except BaseException as shutdown_error:
@@ -1673,6 +1689,7 @@ def create_recorder_runtime(
         env=env,
         health=health,
         health_subscriptions=health_subscriptions,
+        camera_runtime=camera_runtime,
         dt=1 / config.get("fps", 50),
     )
 
@@ -1891,7 +1908,11 @@ def finalize_recorder_runtime(
             all_robots = getattr(runtime.env, "robots", {})
             _restore_post_session_gripper_idle_modes(all_robots)
             runtime.health.stop()
-            robot_shutdown()
+            try:
+                if runtime.camera_runtime is not None:
+                    runtime.camera_runtime.close()
+            finally:
+                robot_shutdown()
             return report
         else:
             publish_owned_state(

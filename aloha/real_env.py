@@ -75,6 +75,7 @@ class RealEnv:
         config: dict = None,
         current_limits: list = [300, 550],
         continuous_roll_joints: bool = False,
+        image_recorder=None,
     ):
         """
         Initialize the Real Robot Environment.
@@ -134,7 +135,11 @@ class RealEnv:
 
         self.is_mobile = config.get('base', False)
 
-        self.image_recorder = ImageRecorder(node=node, config=config)
+        self.image_recorder = (
+            image_recorder
+            if image_recorder is not None
+            else ImageRecorder(node=node, config=config)
+        )
         self.arm_command = JointGroupCommand(name='arm')
         self.gripper_command = JointSingleCommand(name='gripper')
 
@@ -463,6 +468,7 @@ def make_real_env(
     config: dict = None,
     current_limits: list = [300, 550],
     continuous_roll_joints: bool = False,
+    image_recorder=None,
 ):
     if node is None:
         node = get_interbotix_global_node()
@@ -476,6 +482,7 @@ def make_real_env(
         config=config,
         current_limits=current_limits,
         continuous_roll_joints=continuous_roll_joints,
+        image_recorder=image_recorder,
     )
     return env
 
