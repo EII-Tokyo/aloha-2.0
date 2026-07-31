@@ -180,6 +180,28 @@ def test_camera_runtime_rolls_back_partial_creation():
     ]
 
 
+def test_logger_failure_does_not_rollback_started_camera_runtime():
+    events, factories, *_rest = dependencies()
+
+    def fail_log(_message):
+        raise BrokenPipeError("stdout closed")
+
+    runtime = CameraRuntime.create(
+        config={"cameras": {}},
+        context=object(),
+        logger=fail_log,
+        **factories,
+    )
+
+    assert "thread_start" in events
+    assert "executor_shutdown" not in events
+    assert "remove_node" not in events
+    assert "destroy_node" not in events
+
+    runtime.close()
+    assert "destroy_node" in events
+
+
 def test_constructor_rollback_destroys_node_when_executor_shutdown_fails():
     events, factories, *_rest = dependencies(
         image_error=RuntimeError("camera init failed"),
