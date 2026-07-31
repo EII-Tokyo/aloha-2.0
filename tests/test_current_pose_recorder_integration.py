@@ -700,6 +700,61 @@ def test_prepare_episode_start_moves_home_once_then_rearms_current_pose():
     assert runtime.home_initialized
 
 
+def test_current_pose_rearm_requires_post_pause_joint_states(monkeypatch):
+    recorder = load_recorder()
+    robot_names = {
+        "leader_left",
+        "leader_right",
+        "follower_left",
+        "follower_right",
+    }
+    runtime = recorder.RecorderRuntime(
+        node=object(),
+        env=SimpleNamespace(
+            robots={name: object() for name in robot_names},
+        ),
+        health=object(),
+        health_subscriptions=[],
+        home_initialized=True,
+    )
+    calls = []
+    monkeypatch.setattr(
+        recorder,
+        "_wait_for_health_gate",
+        lambda health, names, **kwargs: calls.append(
+            (
+                "fresh",
+                health,
+                frozenset(names),
+                kwargs["phase"],
+                kwargs["max_age"],
+            )
+        ),
+    )
+
+    assert recorder.prepare_episode_start(
+        runtime,
+        robots=runtime.env.robots,
+        gravity_compensation=False,
+        dt=0.02,
+        start_arm_pose={},
+        continuous_roll_joints=True,
+        return_home_between_episodes=False,
+        rearm=lambda **_kwargs: calls.append(("rearm",)) or True,
+    )
+
+    assert calls == [
+        (
+            "fresh",
+            runtime.health,
+            frozenset(robot_names),
+            "current_pose_rearm",
+            recorder._TELEOP_LEADER_MAX_AGE_SECONDS,
+        ),
+        ("rearm",),
+    ]
+
+
 def test_compatibility_flag_returns_home_between_saved_episodes():
     recorder = load_recorder()
     runtime = recorder.RecorderRuntime(

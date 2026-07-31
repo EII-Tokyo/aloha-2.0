@@ -197,6 +197,54 @@ def test_wait_for_fresh_requires_new_samples_after_gate_entry():
     assert snapshots["leader_left"].sequence == 8
 
 
+def test_require_fresh_returns_current_valid_snapshots():
+    _, monitor = make_monitor()
+    monitor.accept("leader_left", joint_state(0.1, 0.2, 0.3))
+
+    snapshots = monitor.require_fresh(
+        {"leader_left"},
+        max_age=0.10,
+        phase="teleop_wait",
+    )
+
+    assert snapshots["leader_left"].message_age == 0.0
+    assert snapshots["leader_left"].valid
+
+
+def test_require_fresh_reports_stale_robot_phase_and_age():
+    clock, monitor = make_monitor()
+    monitor.accept("leader_left", joint_state(0.1, 0.2, 0.3))
+    clock.advance(0.11)
+
+    with pytest.raises(
+        RobotHealthUnavailable,
+        match=r"leader_left.*teleop_wait.*0\.110",
+    ):
+        monitor.require_fresh(
+            {"leader_left"},
+            max_age=0.10,
+            phase="teleop_wait",
+        )
+
+
+def test_require_fresh_rejects_invalid_current_sample():
+    _, monitor = make_monitor()
+    monitor.accept(
+        "leader_left",
+        joint_state(-math.pi, -math.pi, -math.pi),
+    )
+
+    with pytest.raises(
+        RobotHealthUnavailable,
+        match="invalid_all_minus_pi",
+    ):
+        monitor.require_fresh(
+            {"leader_left"},
+            max_age=0.10,
+            phase="episode_collection",
+        )
+
+
 def test_duplicate_registration_is_rejected():
     _, monitor = make_monitor()
 
