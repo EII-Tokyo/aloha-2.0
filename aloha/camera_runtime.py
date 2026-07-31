@@ -78,11 +78,27 @@ class CameraRuntime:
             if executor is not None:
                 try:
                     executor.shutdown(timeout_sec=1.0)
-                finally:
-                    if added:
+                except BaseException as cleanup_error:
+                    logger(
+                        "[camera-runtime] rollback executor shutdown "
+                        f"failed: {cleanup_error}"
+                    )
+                if added:
+                    try:
                         executor.remove_node(node)
+                    except BaseException as cleanup_error:
+                        logger(
+                            "[camera-runtime] rollback remove node "
+                            f"failed: {cleanup_error}"
+                        )
             if node is not None:
-                node.destroy_node()
+                try:
+                    node.destroy_node()
+                except BaseException as cleanup_error:
+                    logger(
+                        "[camera-runtime] rollback destroy node "
+                        f"failed: {cleanup_error}"
+                    )
             raise
 
     def close(self) -> None:
