@@ -14,9 +14,10 @@ class FakeNode:
 
 
 class FakeExecutor:
-    def __init__(self, events):
+    def __init__(self, events, *, shutdown_error=None):
         self.events = events
         self.node = None
+        self.shutdown_error = shutdown_error
 
     def add_node(self, node):
         self.node = node
@@ -33,6 +34,8 @@ class FakeExecutor:
     def shutdown(self, *, timeout_sec):
         assert timeout_sec == 1.0
         self.events.append("executor_shutdown")
+        if self.shutdown_error is not None:
+            raise self.shutdown_error
         return True
 
 
@@ -55,10 +58,15 @@ class FakeThread:
         return self.alive
 
 
-def dependencies(*, image_error=None, thread_alive=False):
+def dependencies(
+    *,
+    image_error=None,
+    thread_alive=False,
+    shutdown_error=None,
+):
     events = []
     node = FakeNode(events)
-    executor = FakeExecutor(events)
+    executor = FakeExecutor(events, shutdown_error=shutdown_error)
     image_recorder = SimpleNamespace(name="isolated-images")
     thread_holder = {}
 
@@ -157,6 +165,24 @@ def test_camera_runtime_rolls_back_partial_creation():
         "remove_node",
         "destroy_node",
     ]
+
+
+def test_constructor_rollback_destroys_node_when_executor_shutdown_fails():
+    events, factories, *_rest = dependencies(
+        image_error=RuntimeError("camera init failed"),
+        shutdown_error=RuntimeError("executor shutdown failed"),
+    )
+
+    with pytest.raises(RuntimeError, match="camera init failed"):
+        CameraRuntime.create(
+            config={"cameras": {}},
+            context=object(),
+            logger=lambda _message: None,
+            **factories,
+        )
+
+    assert "remove_node" in events
+    assert "destroy_node" in events
 
 
 def test_camera_runtime_cleans_node_when_thread_does_not_stop():
