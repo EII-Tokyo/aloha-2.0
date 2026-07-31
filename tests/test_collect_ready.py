@@ -147,3 +147,110 @@ def test_message_validation_rejects_empty_joint_and_image_payloads():
     assert not ready.valid_image_message(
         SimpleNamespace(width=640, height=480, data=b"")
     )
+
+
+class FakeClock:
+    def __init__(self):
+        self.value = 0.0
+
+    def monotonic(self):
+        return self.value
+
+    def sleep(self, seconds):
+        self.value += seconds
+
+
+def test_graph_must_be_complete_on_two_consecutive_polls():
+    expected = ready.build_expected_graph(stationary_config())
+    clock = FakeClock()
+    observations = iter(
+        [
+            (set(), set()),
+            (set(expected.nodes), set(expected.topics)),
+            ({"/leader_left/xs_sdk"}, set()),
+            (set(expected.nodes), set(expected.topics)),
+            (set(expected.nodes), set(expected.topics)),
+        ]
+    )
+    reports = []
+
+    remaining = ready.wait_for_stable_graph(
+        expected,
+        observe=lambda: next(observations),
+        timeout=10.0,
+        interval=1.0,
+        stable_polls=2,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+        report=reports.append,
+    )
+
+    assert remaining == pytest.approx(6.0)
+    assert any("[WAIT]" in report for report in reports)
+    assert reports[-1].startswith("[READY]")
+
+
+def test_graph_wait_timeout_names_missing_resources():
+    expected = ready.build_expected_graph(stationary_config())
+    clock = FakeClock()
+
+    with pytest.raises(TimeoutError, match="camera_high"):
+        ready.wait_for_stable_graph(
+            expected,
+            observe=lambda: (
+                set(expected.nodes) - {"/camera_high/camera"},
+                set(expected.topics),
+            ),
+            timeout=2.0,
+            interval=1.0,
+            stable_polls=2,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            report=lambda _message: None,
+        )
+
+
+def test_message_wait_requires_every_topic():
+    clock = FakeClock()
+    required = {"/arm/joint_states", "/camera/color/image_raw"}
+    callbacks = {}
+
+    def subscribe(topic, callback):
+        callbacks[topic] = callback
+        return topic
+
+    spins = 0
+
+    def spin_once(_seconds):
+        nonlocal spins
+        spins += 1
+        if spins == 1:
+            callbacks["/arm/joint_states"]()
+        elif spins == 2:
+            callbacks["/camera/color/image_raw"]()
+        clock.sleep(0.1)
+
+    ready.wait_for_messages(
+        required,
+        subscribe=subscribe,
+        spin_once=spin_once,
+        timeout=1.0,
+        monotonic=clock.monotonic,
+        report=lambda _message: None,
+    )
+
+    assert spins == 2
+
+
+def test_message_wait_timeout_names_silent_topic():
+    clock = FakeClock()
+
+    with pytest.raises(TimeoutError, match="camera"):
+        ready.wait_for_messages(
+            {"/camera"},
+            subscribe=lambda _topic, _callback: object(),
+            spin_once=lambda seconds: clock.sleep(seconds),
+            timeout=0.2,
+            monotonic=clock.monotonic,
+            report=lambda _message: None,
+        )

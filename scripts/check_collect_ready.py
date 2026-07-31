@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
-from typing import Iterable
+from pathlib import Path
+import time
+from typing import Callable, Iterable
 
 
 @dataclass(frozen=True)
@@ -119,3 +122,210 @@ def valid_image_message(message) -> bool:
         and int(getattr(message, "height", 0)) > 0
         and bool(getattr(message, "data", b""))
     )
+
+
+def _missing_text(status: GraphStatus) -> str:
+    parts = []
+    if status.missing_nodes:
+        parts.append("nodes=" + ",".join(status.missing_nodes))
+    if status.missing_topics:
+        parts.append("topics=" + ",".join(status.missing_topics))
+    return " ".join(parts)
+
+
+def wait_for_stable_graph(
+    expected: ExpectedGraph,
+    *,
+    observe: Callable[[], tuple[set[str], set[str]]],
+    timeout: float,
+    interval: float = 2.0,
+    stable_polls: int = 2,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    report: Callable[[str], None] = print,
+) -> float:
+    if timeout <= 0 or interval <= 0 or stable_polls < 1:
+        raise ValueError("wait timing values must be positive")
+    deadline = monotonic() + timeout
+    consecutive = 0
+    last_status = classify_graph(expected, set(), set())
+    while monotonic() < deadline:
+        nodes, topics = observe()
+        last_status = classify_graph(expected, nodes, topics)
+        if last_status.state == "complete":
+            consecutive += 1
+            if consecutive >= stable_polls:
+                report("[READY] ROS graph is stable")
+                return max(0.0, deadline - monotonic())
+        else:
+            consecutive = 0
+            report("[WAIT] " + _missing_text(last_status))
+        sleep(min(interval, max(0.0, deadline - monotonic())))
+    raise TimeoutError(
+        "ROS graph readiness timed out: "
+        + _missing_text(last_status)
+    )
+
+
+def wait_for_messages(
+    required_topics: Iterable[str],
+    *,
+    subscribe: Callable[[str, Callable[[], None]], object],
+    spin_once: Callable[[float], None],
+    timeout: float,
+    monotonic: Callable[[], float] = time.monotonic,
+    report: Callable[[str], None] = print,
+) -> None:
+    required = set(required_topics)
+    if not required or timeout <= 0:
+        raise ValueError("message topics and timeout must be positive")
+    seen: set[str] = set()
+    subscriptions = []
+
+    for topic in sorted(required):
+        subscriptions.append(
+            subscribe(topic, lambda topic=topic: seen.add(topic))
+        )
+
+    deadline = monotonic() + timeout
+    last_missing = required
+    while monotonic() < deadline:
+        last_missing = required - seen
+        if not last_missing:
+            report("[READY] all required ROS topics are live")
+            return
+        report("[WAIT] live topics=" + ",".join(sorted(last_missing)))
+        spin_once(min(0.1, max(0.0, deadline - monotonic())))
+    raise TimeoutError(
+        "ROS message readiness timed out: "
+        + ",".join(sorted(last_missing))
+    )
+
+
+def _full_node_name(name: str, namespace: str) -> str:
+    prefix = "" if namespace == "/" else namespace.rstrip("/")
+    return f"{prefix}/{name}"
+
+
+def _load_config(path: Path) -> dict:
+    import yaml
+
+    with path.open(encoding="utf-8") as stream:
+        loaded = yaml.safe_load(stream)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"robot config must be a mapping: {path}")
+    return loaded
+
+
+def _run_ros(args) -> int:
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import Image, JointState
+
+    repo_root = Path(__file__).resolve().parents[1]
+    config_path = (
+        repo_root / "config" / "robot" / f"{args.robot}.yaml"
+    )
+    expected = build_expected_graph(_load_config(config_path))
+
+    rclpy.init()
+    node = Node("aloha_collect_readiness")
+    try:
+        def observe():
+            nodes = {
+                _full_node_name(name, namespace)
+                for name, namespace
+                in node.get_node_names_and_namespaces()
+            }
+            topics = {
+                name for name, _types in node.get_topic_names_and_types()
+            }
+            return nodes, topics
+
+        if args.classify_graph:
+            deadline = time.monotonic() + args.timeout
+            best = classify_graph(expected, set(), set())
+            while time.monotonic() < deadline:
+                rclpy.spin_once(node, timeout_sec=0.1)
+                nodes, topics = observe()
+                current = classify_graph(expected, nodes, topics)
+                if current.state == "complete":
+                    best = current
+                    break
+                if current.state == "partial":
+                    best = current
+            print(best.state)
+            return 0
+
+        remaining = wait_for_stable_graph(
+            expected,
+            observe=observe,
+            timeout=args.timeout,
+        )
+
+        def subscribe(topic, callback):
+            message_type = (
+                JointState
+                if topic in expected.joint_topics
+                else Image
+            )
+            validator = (
+                valid_joint_message
+                if topic in expected.joint_topics
+                else valid_image_message
+            )
+
+            def accept_valid(message):
+                if validator(message):
+                    callback()
+
+            return node.create_subscription(
+                message_type,
+                topic,
+                accept_valid,
+                qos_profile_sensor_data,
+            )
+
+        wait_for_messages(
+            expected.topics,
+            subscribe=subscribe,
+            spin_once=lambda seconds: rclpy.spin_once(
+                node,
+                timeout_sec=seconds,
+            ),
+            timeout=remaining,
+        )
+        return 0
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Read-only ALOHA collection readiness gate.",
+    )
+    parser.add_argument("--robot", default="aloha_stationary")
+    parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument(
+        "--classify-graph",
+        action="store_true",
+        help="Print empty, partial, or complete without waiting.",
+    )
+    args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    return args
+
+
+def main(argv=None) -> int:
+    try:
+        return _run_ros(parse_args(argv))
+    except (FileNotFoundError, TimeoutError, ValueError) as exc:
+        print(f"[ERROR] {exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
