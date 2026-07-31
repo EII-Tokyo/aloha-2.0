@@ -1895,7 +1895,7 @@ git commit -m "docs: recommend one-command data collection"
 ```bash
 bash -n scripts/collect.sh
 python3 -m py_compile scripts/check_collect_ready.py
-git diff --check 97c9ce3..HEAD
+git diff --check 47701a5..HEAD
 ```
 
 Expected: all commands exit 0.
@@ -1947,13 +1947,15 @@ dataset during import.
 
 ```bash
 git status --short
-git diff 97c9ce3..HEAD --stat
+git diff 47701a5..HEAD --stat
 git log -5 --oneline
 ```
 
-Expected: the worktree is clean; the diff since the approved design contains
-only the two production scripts, three test files, fake Docker helper, README,
-and this plan. No robot control or recorder implementation file changed.
+Expected: the worktree is clean; the diff since the feature worktree baseline
+`47701a5` contains only the two production scripts, three test files, fake
+Docker helper, README, and this plan. No robot control or recorder
+implementation file changed. The earlier design commit `97c9ce3` predates a
+merge already present in the baseline, so it is not a valid scope boundary.
 
 ### Task 7: Perform separately authorized machine-103 acceptance
 
