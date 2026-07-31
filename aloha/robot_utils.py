@@ -11,6 +11,7 @@ from interbotix_xs_modules.xs_robot.gravity_compensation import (
 )
 from interbotix_xs_msgs.msg import JointGroupCommand, JointSingleCommand
 import numpy as np
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.node import Node
 from sensor_msgs.msg import Image, JointState
 
@@ -24,6 +25,8 @@ class ImageRecorder:
     ):
         self.is_debug = is_debug
         self.bridge = CvBridge()
+        self.camera_callback_groups = {}
+        self.camera_subscriptions = {}
 
         camera_config = config.get('cameras', {})
         # Get camera names from config dictionary
@@ -44,7 +47,17 @@ class ImageRecorder:
 
             # Subscribe to the camera topic
             topic = color_image_topic_name.format(cam_name)
-            node.create_subscription(Image, topic, callback_func, 20)
+            callback_group = MutuallyExclusiveCallbackGroup()
+            subscription = node.create_subscription(
+                Image,
+                topic,
+                callback_func,
+                20,
+                callback_group=callback_group,
+            )
+            camera_name = str(cam_name)
+            self.camera_callback_groups[camera_name] = callback_group
+            self.camera_subscriptions[camera_name] = subscription
 
             # If in debug mode, create a deque to store timestamps
             if self.is_debug:
