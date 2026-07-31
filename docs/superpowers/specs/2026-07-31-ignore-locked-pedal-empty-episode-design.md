@@ -46,4 +46,3 @@ unchanged so direct invalid callers still fail loudly.
 - After the ready prompt, the first accepted press starts recording.
 - A second press before the first action exists is ignored with a short message.
 - Valid recordings keep the existing save, retry, and safe-sleep behavior.
-
