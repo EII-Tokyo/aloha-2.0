@@ -34,20 +34,23 @@ install host packages. Run Python tests inside a device-free container without
 docker run --rm \
   --name aloha-collect-device-free-tests \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q \
+    python3 -m pytest -q -p no:cacheprovider \
       tests/test_collect_ready.py \
       tests/test_collect_launcher.py \
       tests/test_collect_docs.py
   '
 ```
 
-Each task narrows this command to the test files it has introduced. Never
-mount `/dev` or attach robot devices for RED/GREEN or regression tests.
+Each task narrows this command to the test files it has introduced. Keep the
+feature worktree mounted read-only, disable Python bytecode and the pytest
+cache, and never mount `/dev` or attach robot devices for RED/GREEN or
+regression tests.
 
 ### Task 1: Build the pure readiness policy
 
@@ -223,12 +226,13 @@ Run:
 docker run --rm \
   --name aloha-collect-ready-red \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests/test_collect_ready.py
+    python3 -m pytest -q -p no:cacheprovider tests/test_collect_ready.py
   '
 ```
 
@@ -509,12 +513,13 @@ Run:
 docker run --rm \
   --name aloha-collect-wait-red \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests/test_collect_ready.py
+    python3 -m pytest -q -p no:cacheprovider tests/test_collect_ready.py
   '
 ```
 
@@ -749,12 +754,13 @@ python3 -m py_compile scripts/check_collect_ready.py
 docker run --rm \
   --name aloha-collect-ready-green \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests/test_collect_ready.py
+    python3 -m pytest -q -p no:cacheprovider tests/test_collect_ready.py
   '
 ```
 
@@ -1239,12 +1245,13 @@ Run:
 docker run --rm \
   --name aloha-collect-launcher-red \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests/test_collect_launcher.py
+    python3 -m pytest -q -p no:cacheprovider tests/test_collect_launcher.py
   '
 ```
 
@@ -1695,12 +1702,13 @@ bash -n scripts/collect.sh
 docker run --rm \
   --name aloha-collect-launcher-green \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q \
+    python3 -m pytest -q -p no:cacheprovider \
       tests/test_collect_launcher.py \
       tests/test_collect_ready.py
   '
@@ -1786,12 +1794,13 @@ Run in a device-free container:
 docker run --rm \
   --name aloha-collect-docs-red \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests/test_collect_docs.py
+    python3 -m pytest -q -p no:cacheprovider tests/test_collect_docs.py
   '
 ```
 
@@ -1853,12 +1862,13 @@ Run:
 docker run --rm \
   --name aloha-collect-docs-green \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q \
+    python3 -m pytest -q -p no:cacheprovider \
       tests/test_collect_docs.py \
       tests/test_collect_ready.py \
       tests/test_collect_launcher.py
@@ -1896,12 +1906,13 @@ Expected: all commands exit 0.
 docker run --rm \
   --name aloha-collect-feature-final \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q \
+    python3 -m pytest -q -p no:cacheprovider \
       tests/test_collect_ready.py \
       tests/test_collect_launcher.py \
       tests/test_collect_docs.py
@@ -1916,12 +1927,13 @@ Expected: all feature tests pass with zero failures.
 docker run --rm \
   --name aloha-collect-regression-final \
   --network=none \
-  -v /home/eii/aloha-2.0:/root/interbotix_ws/src/aloha \
+  -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/eii/aloha-2.0/.worktrees/one-command-collection:/root/interbotix_ws/src/aloha:ro \
   -w /root/interbotix_ws/src/aloha \
   lyl472324464/robot:aloha-2.0 \
   bash -lc '
     source /root/interbotix_ws/install/setup.bash
-    python3 -m pytest -q tests
+    python3 -m pytest -q -p no:cacheprovider tests
   '
 ```
 
