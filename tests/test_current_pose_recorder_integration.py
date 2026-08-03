@@ -1213,6 +1213,53 @@ def test_unexpected_supervisor_base_exception_is_delayed_until_safe(monkeypatch)
     assert calls.index("child_safe") < calls.index("leave_unsafe")
 
 
+def test_finalizer_reuses_active_recovery_session_without_outer_retry(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+    runtime, worker, controller = external_finalizer_fakes(recorder, calls)
+    retry_waits = []
+    controller.wait_for_safety_retry = lambda timeout: (
+        retry_waits.append(timeout) or True
+    )
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(recorder, "robot_shutdown", lambda _node: None)
+    sessions = []
+
+    def supervise(**kwargs):
+        session = kwargs["session"]
+        sessions.append(session)
+        if len(sessions) == 1:
+            session.start_process(
+                recovery_id="attempt-1",
+                stop_timeout_seconds=0.0,
+                process_factory=lambda *_args, **_kwargs: SimpleNamespace(
+                    pid=901
+                ),
+                command=["sleep.py"],
+            )
+            raise KeyboardInterrupt("logger interrupted")
+        assert session.active is not None
+        session.mark_reaped(session.active.token)
+        return sleep_report(safe=True)
+
+    with pytest.raises(KeyboardInterrupt, match="logger interrupted"):
+        recorder.finalize_recorder_runtime(
+            runtime,
+            outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+            save_worker=worker,
+            robot_name="aloha_stationary",
+            supervise_recovery=supervise,
+            publish_state=lambda *_args, **_kwargs: None,
+            lease_factory=lambda **kwargs: FakeRecoveryLease(
+                calls, kwargs["recovery_id"]
+            ),
+        )
+
+    assert len(sessions) == 2
+    assert sessions[0] is sessions[1]
+    assert retry_waits == []
+
+
 def test_real_supervisor_releases_each_recorder_lease_before_child(monkeypatch):
     recorder = load_recorder()
     calls = []

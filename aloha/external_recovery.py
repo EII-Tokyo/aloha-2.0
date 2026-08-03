@@ -31,6 +31,69 @@ class ProcessStopResult:
     failures: tuple[tuple[str, BaseException], ...]
 
 
+@dataclass(frozen=True)
+class ActiveRecoveryAttempt:
+    token: object
+    recovery_id: str
+    process: object
+    stop_timeout_seconds: float
+
+
+class ExternalRecoverySession:
+    """Persist recovery-child ownership across supervisor invocations."""
+
+    def __init__(self) -> None:
+        self._active: ActiveRecoveryAttempt | None = None
+        self._safe_report: SafeSleepReport | None = None
+
+    @property
+    def active(self) -> ActiveRecoveryAttempt | None:
+        return self._active
+
+    @property
+    def safe_report(self) -> SafeSleepReport | None:
+        return self._safe_report
+
+    def start_process(
+        self,
+        *,
+        recovery_id: str,
+        stop_timeout_seconds: float,
+        process_factory: Callable[..., object],
+        command: list[str],
+        **process_kwargs,
+    ) -> ActiveRecoveryAttempt:
+        if self._safe_report is not None or self._active is not None:
+            raise RuntimeError(
+                "cannot start a recovery child while a session owns an attempt"
+            )
+        stop_timeout = max(0.0, float(stop_timeout_seconds))
+        token = object()
+        process = process_factory(command, **process_kwargs)
+        attempt = ActiveRecoveryAttempt(
+            token=token,
+            recovery_id=recovery_id,
+            process=process,
+            stop_timeout_seconds=stop_timeout,
+        )
+        self._active = attempt
+        return attempt
+
+    def _require_active_token(self, token: object) -> ActiveRecoveryAttempt:
+        active = self._active
+        if active is None or active.token is not token:
+            raise RuntimeError("stale recovery attempt token")
+        return active
+
+    def mark_reaped(self, token: object) -> None:
+        self._require_active_token(token)
+        self._active = None
+
+    def mark_safe(self, token: object, report: SafeSleepReport) -> None:
+        self._require_active_token(token)
+        self._safe_report = report
+
+
 class ExternalRecoveryChildStillAlive(ExternalRecoveryError):
     """A recovery child survived bounded cleanup and still owns its ID."""
 
@@ -38,12 +101,14 @@ class ExternalRecoveryChildStillAlive(ExternalRecoveryError):
         self,
         *,
         process,
+        attempt_token: object,
         recovery_id: str,
         stop_timeout_seconds: float,
         original_error: BaseException,
         stop_result: ProcessStopResult,
     ) -> None:
         self.process = process
+        self.attempt_token = attempt_token
         self.recovery_id = recovery_id
         self.stop_timeout_seconds = stop_timeout_seconds
         self.original_error = original_error
@@ -158,6 +223,7 @@ def run_external_recovery(
     *,
     robot_name: str,
     recovery_id: str,
+    session: ExternalRecoverySession,
     gravity_compensation_active: bool,
     sleep_script: Path,
     process_factory: Callable[..., object] = subprocess.Popen,
@@ -181,15 +247,20 @@ def run_external_recovery(
     ]
     if gravity_compensation_active:
         command.append("--gravity-compensation-active")
+    stop_timeout = max(0.0, float(process_stop_timeout_seconds))
     try:
-        process = process_factory(
-            command,
+        attempt = session.start_process(
+            recovery_id=recovery_id,
+            stop_timeout_seconds=stop_timeout,
+            process_factory=process_factory,
+            command=command,
             stdin=subprocess.DEVNULL,
         )
     except OSError as exc:
         raise ExternalRecoveryError(
             f"failed to start standalone recovery: {exc}"
         ) from exc
+    process = attempt.process
 
     try:
         while True:
@@ -219,7 +290,9 @@ def run_external_recovery(
                         state == "SAFE_TO_STOP"
                         and payload.get("safe_to_stop") is True
                     ):
-                        return _report_from_safe_payload(payload)
+                        report = _report_from_safe_payload(payload)
+                        session.mark_safe(attempt.token, report)
+                        return report
                     if (
                         state == "UNSAFE_HOLD"
                         and retry_requested(poll_seconds)
@@ -236,7 +309,6 @@ def run_external_recovery(
             if payload is None or payload.get("state") != "UNSAFE_HOLD":
                 retry_requested(poll_seconds)
     except BaseException as exc:
-        stop_timeout = max(0.0, float(process_stop_timeout_seconds))
         stop_result = _stop_process_bounded(
             process,
             timeout=stop_timeout,
@@ -244,11 +316,13 @@ def run_external_recovery(
         if not stop_result.reaped:
             raise ExternalRecoveryChildStillAlive(
                 process=process,
+                attempt_token=attempt.token,
                 recovery_id=recovery_id,
                 stop_timeout_seconds=stop_timeout,
                 original_error=exc,
                 stop_result=stop_result,
             ) from exc
+        session.mark_reaped(attempt.token)
         if stop_result.failures:
             details = "; ".join(
                 f"{stage}: {type(error).__name__}: {error}"
@@ -264,6 +338,47 @@ def _new_recovery_id() -> str:
     return uuid.uuid4().hex
 
 
+def _wait_for_active_reap(
+    *,
+    session: ExternalRecoverySession,
+    retry_requested: Callable[[float], bool],
+    logger: Callable[[str], None],
+    retry_poll_seconds: float,
+    retry_backoff_sleep: Callable[[float], None],
+) -> None:
+    while session.active is not None:
+        try:
+            retry = retry_requested(retry_poll_seconds)
+        except BaseException as retry_error:
+            bounded_best_effort_log(
+                logger,
+                "[external-recovery] retry callback failed while the "
+                f"same child remains alive: {retry_error}",
+            )
+            retry_backoff_sleep(retry_poll_seconds)
+            continue
+        if not retry:
+            continue
+        active = session.active
+        if active is None:
+            return
+        stop_result = _stop_process_bounded(
+            active.process,
+            timeout=active.stop_timeout_seconds,
+        )
+        if stop_result.failures:
+            details = "; ".join(
+                f"{stage}: {type(error).__name__}: {error}"
+                for stage, error in stop_result.failures
+            )
+            bounded_best_effort_log(
+                logger,
+                f"[external-recovery] same-child cleanup: {details}",
+            )
+        if stop_result.reaped:
+            session.mark_reaped(active.token)
+
+
 def supervise_external_recovery(
     *,
     robot_name: str,
@@ -272,6 +387,7 @@ def supervise_external_recovery(
     retry_requested: Callable[[float], bool],
     prepare_attempt: Callable[[str], None],
     wait_for_restart: Callable[[str, ExternalRecoveryError], None],
+    session: ExternalRecoverySession,
     recovery_id_factory: Callable[[], str] = _new_recovery_id,
     run_attempt: Callable[..., SafeSleepReport] = run_external_recovery,
     logger: Callable[[str], None] = print,
@@ -281,6 +397,17 @@ def supervise_external_recovery(
     """Start fresh standalone children until one proves it is safe to stop."""
 
     while True:
+        if session.safe_report is not None:
+            return session.safe_report
+        if session.active is not None:
+            _wait_for_active_reap(
+                session=session,
+                retry_requested=retry_requested,
+                logger=logger,
+                retry_poll_seconds=still_alive_retry_poll_seconds,
+                retry_backoff_sleep=retry_backoff_sleep,
+            )
+            continue
         recovery_id = recovery_id_factory()
         prepare_attempt(recovery_id)
         try:
@@ -290,43 +417,32 @@ def supervise_external_recovery(
                 gravity_compensation_active=gravity_compensation_active,
                 sleep_script=sleep_script,
                 retry_requested=retry_requested,
+                session=session,
             )
         except ExternalRecoveryChildStillAlive as exc:
+            active = session.active
+            if active is None or active.token is not exc.attempt_token:
+                raise RuntimeError(
+                    "external recovery lost ownership of a live child"
+                ) from exc
             bounded_best_effort_log(
                 logger,
                 f"[external-recovery] {recovery_id} child remains alive; "
                 "refusing to spawn another child",
             )
-            while True:
-                try:
-                    retry = retry_requested(still_alive_retry_poll_seconds)
-                except BaseException as retry_error:
-                    bounded_best_effort_log(
-                        logger,
-                        "[external-recovery] retry callback failed while the "
-                        f"same child remains alive: {retry_error}",
-                    )
-                    retry_backoff_sleep(still_alive_retry_poll_seconds)
-                    continue
-                if not retry:
-                    continue
-                stop_result = _stop_process_bounded(
-                    exc.process,
-                    timeout=exc.stop_timeout_seconds,
-                )
-                if stop_result.failures:
-                    details = "; ".join(
-                        f"{stage}: {type(error).__name__}: {error}"
-                        for stage, error in stop_result.failures
-                    )
-                    bounded_best_effort_log(
-                        logger,
-                        f"[external-recovery] same-child cleanup: {details}",
-                    )
-                if stop_result.reaped:
-                    break
+            _wait_for_active_reap(
+                session=session,
+                retry_requested=retry_requested,
+                logger=logger,
+                retry_poll_seconds=still_alive_retry_poll_seconds,
+                retry_backoff_sleep=retry_backoff_sleep,
+            )
             continue
         except ExternalRecoveryError as exc:
+            if session.active is not None:
+                raise RuntimeError(
+                    "external recovery failed while its child remains active"
+                ) from exc
             bounded_best_effort_log(
                 logger,
                 f"[external-recovery] {recovery_id} failed: {exc}",

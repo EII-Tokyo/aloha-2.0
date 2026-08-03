@@ -39,6 +39,7 @@ from aloha.episode_image_spool import (
     strip_and_spool_timestep,
 )
 from aloha.external_recovery import (
+    ExternalRecoverySession,
     bounded_best_effort_log,
     supervise_external_recovery,
 )
@@ -1957,6 +1958,7 @@ def finalize_recorder_runtime(
         except BaseException as exc:
             defer_error("recorder quiesce retry", exc)
 
+    recovery_session = ExternalRecoverySession()
     report = None
     while report is None:
         try:
@@ -1968,6 +1970,7 @@ def finalize_recorder_runtime(
                 prepare_attempt=prepare_attempt,
                 wait_for_restart=wait_for_restart,
                 logger=logger,
+                session=recovery_session,
             )
             if candidate is None or not candidate.safe_to_stop:
                 raise RuntimeError(
@@ -1976,7 +1979,8 @@ def finalize_recorder_runtime(
             report = candidate
         except BaseException as exc:
             defer_error("external supervisor", exc)
-            wait_for_explicit_retry(exc)
+            if recovery_session.active is None:
+                wait_for_explicit_retry(exc)
 
     try:
         _SAFE_STOP_CONTROLLER.leave_unsafe_hold()
