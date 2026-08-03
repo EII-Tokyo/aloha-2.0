@@ -828,7 +828,13 @@ class FakeRecoveryLease:
         self.calls.append(("lease_release", self.metadata.recovery_id))
 
 
-def external_finalizer_fakes(recorder, calls, *, drain_error=None):
+def external_finalizer_fakes(
+    recorder,
+    calls,
+    *,
+    drain_error=None,
+    allow_pose_deviation=False,
+):
     class Worker:
         def drain(self, *, timeout=None):
             calls.append("save_drain")
@@ -847,6 +853,7 @@ def external_finalizer_fakes(recorder, calls, *, drain_error=None):
         camera_runtime=SimpleNamespace(close=lambda: calls.append("camera_close")),
     )
     controller = SimpleNamespace(
+        allow_pose_deviation=allow_pose_deviation,
         begin_cleanup=lambda: calls.append("begin_cleanup"),
         enter_unsafe_hold=lambda: calls.append("enter_unsafe"),
         leave_unsafe_hold=lambda: calls.append("leave_unsafe"),
@@ -941,6 +948,73 @@ def test_finalizer_logs_authoritative_save_handoff_and_safe_transitions(
     assert messages[-1] == "[SAFE_TO_STOP] 四臂均已归位并验证扭矩关闭。"
     assert calls.index("save_drain") < calls.index("camera_close")
     assert calls.index("robot_shutdown") < calls.index("external_recovery")
+
+
+@pytest.mark.parametrize(
+    (
+        "outcome_name",
+        "controller_policy",
+        "expected_policy",
+        "expected_message",
+    ),
+    [
+        (
+            "EXIT_DISCARD_AND_SLEEP",
+            True,
+            True,
+            "[SAFE_TO_STOP] s 退出：四臂扭矩关闭已验证；"
+            "姿态仅作诊断并已记录。",
+        ),
+        (
+            "EXIT_DISCARD_AND_SLEEP",
+            False,
+            False,
+            "[SAFE_TO_STOP] 四臂均已归位并验证扭矩关闭。",
+        ),
+        (
+            "EXIT_SAVE_AND_SLEEP",
+            True,
+            False,
+            "[SAFE_TO_STOP] 四臂均已归位并验证扭矩关闭。",
+        ),
+    ],
+)
+def test_finalizer_relaxes_pose_only_for_s_discard(
+    monkeypatch,
+    outcome_name,
+    controller_policy,
+    expected_policy,
+    expected_message,
+):
+    recorder = load_recorder()
+    calls = []
+    messages = []
+    forwarded = []
+    runtime, worker, controller = external_finalizer_fakes(
+        recorder,
+        calls,
+        allow_pose_deviation=controller_policy,
+    )
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(recorder, "robot_shutdown", lambda _node: None)
+
+    recorder.finalize_recorder_runtime(
+        runtime,
+        outcome=getattr(recorder.SessionOutcome, outcome_name),
+        save_worker=worker,
+        robot_name="aloha_stationary",
+        supervise_recovery=lambda **kwargs: (
+            forwarded.append(kwargs) or sleep_report(safe=True)
+        ),
+        publish_state=lambda *_args, **_kwargs: None,
+        lease_factory=lambda **kwargs: FakeRecoveryLease(
+            calls, kwargs["recovery_id"]
+        ),
+        logger=messages.append,
+    )
+
+    assert forwarded[0]["allow_pose_deviation"] is expected_policy
+    assert messages[-1] == expected_message
 
 
 def test_stage_logger_base_exception_is_delayed_until_recovery_is_safe(

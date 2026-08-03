@@ -1841,6 +1841,10 @@ def finalize_recorder_runtime(
     """Quiesce the recorder and hand all recovery to standalone children."""
 
     _SAFE_STOP_CONTROLLER.begin_cleanup()
+    allow_pose_deviation = (
+        outcome is SessionOutcome.EXIT_DISCARD_AND_SLEEP
+        and _SAFE_STOP_CONTROLLER.allow_pose_deviation
+    )
     deferred_errors: list[BaseException] = []
     deferred_error_stages: set[str] = set()
     logging_enabled = True
@@ -2005,6 +2009,7 @@ def finalize_recorder_runtime(
             candidate = supervise_recovery(
                 robot_name=robot_name,
                 gravity_compensation_active=gravity_compensation_active,
+                allow_pose_deviation=allow_pose_deviation,
                 sleep_script=Path(__file__).with_name("sleep.py"),
                 retry_requested=_SAFE_STOP_CONTROLLER.wait_for_safety_retry,
                 prepare_attempt=prepare_attempt,
@@ -2028,9 +2033,15 @@ def finalize_recorder_runtime(
             "torque_off_verified="
             f"{str(result.torque_off_verified).lower()}",
         )
-    emit_stage(
-        "[SAFE_TO_STOP] 四臂均已归位并验证扭矩关闭。",
-    )
+    if allow_pose_deviation:
+        emit_stage(
+            "[SAFE_TO_STOP] s 退出：四臂扭矩关闭已验证；"
+            "姿态仅作诊断并已记录。",
+        )
+    else:
+        emit_stage(
+            "[SAFE_TO_STOP] 四臂均已归位并验证扭矩关闭。",
+        )
 
     try:
         _SAFE_STOP_CONTROLLER.leave_unsafe_hold()
