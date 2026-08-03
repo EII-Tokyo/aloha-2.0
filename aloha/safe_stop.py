@@ -150,23 +150,41 @@ class SafeStopController:
                     "已有新鲜反馈的机械臂。"
                 )
                 return
-            if self._cleanup_started:
+            self._request_no_save_locked("s", wake_main=wake_main)
+
+    def request_no_save(
+        self,
+        *,
+        source: str,
+        wake_main: bool = True,
+    ) -> None:
+        with self._lock:
+            if self._unsafe_hold:
                 self._logger(
-                    "\n[s] 已进入机器人清理阶段，忽略请求以免中断 sleep。"
+                    f"\n[{source}] 当前为 UNSAFE_HOLD；"
+                    "保持安全恢复流程，不接受新的停止请求。"
                 )
                 return
-            if self._s_interrupt_sent:
-                self._logger("\n[s] 安全停止已在进行，忽略重复请求。")
-                return
-            self._s_interrupt_sent = True
-            self._skip_sleep.clear()
-            self._stop_and_save.clear()
-            self._stop_no_save.set()
+            self._request_no_save_locked(source, wake_main=wake_main)
+
+    def _request_no_save_locked(self, source: str, *, wake_main: bool) -> None:
+        if self._cleanup_started:
             self._logger(
-                "\n[s] 请求安全停止：不保存数据，随后回到 sleep 位并退出..."
+                f"\n[{source}] 已进入机器人清理阶段，忽略重复请求。"
             )
-            if wake_main:
-                self._interrupt_main()
+            return
+        if self._s_interrupt_sent:
+            self._logger(f"\n[{source}] 安全停止已在进行，忽略重复请求。")
+            return
+        self._s_interrupt_sent = True
+        self._skip_sleep.clear()
+        self._stop_and_save.clear()
+        self._stop_no_save.set()
+        self._logger(
+            f"\n[{source}] 请求安全停止：不保存数据，随后回到 sleep 位并退出..."
+        )
+        if wake_main:
+            self._interrupt_main()
 
     def request_save(self, *, skip_sleep: bool, source: str) -> bool:
         """Request a save unless no-save shutdown or cleanup already owns the run."""

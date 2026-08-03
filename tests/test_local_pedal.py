@@ -345,6 +345,10 @@ def test_recorder_owns_local_pedal_listener_for_b_mode():
     assert "with TriggerSocketServer" in source
     assert "pedal_context" in source
     assert '"--pedal-device"' in source
+    assert "def _handle_pedal_failure(" in source
+    assert "on_failure=_handle_pedal_failure" in source
+    assert 'coordinator.request_no_save(source="foot-pedal-failure")' in source
+    assert "run_keyboard_listener(" in source
 
 
 def test_recorder_wires_pedal_debounce_option():

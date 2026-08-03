@@ -28,6 +28,29 @@ def make_coordinator():
     return events, trigger, safe_stop, coordinator, interrupts
 
 
+def test_named_no_save_uses_phase_aware_main_thread_wakeup():
+    events, trigger, _, coordinator, interrupts = make_coordinator()
+    assert coordinator.handle_b() is TriggerResult.STARTED
+
+    coordinator.request_no_save(source="foot-pedal-failure")
+
+    assert events.stop_no_save.is_set()
+    assert interrupts == ["interrupt"]
+
+
+def test_named_no_save_is_deferred_during_return_motion():
+    events, trigger, _, coordinator, interrupts = make_coordinator()
+    assert coordinator.handle_b() is TriggerResult.STARTED
+    assert trigger.mark_sample_recorded() is True
+    assert coordinator.handle_b() is TriggerResult.STOPPED
+    assert trigger.phase is RecordingPhase.RETURNING_TO_SAVE
+
+    coordinator.request_no_save(source="foot-pedal-failure")
+
+    assert events.stop_no_save.is_set()
+    assert interrupts == []
+
+
 def test_d_transition_authoritatively_rejects_m_and_r():
     events, trigger, _, coordinator, _ = make_coordinator()
     assert coordinator.handle_b() is TriggerResult.STARTED
