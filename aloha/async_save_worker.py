@@ -79,6 +79,8 @@ class SaveWorker:
         self._pending: dict[int, _PendingSave] = {}
         self._next_job_id = 1
         self._closed = False
+        self._aborted = False
+        self._abort_complete = False
         self._failure: tuple[str, str] | None = None
         self._process = context.Process(
             target=_save_process_main,
@@ -178,7 +180,7 @@ class SaveWorker:
                     self._complete_result(result)
                     continue
             except (EOFError, BrokenPipeError, OSError):
-                pass
+                time.sleep(0.05)
 
             if not self._process.is_alive():
                 self._process.join(timeout=0)
@@ -241,19 +243,23 @@ class SaveWorker:
         self._capacity.release()
 
     @staticmethod
-    def _discard_job_ownership(job: _PendingSave) -> None:
+    def _discard_job_ownership(
+        job: _PendingSave,
+    ) -> list[tuple[str, BaseException]]:
+        failures = []
         staged = job.staged
         if staged is not None:
             try:
                 staged.discard()
-            except BaseException:
-                pass
+            except BaseException as exc:
+                failures.append(("staged.discard", exc))
         artifact = job.artifact
         if artifact is not None:
             try:
                 artifact.discard()
-            except BaseException:
-                pass
+            except BaseException as exc:
+                failures.append(("artifact.discard", exc))
+        return failures
 
     def drain(self, *, timeout: float | None = None) -> None:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -267,6 +273,95 @@ class SaveWorker:
                 self._condition.wait(timeout=remaining)
         self.raise_if_failed()
 
+    def abort(self, *, timeout: float | None = None) -> None:
+        """Forcibly stop saving and discard all pending parent ownership."""
+
+        deadline = (
+            None
+            if timeout is None
+            else time.monotonic() + max(0.0, float(timeout))
+        )
+        with self._condition:
+            if self._abort_complete:
+                return
+            self._closed = True
+            self._aborted = True
+
+        failures: list[tuple[str, BaseException]] = []
+
+        def attempt(stage, operation, default=None):
+            try:
+                return operation()
+            except BaseException as exc:
+                failures.append((stage, exc))
+                return default
+
+        process_was_alive = attempt(
+            "process.is_alive",
+            self._process.is_alive,
+            True,
+        )
+        if process_was_alive:
+            attempt("process.terminate", self._process.terminate)
+
+        def remaining() -> float | None:
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.monotonic())
+
+        attempt(
+            "process.join",
+            lambda: self._process.join(timeout=remaining()),
+        )
+        attempt(
+            "monitor.join",
+            lambda: self._monitor.join(timeout=remaining()),
+        )
+
+        process_alive = attempt(
+            "process.is_alive.final",
+            self._process.is_alive,
+            True,
+        )
+        monitor_alive = attempt(
+            "monitor.is_alive",
+            self._monitor.is_alive,
+            True,
+        )
+        attempt("connection.close", self._connection.close)
+        if process_alive or monitor_alive:
+            raise TimeoutError(
+                "save worker abort timed out: "
+                f"process_alive={process_alive}, "
+                f"monitor_alive={monitor_alive}"
+            )
+
+        with self._condition:
+            pending = tuple(self._pending.items())
+            self._pending.clear()
+            self._condition.notify_all()
+        for _job_id, job in pending:
+            failures.extend(self._discard_job_ownership(job))
+            attempt("capacity.release", self._capacity.release)
+
+        with self._condition:
+            pending_remains = bool(self._pending)
+            if not pending_remains:
+                self._abort_complete = True
+        if pending_remains:
+            failures.append(
+                (
+                    "pending",
+                    RuntimeError("save worker abort left pending ownership"),
+                )
+            )
+        if failures:
+            details = "; ".join(
+                f"{stage}: {type(error).__name__}: {error}"
+                for stage, error in failures
+            )
+            raise RuntimeError(f"save worker abort errors: {details}"[:512])
+
     def shutdown(
         self,
         *,
@@ -278,6 +373,10 @@ class SaveWorker:
             if not already_closed:
                 self._closed = True
         if already_closed:
+            if self._aborted:
+                if not self._abort_complete:
+                    self.abort(timeout=timeout)
+                return
             if raise_failure:
                 self.raise_if_failed()
             return

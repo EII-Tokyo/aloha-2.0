@@ -38,7 +38,10 @@ from aloha.episode_image_spool import (
     EpisodeImageSpoolWriter,
     strip_and_spool_timestep,
 )
-from aloha.external_recovery import supervise_external_recovery
+from aloha.external_recovery import (
+    _bounded_best_effort_log,
+    supervise_external_recovery,
+)
 from aloha.episode_serialization import (
     EpisodeSavePayload,
     build_camera_map,
@@ -209,6 +212,8 @@ _HEALTH_GATE_TIMEOUT_SECONDS = 2.0
 _HEALTH_REQUIRED_CONSECUTIVE = 3
 _TELEOP_LEADER_MAX_AGE_SECONDS = 0.10
 _SAFE_STATE_OWNER_GRACE_SECONDS = 2.0
+SAVE_DRAIN_BEFORE_RECOVERY_TIMEOUT_SECONDS = 30.0
+SAVE_ABORT_TIMEOUT_SECONDS = 5.0
 
 # ★ 开始采集触发方式：
 #   - gripper: 默认。opening_ceremony 中两只 leader 夹爪同时闭合后开始采集。
@@ -1397,6 +1402,10 @@ class RecorderRuntime:
     camera_runtime: object | None = None
     dt: float = 0.02
     home_initialized: bool = False
+    camera_closed: bool = False
+    health_stopped: bool = False
+    subscriptions_cleared: bool = False
+    ros_shutdown: bool = False
     quiesced: bool = False
 
 
@@ -1749,33 +1758,53 @@ def _expected_joint_state_names(robot) -> set[str]:
 def _quiesce_recorder_runtime(runtime: RecorderRuntime) -> None:
     """Permanently stop the recorder ROS runtime without moving a robot."""
 
-    if runtime.quiesced:
-        return
-    runtime.quiesced = True
     failures = []
 
-    camera = runtime.camera_runtime
-    runtime.camera_runtime = None
-    if camera is not None:
+    if not runtime.camera_closed:
+        camera = runtime.camera_runtime
+        if camera is None:
+            runtime.camera_closed = True
+        else:
+            try:
+                camera.close()
+            except BaseException as exc:
+                failures.append(("camera.close", exc))
+            else:
+                runtime.camera_runtime = None
+                runtime.camera_closed = True
+
+    if not runtime.health_stopped:
         try:
-            camera.close()
+            runtime.health.stop()
         except BaseException as exc:
-            failures.append(("camera.close", exc))
+            failures.append(("health.stop", exc))
+        else:
+            runtime.health_stopped = True
 
-    try:
-        runtime.health.stop()
-    except BaseException as exc:
-        failures.append(("health.stop", exc))
+    if not runtime.subscriptions_cleared:
+        try:
+            runtime.health_subscriptions.clear()
+        except BaseException as exc:
+            failures.append(("subscriptions.clear", exc))
+        else:
+            runtime.subscriptions_cleared = True
 
-    try:
-        runtime.health_subscriptions.clear()
-    except BaseException as exc:
-        failures.append(("subscriptions.clear", exc))
+    if not runtime.ros_shutdown:
+        try:
+            robot_shutdown(runtime.node)
+        except BaseException as exc:
+            failures.append(("robot_shutdown", exc))
+        else:
+            runtime.ros_shutdown = True
 
-    try:
-        robot_shutdown(runtime.node)
-    except BaseException as exc:
-        failures.append(("robot_shutdown", exc))
+    runtime.quiesced = all(
+        (
+            runtime.camera_closed,
+            runtime.health_stopped,
+            runtime.subscriptions_cleared,
+            runtime.ros_shutdown,
+        )
+    )
 
     if failures:
         details = "; ".join(
@@ -1798,19 +1827,77 @@ def finalize_recorder_runtime(
     clock=time.monotonic,
     logger=print,
     log_interval_seconds: float = 10.0,
+    save_drain_timeout_seconds: float = (
+        SAVE_DRAIN_BEFORE_RECOVERY_TIMEOUT_SECONDS
+    ),
+    save_abort_timeout_seconds: float = SAVE_ABORT_TIMEOUT_SECONDS,
 ) -> SafeSleepReport:
     """Quiesce the recorder and hand all recovery to standalone children."""
 
     _SAFE_STOP_CONTROLLER.begin_cleanup()
-    deferred_errors = []
+    deferred_errors: list[BaseException] = []
+    deferred_error_stages: set[str] = set()
+    logging_enabled = True
+
+    def defer_error(stage: str, error: BaseException) -> None:
+        nonlocal logging_enabled
+        if stage in deferred_error_stages:
+            return
+        deferred_error_stages.add(stage)
+        deferred_errors.append(error)
+        if not logging_enabled:
+            return
+        try:
+            _bounded_best_effort_log(
+                logger,
+                f"[recorder-finalizer] deferred {stage}: "
+                f"{type(error).__name__}: {error}",
+            )
+        except BaseException as log_error:
+            deferred_errors.append(log_error)
+            logging_enabled = False
+
     try:
-        save_worker.drain()
+        save_worker.drain(timeout=save_drain_timeout_seconds)
     except BaseException as exc:
-        deferred_errors.append(exc)
+        defer_error("save drain", exc)
+        try:
+            save_worker.abort(timeout=save_abort_timeout_seconds)
+        except BaseException as abort_exc:
+            defer_error("save abort", abort_exc)
     try:
         _quiesce_recorder_runtime(runtime)
     except BaseException as exc:
-        deferred_errors.append(exc)
+        defer_error("recorder quiesce", exc)
+
+    def wait_for_explicit_retry(reason: object) -> None:
+        nonlocal logging_enabled
+        last_log = float("-inf")
+        while True:
+            try:
+                now = clock()
+            except BaseException as clock_error:
+                defer_error("unsafe wait clock", clock_error)
+                now = last_log
+            if logging_enabled and now - last_log >= log_interval_seconds:
+                try:
+                    _bounded_best_effort_log(
+                        logger,
+                        "[UNSAFE_HOLD] standalone recovery cannot continue: "
+                        f"{reason}. Press s to retry.",
+                    )
+                except BaseException as log_error:
+                    deferred_errors.append(log_error)
+                    logging_enabled = False
+                last_log = now
+            try:
+                if _SAFE_STOP_CONTROLLER.wait_for_safety_retry(
+                    timeout=1.0
+                ):
+                    return
+            except BaseException as wait_error:
+                defer_error("unsafe retry wait", wait_error)
+                time.sleep(1.0)
 
     def publish_for_lease(lease, state):
         publish_state(
@@ -1851,28 +1938,49 @@ def finalize_recorder_runtime(
             ):
                 now = clock()
                 if now - last_log >= log_interval_seconds:
-                    logger(
+                    _bounded_best_effort_log(
+                        logger,
                         "[UNSAFE_HOLD] standalone recovery exited; "
                         f"recovery_id={recovery_id}; error={error}. "
-                        "Press s to retry."
+                        "Press s to retry.",
                     )
                     last_log = now
         finally:
             lease.release()
 
     _SAFE_STOP_CONTROLLER.enter_unsafe_hold()
+    while not runtime.ros_shutdown:
+        wait_for_explicit_retry("old recorder ROS runtime is still active")
+        try:
+            _quiesce_recorder_runtime(runtime)
+        except BaseException as exc:
+            defer_error("recorder quiesce retry", exc)
+
+    report = None
+    while report is None:
+        try:
+            candidate = supervise_recovery(
+                robot_name=robot_name,
+                gravity_compensation_active=gravity_compensation_active,
+                sleep_script=Path(__file__).with_name("sleep.py"),
+                retry_requested=_SAFE_STOP_CONTROLLER.wait_for_safety_retry,
+                prepare_attempt=prepare_attempt,
+                wait_for_restart=wait_for_restart,
+                logger=logger,
+            )
+            if candidate is None or not candidate.safe_to_stop:
+                raise RuntimeError(
+                    "external supervisor returned without a safe report"
+                )
+            report = candidate
+        except BaseException as exc:
+            defer_error("external supervisor", exc)
+            wait_for_explicit_retry(exc)
+
     try:
-        report = supervise_recovery(
-            robot_name=robot_name,
-            gravity_compensation_active=gravity_compensation_active,
-            sleep_script=Path(__file__).with_name("sleep.py"),
-            retry_requested=_SAFE_STOP_CONTROLLER.wait_for_safety_retry,
-            prepare_attempt=prepare_attempt,
-            wait_for_restart=wait_for_restart,
-            logger=logger,
-        )
-    finally:
         _SAFE_STOP_CONTROLLER.leave_unsafe_hold()
+    except BaseException as exc:
+        defer_error("leave unsafe hold", exc)
 
     if deferred_errors:
         raise deferred_errors[0]

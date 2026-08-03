@@ -477,9 +477,9 @@ def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
     assert "robot_shutdown()" not in capture
 
     begin = finalizer.index("_SAFE_STOP_CONTROLLER.begin_cleanup()")
-    drain = finalizer.index("save_worker.drain()", begin)
+    drain = finalizer.index("save_worker.drain(", begin)
     quiesce = finalizer.index("_quiesce_recorder_runtime(runtime)", drain)
-    supervise = finalizer.index("report = supervise_recovery(", quiesce)
+    supervise = finalizer.index("candidate = supervise_recovery(", quiesce)
     assert begin < drain < quiesce < supervise
     assert "recover_robots_to_sleep" not in finalizer
     assert "_restore_post_session_gripper_idle_modes" not in finalizer
@@ -729,9 +729,15 @@ def test_robot_runtime_lifecycle_is_process_scoped():
     assert runtime_factory.count("make_real_env(") == 1
     assert runtime_factory.count("robot_startup(") == 1
     assert "_SAFE_STOP_CONTROLLER.begin_cleanup()" in runtime_finalizer
-    assert "save_worker.drain()" in runtime_finalizer
+    assert "save_worker.drain(timeout=save_drain_timeout_seconds)" in (
+        runtime_finalizer
+    )
+    assert "SAVE_DRAIN_BEFORE_RECOVERY_TIMEOUT_SECONDS" in source
+    assert "SAVE_ABORT_TIMEOUT_SECONDS" in source
     assert "_quiesce_recorder_runtime(runtime)" in runtime_finalizer
-    assert "report = supervise_recovery(" in runtime_finalizer
+    assert "candidate = supervise_recovery(" in runtime_finalizer
+    assert "not candidate.safe_to_stop" in runtime_finalizer
+    assert "report = candidate" in runtime_finalizer
     assert "recover_robots_to_sleep" not in runtime_finalizer
 
     for process_scoped_call in (

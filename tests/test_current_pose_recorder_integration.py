@@ -6,6 +6,7 @@ import threading
 import pytest
 
 from aloha.episode_attempt import AttemptDecision
+from aloha.external_recovery import ExternalRecoveryError
 from aloha.safe_motion import GuardedMotionAborted
 from aloha.safe_sleep import (
     RobotSleepResult,
@@ -815,10 +816,14 @@ class FakeRecoveryLease:
 
 def external_finalizer_fakes(recorder, calls, *, drain_error=None):
     class Worker:
-        def drain(self):
+        def drain(self, *, timeout=None):
             calls.append("save_drain")
+            calls.append(("drain_timeout", timeout))
             if drain_error is not None:
                 raise drain_error
+
+        def abort(self, *, timeout=None):
+            calls.append(("save_abort", timeout))
 
     runtime = recorder.RecorderRuntime(
         node=object(),
@@ -908,13 +913,17 @@ def test_external_finalizer_defers_save_error_until_child_is_safe(monkeypatch):
     assert "child_safe" in calls
 
 
-def test_quiesce_aggregates_camera_error_and_is_idempotent(monkeypatch):
+def test_quiesce_retries_only_failed_stages_until_fully_quiesced(monkeypatch):
     recorder = load_recorder()
     calls = []
 
+    camera_attempts = iter((RuntimeError("camera failed"), None))
+
     def close_camera():
         calls.append("camera_close")
-        raise RuntimeError("camera failed")
+        error = next(camera_attempts)
+        if error is not None:
+            raise error
 
     runtime = recorder.RecorderRuntime(
         node=object(),
@@ -939,9 +948,95 @@ def test_quiesce_aggregates_camera_error_and_is_idempotent(monkeypatch):
         "camera_close",
         "health_stop",
         ("robot_shutdown", runtime.node),
+        "camera_close",
     ]
     assert runtime.health_subscriptions == []
     assert runtime.camera_runtime is None
+    assert runtime.quiesced
+
+
+def test_drain_timeout_aborts_before_quiesce_and_external_recovery(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+    drain_error = TimeoutError("save stuck")
+    runtime, worker, controller = external_finalizer_fakes(
+        recorder, calls, drain_error=drain_error
+    )
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(
+        recorder,
+        "robot_shutdown",
+        lambda node: calls.append(("robot_shutdown", node)),
+    )
+
+    with pytest.raises(TimeoutError, match="save stuck") as raised:
+        recorder.finalize_recorder_runtime(
+            runtime,
+            outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+            save_worker=worker,
+            robot_name="aloha_stationary",
+            save_drain_timeout_seconds=0.25,
+            save_abort_timeout_seconds=0.5,
+            supervise_recovery=lambda **_kwargs: (
+                calls.append("external_recovery") or sleep_report(safe=True)
+            ),
+            publish_state=lambda *_args, **_kwargs: None,
+            lease_factory=lambda **kwargs: FakeRecoveryLease(
+                calls, kwargs["recovery_id"]
+            ),
+        )
+
+    assert raised.value is drain_error
+    assert calls.index(("drain_timeout", 0.25)) < calls.index(
+        ("save_abort", 0.5)
+    )
+    assert calls.index(("save_abort", 0.5)) < calls.index("camera_close")
+    assert calls.index("camera_close") < calls.index("external_recovery")
+
+
+def test_ros_shutdown_failure_requires_explicit_retry_before_child(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+    runtime, worker, controller = external_finalizer_fakes(recorder, calls)
+    controller.wait_for_safety_retry = lambda timeout: (
+        calls.append(("retry_wait", timeout)) or True
+    )
+    shutdown_attempts = iter((RuntimeError("shutdown failed"), None))
+
+    def shutdown(node):
+        calls.append(("robot_shutdown", node))
+        error = next(shutdown_attempts)
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(recorder, "robot_shutdown", shutdown)
+
+    with pytest.raises(
+        recorder.RecorderRuntimeShutdownError, match="robot_shutdown"
+    ):
+        recorder.finalize_recorder_runtime(
+            runtime,
+            outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+            save_worker=worker,
+            robot_name="aloha_stationary",
+            supervise_recovery=lambda **_kwargs: (
+                calls.append("external_recovery") or sleep_report(safe=True)
+            ),
+            publish_state=lambda *_args, **_kwargs: None,
+            lease_factory=lambda **kwargs: FakeRecoveryLease(
+                calls, kwargs["recovery_id"]
+            ),
+        )
+
+    shutdown_calls = [
+        index
+        for index, item in enumerate(calls)
+        if item == ("robot_shutdown", runtime.node)
+    ]
+    assert len(shutdown_calls) == 2
+    assert shutdown_calls[1] < calls.index("external_recovery")
+    assert ("retry_wait", 1.0) in calls
 
 
 def test_finalizer_defers_quiesce_error_until_external_safe(monkeypatch):
@@ -1078,6 +1173,213 @@ def test_finalizer_latches_unsafe_controller_around_supervision(monkeypatch):
     assert not stop_no_save.is_set()
     assert len([item for item in calls if item[0] == "signal_log"]) == 2
     assert controller._unsafe_hold is False
+
+
+def test_unexpected_supervisor_base_exception_is_delayed_until_safe(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+    runtime, worker, controller = external_finalizer_fakes(recorder, calls)
+    error = KeyboardInterrupt("injected supervisor interrupt")
+    attempts = iter((error, sleep_report(safe=True)))
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(recorder, "robot_shutdown", lambda _node: None)
+
+    def supervise(**_kwargs):
+        calls.append("supervise")
+        result = next(attempts)
+        if isinstance(result, BaseException):
+            raise result
+        calls.append("child_safe")
+        return result
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        recorder.finalize_recorder_runtime(
+            runtime,
+            outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+            save_worker=worker,
+            robot_name="aloha_stationary",
+            supervise_recovery=supervise,
+            publish_state=lambda *_args, **_kwargs: None,
+            lease_factory=lambda **kwargs: FakeRecoveryLease(
+                calls, kwargs["recovery_id"]
+            ),
+            logger=lambda _message: (_ for _ in ()).throw(
+                RuntimeError("logger failed")
+            ),
+        )
+
+    assert raised.value is error
+    assert calls.count("supervise") == 2
+    assert calls.index("child_safe") < calls.index("leave_unsafe")
+
+
+def test_real_supervisor_releases_each_recorder_lease_before_child(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+    runtime, worker, controller = external_finalizer_fakes(recorder, calls)
+    active = {"lease": False}
+    ids = iter(("attempt-1", "attempt-2"))
+    attempts = {"count": 0}
+
+    class SingleOwnerLease(FakeRecoveryLease):
+        def release(self):
+            assert active["lease"]
+            calls.append(("lease_release", self.metadata.recovery_id))
+            active["lease"] = False
+
+    def lease_factory(**kwargs):
+        assert not active["lease"]
+        active["lease"] = True
+        calls.append(("lease_acquire", kwargs["recovery_id"]))
+        return SingleOwnerLease(calls, kwargs["recovery_id"])
+
+    def run_attempt(**kwargs):
+        assert not active["lease"]
+        calls.append(("child", kwargs["recovery_id"]))
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise ExternalRecoveryError("early exit")
+        return sleep_report(safe=True)
+
+    def supervise(**kwargs):
+        return recorder.supervise_external_recovery(
+            **kwargs,
+            recovery_id_factory=lambda: next(ids),
+            run_attempt=run_attempt,
+        )
+
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(recorder, "robot_shutdown", lambda _node: None)
+    recorder.finalize_recorder_runtime(
+        runtime,
+        outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+        save_worker=worker,
+        robot_name="aloha_stationary",
+        supervise_recovery=supervise,
+        publish_state=lambda state, **_kwargs: calls.append(("state", state)),
+        lease_factory=lease_factory,
+    )
+
+    assert calls.index(("lease_release", "attempt-1")) < calls.index(
+        ("child", "attempt-1")
+    )
+    wait_release = calls.index(
+        ("lease_release", "attempt-1"),
+        calls.index(("child", "attempt-1")),
+    )
+    assert wait_release < calls.index(("lease_acquire", "attempt-2"))
+    assert calls[-1] == "leave_unsafe"
+
+
+@pytest.mark.parametrize("failure_stage", ["lease_acquire", "publish", "release"])
+def test_real_supervisor_callback_failure_waits_then_retries_fail_closed(
+    monkeypatch, failure_stage
+):
+    recorder = load_recorder()
+    calls = []
+    runtime, worker, controller = external_finalizer_fakes(recorder, calls)
+    ids = iter(("attempt-1", "attempt-2"))
+    error = RuntimeError(f"{failure_stage} failed")
+    failed = {"value": False}
+
+    class Lease(FakeRecoveryLease):
+        def release(self):
+            calls.append(("lease_release", self.metadata.recovery_id))
+            if failure_stage == "release" and not failed["value"]:
+                failed["value"] = True
+                raise error
+
+    def lease_factory(**kwargs):
+        calls.append(("lease_acquire", kwargs["recovery_id"]))
+        if failure_stage == "lease_acquire" and not failed["value"]:
+            failed["value"] = True
+            raise error
+        return Lease(calls, kwargs["recovery_id"])
+
+    def publish(state, **_kwargs):
+        calls.append(("state", state))
+        if failure_stage == "publish" and not failed["value"]:
+            failed["value"] = True
+            raise error
+
+    def supervise(**kwargs):
+        return recorder.supervise_external_recovery(
+            **kwargs,
+            recovery_id_factory=lambda: next(ids),
+            run_attempt=lambda **attempt: (
+                calls.append(("child", attempt["recovery_id"]))
+                or sleep_report(safe=True)
+            ),
+        )
+
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(recorder, "robot_shutdown", lambda _node: None)
+    with pytest.raises(RuntimeError) as raised:
+        recorder.finalize_recorder_runtime(
+            runtime,
+            outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+            save_worker=worker,
+            robot_name="aloha_stationary",
+            supervise_recovery=supervise,
+            publish_state=publish,
+            lease_factory=lease_factory,
+        )
+
+    assert raised.value is error
+    assert ("child", "attempt-1") not in calls
+    assert ("child", "attempt-2") in calls
+    assert calls.index(("child", "attempt-2")) < calls.index("leave_unsafe")
+
+
+def test_repeated_retry_dependency_errors_are_logged_and_stored_once(
+    monkeypatch,
+):
+    recorder = load_recorder()
+    calls = []
+    messages = []
+    runtime, worker, controller = external_finalizer_fakes(recorder, calls)
+    shutdown_attempts = iter((RuntimeError("shutdown failed"), None))
+    wait_attempts = {"count": 0}
+
+    def shutdown(_node):
+        error = next(shutdown_attempts)
+        if error is not None:
+            raise error
+
+    def broken_clock():
+        raise RuntimeError("clock failed")
+
+    def retry_wait(timeout):
+        wait_attempts["count"] += 1
+        if wait_attempts["count"] <= 3:
+            raise RuntimeError("wait failed")
+        return True
+
+    controller.wait_for_safety_retry = retry_wait
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(recorder, "robot_shutdown", shutdown)
+    monkeypatch.setattr(recorder.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(recorder.RecorderRuntimeShutdownError):
+        recorder.finalize_recorder_runtime(
+            runtime,
+            outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+            save_worker=worker,
+            robot_name="aloha_stationary",
+            supervise_recovery=lambda **_kwargs: sleep_report(safe=True),
+            publish_state=lambda *_args, **_kwargs: None,
+            lease_factory=lambda **kwargs: FakeRecoveryLease(
+                calls, kwargs["recovery_id"]
+            ),
+            clock=broken_clock,
+            logger=messages.append,
+        )
+
+    clock_logs = [message for message in messages if "clock failed" in message]
+    wait_logs = [message for message in messages if "wait failed" in message]
+    assert len(clock_logs) == 1
+    assert len(wait_logs) == 1
+    assert all("\n" not in message and len(message) <= 512 for message in messages)
 
 
 def test_finalizer_source_has_no_parent_arm_recovery_path():

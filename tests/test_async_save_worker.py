@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import signal
+import threading
 import time
 from types import SimpleNamespace
 
@@ -26,6 +27,14 @@ def _run_test_save(payload):
 
 def _run_test_save_namespace(payload):
     _run_test_save(vars(payload))
+
+
+class FileDiscardTracker:
+    def __init__(self, marker):
+        self.marker = str(marker)
+
+    def discard(self):
+        Path(self.marker).write_text("discarded", encoding="utf-8")
 
 
 def _wait_for(path, timeout=3.0):
@@ -145,3 +154,140 @@ def test_shutdown_waits_for_accepted_job_and_closes_worker(tmp_path):
     assert not worker.is_alive
     with pytest.raises(RuntimeError, match="shut down"):
         worker.submit(_job(tmp_path, "episode_6"))
+
+
+def test_abort_bounds_hanging_save_and_discards_pending_ownership(tmp_path):
+    staged = StagedEpisode.create(tmp_path, 9)
+    artifact_marker = tmp_path / "artifact.discarded"
+    payload = SimpleNamespace(
+        marker=str(tmp_path / "episode_hanging"),
+        staged=staged,
+        artifact=FileDiscardTracker(artifact_marker),
+        wait_seconds=60.0,
+    )
+    worker = SaveWorker(save_fn=_run_test_save_namespace)
+    try:
+        worker.submit(SaveJob("episode_9", payload))
+        _wait_for(tmp_path / "episode_hanging.started")
+
+        started = time.monotonic()
+        worker.abort(timeout=3.0)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 3.0
+        assert not worker.is_alive
+        assert not worker._monitor.is_alive()
+        assert not worker.is_busy
+        assert not staged.staging_path.exists()
+        assert not staged.claim.claim_path.exists()
+        assert artifact_marker.read_text(encoding="utf-8") == "discarded"
+
+        worker.abort(timeout=0.1)
+        worker.shutdown(timeout=0.1)
+    finally:
+        (tmp_path / "episode_hanging.release").touch()
+        worker.shutdown(timeout=3.0, raise_failure=False)
+
+
+def test_abort_timeout_closes_connection_and_reports_live_components():
+    class StillAlive:
+        def is_alive(self):
+            return True
+
+        def terminate(self):
+            return None
+
+        def join(self, timeout=None):
+            return None
+
+    connection = SimpleNamespace(
+        closed=False,
+        close=lambda: setattr(connection, "closed", True),
+    )
+    worker = object.__new__(SaveWorker)
+    worker._condition = threading.Condition()
+    worker._closed = False
+    worker._aborted = False
+    worker._abort_complete = False
+    worker._process = StillAlive()
+    worker._monitor = StillAlive()
+    worker._connection = connection
+    worker._pending = {1: object()}
+
+    with pytest.raises(
+        TimeoutError,
+        match="process_alive=True.*monitor_alive=True",
+    ):
+        worker.abort(timeout=0.0)
+
+    assert connection.closed
+    with pytest.raises(TimeoutError, match="process_alive=True"):
+        worker.shutdown(timeout=0.0, raise_failure=False)
+
+
+def test_abort_continues_cleanup_after_terminate_error(tmp_path):
+    calls = []
+
+    class StopsDuringJoin:
+        alive = True
+
+        def is_alive(self):
+            calls.append("process_is_alive")
+            return self.alive
+
+        def terminate(self):
+            calls.append("terminate")
+            raise OSError("terminate failed")
+
+        def join(self, timeout=None):
+            calls.append("process_join")
+            self.alive = False
+
+    class Monitor:
+        def join(self, timeout=None):
+            calls.append("monitor_join")
+
+        def is_alive(self):
+            return False
+
+    def discard_staged():
+        calls.append("staged_discard")
+        raise RuntimeError("staged discard failed")
+
+    staged = SimpleNamespace(discard=discard_staged)
+    artifact = SimpleNamespace(
+        discard=lambda: calls.append("artifact_discard")
+    )
+    connection = SimpleNamespace(close=lambda: calls.append("connection_close"))
+    worker = object.__new__(SaveWorker)
+    worker._condition = threading.Condition()
+    worker._closed = False
+    worker._aborted = False
+    worker._abort_complete = False
+    worker._process = StopsDuringJoin()
+    worker._monitor = Monitor()
+    worker._connection = connection
+    worker._pending = {
+        1: SimpleNamespace(
+            name="episode_10",
+            staged=staged,
+            artifact=artifact,
+        )
+    }
+    worker._capacity = SimpleNamespace(
+        release=lambda: calls.append("capacity_release")
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="terminate.*terminate failed.*staged.discard.*staged discard failed",
+    ):
+        worker.abort(timeout=0.1)
+
+    assert "process_join" in calls
+    assert "monitor_join" in calls
+    assert "connection_close" in calls
+    assert "staged_discard" in calls
+    assert "artifact_discard" in calls
+    assert not worker._pending
+    worker.abort(timeout=0.1)

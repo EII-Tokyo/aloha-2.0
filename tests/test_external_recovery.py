@@ -4,6 +4,8 @@ import sys
 
 import pytest
 
+import aloha.external_recovery as external_recovery
+
 from aloha.external_recovery import (
     ExternalRecoveryError,
     run_external_recovery,
@@ -21,9 +23,24 @@ class FakeProcess:
         self.pid = pid
         self.command = None
         self.returncode = None
+        self.terminate_calls = 0
+        self.wait_calls = []
+        self.kill_calls = 0
 
     def poll(self):
         return self.returncode
+
+    def terminate(self):
+        self.terminate_calls += 1
+        self.returncode = -15
+
+    def wait(self, timeout=None):
+        self.wait_calls.append(timeout)
+        return self.returncode
+
+    def kill(self):
+        self.kill_calls += 1
+        self.returncode = -9
 
 
 def safe_payload(*, recovery_id="abc", owner_pid=321):
@@ -330,6 +347,7 @@ def test_external_recovery_is_unbuffered_and_accepts_only_child_state():
     assert factory_calls[0]["stdin"] is not None
     assert report.safe_to_stop
     assert report.results["leader_left"].torque_off_verified
+    assert process.terminate_calls == 0
 
 
 def test_explicit_gravity_state_is_forwarded_only_when_active():
@@ -417,3 +435,89 @@ def test_child_exit_before_safe_state_fails_closed():
             },
             retry_requested=lambda _timeout: False,
         )
+
+
+def test_popen_oserror_is_normalized_for_supervisor_retry():
+    with pytest.raises(ExternalRecoveryError, match="start.*denied"):
+        run_external_recovery(
+            robot_name="aloha_stationary",
+            recovery_id="abc",
+            gravity_compensation_active=False,
+            sleep_script=Path("/repo/scripts/sleep.py"),
+            process_factory=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                OSError("denied")
+            ),
+            retry_requested=lambda _timeout: False,
+        )
+
+
+def test_bounded_best_effort_log_is_single_line_and_ignores_logger_exception():
+    messages = []
+    external_recovery._bounded_best_effort_log(
+        messages.append,
+        "failure\n" + "x" * 700,
+    )
+    external_recovery._bounded_best_effort_log(
+        lambda _message: (_ for _ in ()).throw(RuntimeError("logger broke")),
+        "ignored",
+    )
+
+    assert len(messages) == 1
+    assert "\n" not in messages[0]
+    assert len(messages[0]) <= 512
+
+
+def test_spawned_child_is_terminated_and_reaped_on_non_safe_exception():
+    process = FakeProcess()
+    error = RuntimeError("read state failed")
+
+    with pytest.raises(RuntimeError) as raised:
+        run_external_recovery(
+            robot_name="aloha_stationary",
+            recovery_id="abc",
+            gravity_compensation_active=False,
+            sleep_script=Path("/repo/scripts/sleep.py"),
+            process_factory=process_factory_for(process, []),
+            read_state=lambda: (_ for _ in ()).throw(error),
+            retry_requested=lambda _timeout: False,
+            process_stop_timeout_seconds=0.1,
+        )
+
+    assert raised.value is error
+    assert process.terminate_calls == 1
+    assert process.wait_calls == [0.1]
+
+
+def test_child_cleanup_escalates_to_kill_and_reports_cleanup_error():
+    class BrokenTerminateProcess(FakeProcess):
+        def terminate(self):
+            self.terminate_calls += 1
+            raise OSError("terminate failed")
+
+        def wait(self, timeout=None):
+            self.wait_calls.append(timeout)
+            if not self.kill_calls:
+                raise TimeoutError("still alive")
+            return self.returncode
+
+    process = BrokenTerminateProcess()
+
+    with pytest.raises(
+        ExternalRecoveryError,
+        match="cleanup.*terminate failed",
+    ):
+        run_external_recovery(
+            robot_name="aloha_stationary",
+            recovery_id="abc",
+            gravity_compensation_active=False,
+            sleep_script=Path("/repo/scripts/sleep.py"),
+            process_factory=process_factory_for(process, []),
+            read_state=lambda: (_ for _ in ()).throw(
+                RuntimeError("read failed")
+            ),
+            retry_requested=lambda _timeout: False,
+            process_stop_timeout_seconds=0.0,
+        )
+
+    assert process.kill_calls == 1
+    assert len(process.wait_calls) == 2
