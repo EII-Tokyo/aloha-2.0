@@ -162,11 +162,14 @@ def supervise_external_recovery(
                 retry_requested=retry_requested,
             )
         except ExternalRecoveryError as exc:
-            detail = " ".join(str(exc).split())
-            logger(
+            message = " ".join(
                 (
-                    f"[external-recovery] {recovery_id} failed: "
-                    f"{detail}"
-                )[:512]
+                    f"[external-recovery] {recovery_id} failed: {exc}"
+                ).split()
             )
+            try:
+                logger(message[:512])
+            except Exception:
+                # Logging must not bypass the fail-closed restart wait.
+                pass
             wait_for_restart(recovery_id, exc)

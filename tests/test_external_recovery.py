@@ -106,22 +106,30 @@ def test_supervisor_restarts_with_fresh_id_after_child_exit():
     prepared = []
     attempted = []
     waited = []
+    events = []
+
+    def prepare_attempt(recovery_id):
+        prepared.append(recovery_id)
+        events.append(f"prepare-{recovery_id[-1]}")
 
     def run_attempt(**kwargs):
         attempted.append(kwargs["recovery_id"])
+        events.append(f"run-{kwargs['recovery_id'][-1]}")
         if kwargs["recovery_id"] == "attempt-1":
             raise ExternalRecoveryError("child exited")
         return report
+
+    def wait_for_restart(recovery_id, exc):
+        waited.append((recovery_id, exc))
+        events.append(f"wait-{recovery_id[-1]}")
 
     result = supervise_external_recovery(
         robot_name="aloha_stationary",
         gravity_compensation_active=False,
         sleep_script=Path("/repo/scripts/sleep.py"),
         retry_requested=lambda _timeout: False,
-        prepare_attempt=prepared.append,
-        wait_for_restart=lambda recovery_id, exc: waited.append(
-            (recovery_id, exc)
-        ),
+        prepare_attempt=prepare_attempt,
+        wait_for_restart=wait_for_restart,
         recovery_id_factory=lambda: next(recovery_ids),
         run_attempt=run_attempt,
     )
@@ -132,6 +140,164 @@ def test_supervisor_restarts_with_fresh_id_after_child_exit():
     assert len(waited) == 1
     assert waited[0][0] == "attempt-1"
     assert str(waited[0][1]) == "child exited"
+    assert events == [
+        "prepare-1",
+        "run-1",
+        "wait-1",
+        "prepare-2",
+        "run-2",
+    ]
+
+
+def test_supervisor_waits_and_retries_when_logger_breaks():
+    report = safe_report()
+    recovery_ids = iter(["attempt-1", "attempt-2"])
+    attempted = []
+    waited = []
+
+    def run_attempt(**kwargs):
+        attempted.append(kwargs["recovery_id"])
+        if kwargs["recovery_id"] == "attempt-1":
+            raise ExternalRecoveryError("child exited")
+        return report
+
+    def broken_logger(_message):
+        raise RuntimeError("logger broke")
+
+    result = supervise_external_recovery(
+        robot_name="aloha_stationary",
+        gravity_compensation_active=False,
+        sleep_script=Path("/repo/scripts/sleep.py"),
+        retry_requested=lambda _timeout: False,
+        prepare_attempt=lambda _recovery_id: None,
+        wait_for_restart=lambda recovery_id, exc: waited.append(
+            (recovery_id, exc)
+        ),
+        recovery_id_factory=lambda: next(recovery_ids),
+        run_attempt=run_attempt,
+        logger=broken_logger,
+    )
+
+    assert result is report
+    assert attempted == ["attempt-1", "attempt-2"]
+    assert len(waited) == 1
+    assert waited[0][0] == "attempt-1"
+
+
+def test_supervisor_log_is_single_line_and_bounded():
+    report = safe_report()
+    recovery_ids = iter(
+        ["attempt-\n injected-" + "x" * 600, "attempt-2"]
+    )
+    messages = []
+
+    def run_attempt(**kwargs):
+        if kwargs["recovery_id"] != "attempt-2":
+            raise ExternalRecoveryError(
+                "child\n exited " + "y" * 600
+            )
+        return report
+
+    result = supervise_external_recovery(
+        robot_name="aloha_stationary",
+        gravity_compensation_active=False,
+        sleep_script=Path("/repo/scripts/sleep.py"),
+        retry_requested=lambda _timeout: False,
+        prepare_attempt=lambda _recovery_id: None,
+        wait_for_restart=lambda _recovery_id, _exc: None,
+        recovery_id_factory=lambda: next(recovery_ids),
+        run_attempt=run_attempt,
+        logger=messages.append,
+    )
+
+    assert result is report
+    assert len(messages) == 1
+    assert "\n" not in messages[0]
+    assert "attempt- injected-" in messages[0]
+    assert len(messages[0]) <= 512
+
+
+def test_supervisor_propagates_prepare_attempt_error_without_running():
+    error = RuntimeError("prepare failed")
+    attempted = []
+
+    def prepare_attempt(_recovery_id):
+        raise error
+
+    with pytest.raises(RuntimeError) as caught:
+        supervise_external_recovery(
+            robot_name="aloha_stationary",
+            gravity_compensation_active=False,
+            sleep_script=Path("/repo/scripts/sleep.py"),
+            retry_requested=lambda _timeout: False,
+            prepare_attempt=prepare_attempt,
+            wait_for_restart=lambda _recovery_id, _exc: None,
+            recovery_id_factory=lambda: "attempt-1",
+            run_attempt=lambda **kwargs: attempted.append(kwargs),
+        )
+
+    assert caught.value is error
+    assert attempted == []
+
+
+def test_supervisor_propagates_wait_error_without_next_attempt():
+    error = RuntimeError("wait failed")
+    prepared = []
+    attempted = []
+
+    def run_attempt(**kwargs):
+        attempted.append(kwargs["recovery_id"])
+        raise ExternalRecoveryError("child exited")
+
+    def wait_for_restart(_recovery_id, _exc):
+        raise error
+
+    with pytest.raises(RuntimeError) as caught:
+        supervise_external_recovery(
+            robot_name="aloha_stationary",
+            gravity_compensation_active=False,
+            sleep_script=Path("/repo/scripts/sleep.py"),
+            retry_requested=lambda _timeout: False,
+            prepare_attempt=prepared.append,
+            wait_for_restart=wait_for_restart,
+            recovery_id_factory=lambda: "attempt-1",
+            run_attempt=run_attempt,
+            logger=lambda _message: None,
+        )
+
+    assert caught.value is error
+    assert prepared == ["attempt-1"]
+    assert attempted == ["attempt-1"]
+
+
+def test_supervisor_propagates_non_recovery_error_without_retrying():
+    error = ValueError("unexpected failure")
+    prepared = []
+    attempted = []
+    waited = []
+
+    def run_attempt(**kwargs):
+        attempted.append(kwargs["recovery_id"])
+        raise error
+
+    with pytest.raises(ValueError) as caught:
+        supervise_external_recovery(
+            robot_name="aloha_stationary",
+            gravity_compensation_active=False,
+            sleep_script=Path("/repo/scripts/sleep.py"),
+            retry_requested=lambda _timeout: False,
+            prepare_attempt=prepared.append,
+            wait_for_restart=lambda recovery_id, exc: waited.append(
+                (recovery_id, exc)
+            ),
+            recovery_id_factory=lambda: "attempt-1",
+            run_attempt=run_attempt,
+        )
+
+    assert caught.value is error
+    assert prepared == ["attempt-1"]
+    assert attempted == ["attempt-1"]
+    assert waited == []
 
 
 def test_external_recovery_is_unbuffered_and_accepts_only_child_state():
