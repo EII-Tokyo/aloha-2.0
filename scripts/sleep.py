@@ -7,6 +7,10 @@ import sys
 import threading
 import time
 
+from aloha.gripper_control import (
+    configure_follower_gripper_mode,
+    restore_gripper_idle_modes,
+)
 from aloha.interbotix_service import (
     set_gravity_compensation_with_timeout,
     set_operating_modes_with_timeout,
@@ -238,6 +242,38 @@ def main(argv=None) -> int:
                 timeout_sec=SERVICE_TIMEOUT_SECONDS,
             )
 
+        def set_gripper_operating_modes(
+            robot,
+            command_type,
+            name,
+            mode,
+            **profile_kwargs,
+        ):
+            set_operating_modes_with_timeout(
+                robot,
+                command_type,
+                name,
+                mode,
+                timeout_sec=SERVICE_TIMEOUT_SECONDS,
+                **profile_kwargs,
+            )
+
+        def configure_follower_gripper(robot_name, robot):
+            configure_follower_gripper_mode(
+                robot_name,
+                robot,
+                set_operating_modes=set_gripper_operating_modes,
+            )
+
+        def torque_gripper(robot, command_type, name, enabled):
+            torque_enable_with_timeout(
+                robot,
+                command_type,
+                name,
+                enabled,
+                timeout_sec=SERVICE_TIMEOUT_SECONDS,
+            )
+
         recovery_attempt = 0
 
         def recover():
@@ -341,6 +377,12 @@ def main(argv=None) -> int:
             )
             _print_report(report, logger)
 
+        restore_gripper_idle_modes(
+            robots,
+            configure_follower_gripper=configure_follower_gripper,
+            torque_enable=torque_gripper,
+            logger=logger,
+        )
         publish_state("SAFE_TO_STOP", report=report)
         time.sleep(SAFE_STATE_OWNER_GRACE_SECONDS)
         health.stop()

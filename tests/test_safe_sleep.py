@@ -1010,13 +1010,44 @@ def test_manual_sleep_uses_isolated_recovery_and_fails_closed():
     assert "gravity_compensation_active=" in source
     assert '"safe_sleep_positions"' in source
     assert "torque_off_robot=" in source
+    assert "restore_gripper_idle_modes(" in source
+    assert "def configure_follower_gripper(" in source
+    set_mode_adapter = source[
+        source.index("def set_gripper_operating_modes("):
+        source.index("def configure_follower_gripper(")
+    ]
+    assert "set_operating_modes_with_timeout(" in set_mode_adapter
+    assert "timeout_sec=SERVICE_TIMEOUT_SECONDS" in set_mode_adapter
+    assert "**profile_kwargs" in set_mode_adapter
+    configure_adapter = source[
+        source.index("def configure_follower_gripper("):
+        source.index("def torque_gripper(")
+    ]
+    assert "configure_follower_gripper_mode(" in configure_adapter
+    assert (
+        "set_operating_modes=set_gripper_operating_modes"
+        in configure_adapter
+    )
+    torque_adapter = source[
+        source.index("def torque_gripper("):
+        source.index("recovery_attempt = 0")
+    ]
+    assert "torque_enable_with_timeout(" in torque_adapter
+    assert "timeout_sec=SERVICE_TIMEOUT_SECONDS" in torque_adapter
+    restore_idle = source.index("restore_gripper_idle_modes(")
     safe_publish = source.index('publish_state("SAFE_TO_STOP"')
+    restore_block = source[restore_idle:safe_publish]
+    assert (
+        "configure_follower_gripper=configure_follower_gripper"
+        in restore_block
+    )
+    assert "torque_enable=torque_gripper" in restore_block
     owner_grace = source.index(
         "SAFE_STATE_OWNER_GRACE_SECONDS",
         safe_publish,
     )
     shutdown = source.index("robot_shutdown(node)", owner_grace)
-    assert safe_publish < owner_grace < shutdown
+    assert restore_idle < safe_publish < owner_grace < shutdown
     assert "recover_robots_to_sleep" in source
     assert "sleep_arms" not in source
     assert "for robot_name, result in report.results.items()" in source
