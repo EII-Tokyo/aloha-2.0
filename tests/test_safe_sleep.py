@@ -401,6 +401,128 @@ def test_default_sleep_uses_independent_scope_and_verifies_target():
     assert "target displacement=0.260 rad" in result.reason
 
 
+def test_safe_sleep_prepares_then_requires_fresh_feedback_before_scope():
+    events = []
+    robot = robot_with_group(sleep=(0.2, 0.3))
+
+    class Scope:
+        def __init__(self):
+            import threading
+
+            self.fault_event = threading.Event()
+
+        def __enter__(self):
+            events.append("scope_enter")
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def raise_if_faulted(self):
+            return None
+
+    class Health(SnapshotHealth):
+        def arm_scope(self, *_args, **_kwargs):
+            return Scope()
+
+        def wait_for_fresh(self, names, **kwargs):
+            events.append(
+                (
+                    "fresh",
+                    names,
+                    kwargs["consecutive"],
+                    kwargs["max_age"],
+                    kwargs["timeout"],
+                )
+            )
+            return {name: snapshot(name) for name in names}
+
+    positions = iter(
+        [
+            [0.0, 0.0],
+            [0.1, 0.1],
+            [0.2, 0.3],
+            [0.2, 0.3],
+            [0.2, 0.3],
+            [0.45, 0.55],
+            [0.46, 0.54],
+            [0.45, 0.55],
+            [0.46, 0.54],
+        ]
+    )
+
+    def read_positions(_robot):
+        events.append("read_positions")
+        return next(positions)
+
+    report = recover_robots_to_sleep(
+        robots={"leader_left": robot},
+        health=Health({"leader_left": snapshot("leader_left")}),
+        prepare_robot=lambda *_args: events.append("prepare"),
+        torque_off_robot=lambda *_args: None,
+        read_positions=read_positions,
+        home_positions=[0.1, 0.1],
+        settle_sleep=lambda _seconds: None,
+        move_guarded=lambda **_kwargs: None,
+        plan_duration=lambda *_args, **_kwargs: 2.0,
+    )
+
+    post_prepare_gate = ("fresh", {"leader_left"}, 3, 0.3, 2.0)
+    assert report.safe_to_stop
+    assert events.index("prepare") < events.index(post_prepare_gate)
+    assert events.index(post_prepare_gate) < events.index("scope_enter")
+    assert events.index("scope_enter") < events.index("read_positions")
+
+
+def test_safe_sleep_does_not_move_when_post_prepare_feedback_fails():
+    calls = []
+
+    class Scope:
+        def __init__(self):
+            import threading
+
+            self.fault_event = threading.Event()
+
+        def __enter__(self):
+            calls.append("scope_enter")
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def raise_if_faulted(self):
+            return None
+
+    class Health(SnapshotHealth):
+        def arm_scope(self, *_args, **_kwargs):
+            return Scope()
+
+        def wait_for_fresh(self, _names, **kwargs):
+            assert kwargs["consecutive"] == 3
+            raise RuntimeError("feedback did not recover")
+
+    report = recover_robots_to_sleep(
+        robots={"leader_left": robot_with_group()},
+        health=Health({"leader_left": snapshot("leader_left")}),
+        prepare_robot=lambda *_args: calls.append("prepare"),
+        torque_off_robot=lambda *_args: pytest.fail(
+            "torque-off verification must not run"
+        ),
+        read_positions=lambda _robot: pytest.fail(
+            "positions must not be read without fresh feedback"
+        ),
+        home_positions=[0.0, 0.0],
+        move_guarded=lambda **_kwargs: pytest.fail(
+            "motion must not start without fresh feedback"
+        ),
+    )
+
+    result = report.results["leader_left"]
+    assert calls == ["prepare"]
+    assert result.status is SleepStatus.FAILED
+    assert "feedback did not recover" in result.reason
+
+
 def test_safe_sleep_default_plans_home_and_sleep_with_two_seconds():
     robot = robot_with_group(
         names=("waist",),
