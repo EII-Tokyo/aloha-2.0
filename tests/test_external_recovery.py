@@ -1,5 +1,6 @@
 from pathlib import Path
 import signal
+import subprocess
 import sys
 
 import pytest
@@ -453,11 +454,11 @@ def test_popen_oserror_is_normalized_for_supervisor_retry():
 
 def test_bounded_best_effort_log_is_single_line_and_ignores_logger_exception():
     messages = []
-    external_recovery._bounded_best_effort_log(
+    external_recovery.bounded_best_effort_log(
         messages.append,
         "failure\n" + "x" * 700,
     )
-    external_recovery._bounded_best_effort_log(
+    external_recovery.bounded_best_effort_log(
         lambda _message: (_ for _ in ()).throw(RuntimeError("logger broke")),
         "ignored",
     )
@@ -521,3 +522,98 @@ def test_child_cleanup_escalates_to_kill_and_reports_cleanup_error():
 
     assert process.kill_calls == 1
     assert len(process.wait_calls) == 2
+
+
+def test_supervisor_never_respawns_until_stubborn_child_is_reaped():
+    calls = []
+    ids = iter(("attempt-1", "attempt-2"))
+    id_calls = []
+
+    class StubbornProcess(FakeProcess):
+        def __init__(self):
+            super().__init__(pid=701)
+            self.allowed_to_exit = False
+
+        def poll(self):
+            return -9 if self.allowed_to_exit else None
+
+        def terminate(self):
+            self.terminate_calls += 1
+            if self.terminate_calls == 1:
+                raise OSError("terminate callback failed")
+
+        def wait(self, timeout=None):
+            self.wait_calls.append(timeout)
+            if not self.allowed_to_exit:
+                raise subprocess.TimeoutExpired("sleep.py", timeout)
+            return -9
+
+        def kill(self):
+            self.kill_calls += 1
+
+    stubborn = StubbornProcess()
+    safe_child = FakeProcess(pid=702)
+    factory_calls = []
+
+    def process_factory(command, **_kwargs):
+        factory_calls.append(command)
+        return stubborn if len(factory_calls) == 1 else safe_child
+
+    def recovery_id_factory():
+        recovery_id = next(ids)
+        id_calls.append(recovery_id)
+        return recovery_id
+
+    retry_count = {"value": 0}
+
+    def retry_requested(timeout):
+        calls.append(("retry", timeout))
+        retry_count["value"] += 1
+        if retry_count["value"] == 2:
+            stubborn.allowed_to_exit = True
+        return True
+
+    def run_attempt(**kwargs):
+        recovery_id = kwargs["recovery_id"]
+        return run_external_recovery(
+            **kwargs,
+            process_factory=process_factory,
+            read_state=(
+                (lambda: (_ for _ in ()).throw(RuntimeError("state failed")))
+                if recovery_id == "attempt-1"
+                else lambda: safe_payload(
+                    recovery_id="attempt-2",
+                    owner_pid=safe_child.pid,
+                )
+            ),
+            process_stop_timeout_seconds=0.0,
+        )
+
+    report = supervise_external_recovery(
+        robot_name="aloha_stationary",
+        gravity_compensation_active=False,
+        sleep_script=Path("/repo/scripts/sleep.py"),
+        retry_requested=retry_requested,
+        prepare_attempt=lambda recovery_id: calls.append(
+            ("prepare", recovery_id)
+        ),
+        wait_for_restart=lambda *_args: pytest.fail(
+            "still-live child must not enter ordinary respawn wait"
+        ),
+        recovery_id_factory=recovery_id_factory,
+        run_attempt=run_attempt,
+        logger=lambda message: calls.append(("log", message)),
+    )
+
+    assert report.safe_to_stop
+    assert len(factory_calls) == 2
+    assert id_calls == ["attempt-1", "attempt-2"]
+    assert calls.count(("prepare", "attempt-1")) == 1
+    assert calls.count(("prepare", "attempt-2")) == 1
+    assert retry_count["value"] == 2
+    assert stubborn.kill_calls >= 2
+    assert all(
+        "\n" not in item[1] and len(item[1]) <= 512
+        for item in calls
+        if item[0] == "log"
+    )

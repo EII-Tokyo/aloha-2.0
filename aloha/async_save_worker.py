@@ -81,6 +81,10 @@ class SaveWorker:
         self._closed = False
         self._aborted = False
         self._abort_complete = False
+        self._abort_error: BaseException | None = None
+        self._ownership_cleanup_failures: list[
+            tuple[str, str, BaseException]
+        ] = []
         self._failure: tuple[str, str] | None = None
         self._process = context.Process(
             target=_save_process_main,
@@ -229,18 +233,51 @@ class SaveWorker:
         job: _PendingSave,
         exit_code: int | None,
     ) -> None:
-        self._discard_job_ownership(job)
+        cleanup_failures = self._discard_job_ownership(job)
         with self._condition:
             removed = self._pending.pop(job_id, None)
             if removed is None:
                 return
+            detail = f"save process exited with exit code {exit_code}"
+            if cleanup_failures:
+                cleanup_detail = "; ".join(
+                    f"{stage}: {type(error).__name__}: {error}"
+                    for stage, error in cleanup_failures
+                )
+                detail = f"{detail}; ownership cleanup: {cleanup_detail}"
+                self._ownership_cleanup_failures.extend(
+                    (job.name, stage, error)
+                    for stage, error in cleanup_failures
+                )
             if self._failure is None:
                 self._failure = (
                     job.name,
-                    f"save process exited with exit code {exit_code}",
+                    detail,
+                )
+            elif cleanup_failures:
+                failed_job, existing_detail = self._failure
+                self._failure = (
+                    failed_job,
+                    f"{existing_detail}; {job.name}: {detail}",
                 )
             self._condition.notify_all()
-        self._capacity.release()
+        try:
+            self._capacity.release()
+        except BaseException as exc:
+            with self._condition:
+                self._ownership_cleanup_failures.append(
+                    (job.name, "capacity.release", exc)
+                )
+                failed_job, existing_detail = self._failure or (
+                    job.name,
+                    detail,
+                )
+                self._failure = (
+                    failed_job,
+                    f"{existing_detail}; capacity.release: "
+                    f"{type(exc).__name__}: {exc}",
+                )
+                self._condition.notify_all()
 
     @staticmethod
     def _discard_job_ownership(
@@ -283,6 +320,9 @@ class SaveWorker:
         )
         with self._condition:
             if self._abort_complete:
+                abort_error = getattr(self, "_abort_error", None)
+                if abort_error is not None:
+                    raise abort_error
                 return
             self._closed = True
             self._aborted = True
@@ -330,23 +370,34 @@ class SaveWorker:
         )
         attempt("connection.close", self._connection.close)
         if process_alive or monitor_alive:
-            raise TimeoutError(
-                "save worker abort timed out: "
-                f"process_alive={process_alive}, "
-                f"monitor_alive={monitor_alive}"
+            failures.append(
+                (
+                    "live_timeout",
+                    TimeoutError(
+                        f"process_alive={process_alive}, "
+                        f"monitor_alive={monitor_alive}"
+                    ),
+                )
             )
+        else:
+            with self._condition:
+                pending = tuple(self._pending.items())
+                self._pending.clear()
+                self._condition.notify_all()
+            for _job_id, job in pending:
+                failures.extend(self._discard_job_ownership(job))
+                attempt("capacity.release", self._capacity.release)
 
-        with self._condition:
-            pending = tuple(self._pending.items())
-            self._pending.clear()
-            self._condition.notify_all()
-        for _job_id, job in pending:
-            failures.extend(self._discard_job_ownership(job))
-            attempt("capacity.release", self._capacity.release)
+            with self._condition:
+                failures.extend(
+                    (f"{job_name}.{stage}", error)
+                    for job_name, stage, error
+                    in getattr(self, "_ownership_cleanup_failures", ())
+                )
 
         with self._condition:
             pending_remains = bool(self._pending)
-            if not pending_remains:
+            if not pending_remains and not process_alive and not monitor_alive:
                 self._abort_complete = True
         if pending_remains:
             failures.append(
@@ -360,7 +411,17 @@ class SaveWorker:
                 f"{stage}: {type(error).__name__}: {error}"
                 for stage, error in failures
             )
-            raise RuntimeError(f"save worker abort errors: {details}"[:512])
+            error_type = (
+                TimeoutError
+                if (process_alive or monitor_alive)
+                else RuntimeError
+            )
+            abort_error = error_type(
+                f"save worker abort errors: {details}"[:512]
+            )
+            if self._abort_complete:
+                self._abort_error = abort_error
+            raise abort_error
 
     def shutdown(
         self,
@@ -376,6 +437,9 @@ class SaveWorker:
             if self._aborted:
                 if not self._abort_complete:
                     self.abort(timeout=timeout)
+                abort_error = getattr(self, "_abort_error", None)
+                if raise_failure and abort_error is not None:
+                    raise abort_error
                 return
             if raise_failure:
                 self.raise_if_failed()

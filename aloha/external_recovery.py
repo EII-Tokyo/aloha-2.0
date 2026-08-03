@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 from typing import Callable
 
 from aloha.safe_sleep import (
@@ -23,7 +25,36 @@ class ExternalRecoveryError(RuntimeError):
     """Raised when a fresh recovery process cannot prove a safe result."""
 
 
-def _bounded_best_effort_log(
+@dataclass(frozen=True)
+class ProcessStopResult:
+    reaped: bool
+    failures: tuple[tuple[str, BaseException], ...]
+
+
+class ExternalRecoveryChildStillAlive(ExternalRecoveryError):
+    """A recovery child survived bounded cleanup and still owns its ID."""
+
+    def __init__(
+        self,
+        *,
+        process,
+        recovery_id: str,
+        stop_timeout_seconds: float,
+        original_error: BaseException,
+        stop_result: ProcessStopResult,
+    ) -> None:
+        self.process = process
+        self.recovery_id = recovery_id
+        self.stop_timeout_seconds = stop_timeout_seconds
+        self.original_error = original_error
+        self.stop_result = stop_result
+        super().__init__(
+            "standalone recovery child is still alive after bounded cleanup: "
+            f"recovery_id={recovery_id}, pid={getattr(process, 'pid', None)}"
+        )
+
+
+def bounded_best_effort_log(
     logger: Callable[[str], None],
     message: object,
     *,
@@ -38,7 +69,7 @@ def _bounded_best_effort_log(
         pass
 
 
-def _stop_process_bounded(process, *, timeout: float) -> list[tuple[str, BaseException]]:
+def _stop_process_bounded(process, *, timeout: float) -> ProcessStopResult:
     """Best-effort terminate, escalate, and reap a spawned recovery child."""
 
     failures: list[tuple[str, BaseException]] = []
@@ -52,27 +83,42 @@ def _stop_process_bounded(process, *, timeout: float) -> list[tuple[str, BaseExc
 
     returncode = attempt("poll", process.poll)
     if returncode is not None:
-        return failures
+        return ProcessStopResult(True, tuple(failures))
 
     attempt("terminate", process.terminate)
+    reaped = False
     try:
-        process.wait(timeout=timeout)
-    except (subprocess.TimeoutExpired, TimeoutError):
+        wait_result = process.wait(timeout=timeout)
+    except (subprocess.TimeoutExpired, TimeoutError) as exc:
+        failures.append(("wait_timeout", exc))
         attempt("kill", process.kill)
-        attempt("wait_after_kill", lambda: process.wait(timeout=timeout))
+        wait_result = attempt(
+            "wait_after_kill",
+            lambda: process.wait(timeout=timeout),
+        )
+        reaped = wait_result is not None
     except BaseException as exc:
         failures.append(("wait", exc))
         attempt("kill", process.kill)
-        attempt("wait_after_kill", lambda: process.wait(timeout=timeout))
+        wait_result = attempt(
+            "wait_after_kill",
+            lambda: process.wait(timeout=timeout),
+        )
+        reaped = wait_result is not None
     else:
-        final_returncode = attempt("poll_after_wait", process.poll)
-        if final_returncode is None:
+        reaped = wait_result is not None
+        if not reaped:
             attempt("kill", process.kill)
-            attempt(
+            wait_result = attempt(
                 "wait_after_kill",
                 lambda: process.wait(timeout=timeout),
             )
-    return failures
+            reaped = wait_result is not None
+
+    final_returncode = attempt("poll_after_cleanup", process.poll)
+    if final_returncode is not None:
+        reaped = True
+    return ProcessStopResult(reaped, tuple(failures))
 
 
 def _report_from_safe_payload(payload: dict) -> SafeSleepReport:
@@ -190,14 +236,23 @@ def run_external_recovery(
             if payload is None or payload.get("state") != "UNSAFE_HOLD":
                 retry_requested(poll_seconds)
     except BaseException as exc:
-        cleanup_failures = _stop_process_bounded(
+        stop_timeout = max(0.0, float(process_stop_timeout_seconds))
+        stop_result = _stop_process_bounded(
             process,
-            timeout=max(0.0, float(process_stop_timeout_seconds)),
+            timeout=stop_timeout,
         )
-        if cleanup_failures:
+        if not stop_result.reaped:
+            raise ExternalRecoveryChildStillAlive(
+                process=process,
+                recovery_id=recovery_id,
+                stop_timeout_seconds=stop_timeout,
+                original_error=exc,
+                stop_result=stop_result,
+            ) from exc
+        if stop_result.failures:
             details = "; ".join(
                 f"{stage}: {type(error).__name__}: {error}"
-                for stage, error in cleanup_failures
+                for stage, error in stop_result.failures
             )
             raise ExternalRecoveryError(
                 f"standalone child cleanup failed: {details}"[:512]
@@ -220,6 +275,8 @@ def supervise_external_recovery(
     recovery_id_factory: Callable[[], str] = _new_recovery_id,
     run_attempt: Callable[..., SafeSleepReport] = run_external_recovery,
     logger: Callable[[str], None] = print,
+    still_alive_retry_poll_seconds: float = 1.0,
+    retry_backoff_sleep: Callable[[float], None] = time.sleep,
 ) -> SafeSleepReport:
     """Start fresh standalone children until one proves it is safe to stop."""
 
@@ -234,8 +291,43 @@ def supervise_external_recovery(
                 sleep_script=sleep_script,
                 retry_requested=retry_requested,
             )
+        except ExternalRecoveryChildStillAlive as exc:
+            bounded_best_effort_log(
+                logger,
+                f"[external-recovery] {recovery_id} child remains alive; "
+                "refusing to spawn another child",
+            )
+            while True:
+                try:
+                    retry = retry_requested(still_alive_retry_poll_seconds)
+                except BaseException as retry_error:
+                    bounded_best_effort_log(
+                        logger,
+                        "[external-recovery] retry callback failed while the "
+                        f"same child remains alive: {retry_error}",
+                    )
+                    retry_backoff_sleep(still_alive_retry_poll_seconds)
+                    continue
+                if not retry:
+                    continue
+                stop_result = _stop_process_bounded(
+                    exc.process,
+                    timeout=exc.stop_timeout_seconds,
+                )
+                if stop_result.failures:
+                    details = "; ".join(
+                        f"{stage}: {type(error).__name__}: {error}"
+                        for stage, error in stop_result.failures
+                    )
+                    bounded_best_effort_log(
+                        logger,
+                        f"[external-recovery] same-child cleanup: {details}",
+                    )
+                if stop_result.reaped:
+                    break
+            continue
         except ExternalRecoveryError as exc:
-            _bounded_best_effort_log(
+            bounded_best_effort_log(
                 logger,
                 f"[external-recovery] {recovery_id} failed: {exc}",
             )

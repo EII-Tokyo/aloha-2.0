@@ -39,7 +39,7 @@ from aloha.episode_image_spool import (
     strip_and_spool_timestep,
 )
 from aloha.external_recovery import (
-    _bounded_best_effort_log,
+    bounded_best_effort_log,
     supervise_external_recovery,
 )
 from aloha.episode_serialization import (
@@ -1848,7 +1848,7 @@ def finalize_recorder_runtime(
         if not logging_enabled:
             return
         try:
-            _bounded_best_effort_log(
+            bounded_best_effort_log(
                 logger,
                 f"[recorder-finalizer] deferred {stage}: "
                 f"{type(error).__name__}: {error}",
@@ -1881,7 +1881,7 @@ def finalize_recorder_runtime(
                 now = last_log
             if logging_enabled and now - last_log >= log_interval_seconds:
                 try:
-                    _bounded_best_effort_log(
+                    bounded_best_effort_log(
                         logger,
                         "[UNSAFE_HOLD] standalone recovery cannot continue: "
                         f"{reason}. Press s to retry.",
@@ -1938,7 +1938,7 @@ def finalize_recorder_runtime(
             ):
                 now = clock()
                 if now - last_log >= log_interval_seconds:
-                    _bounded_best_effort_log(
+                    bounded_best_effort_log(
                         logger,
                         "[UNSAFE_HOLD] standalone recovery exited; "
                         f"recovery_id={recovery_id}; error={error}. "
@@ -1949,6 +1949,7 @@ def finalize_recorder_runtime(
             lease.release()
 
     _SAFE_STOP_CONTROLLER.enter_unsafe_hold()
+    # Motion ownership cannot transfer while the recorder ROS node may live.
     while not runtime.ros_shutdown:
         wait_for_explicit_retry("old recorder ROS runtime is still active")
         try:

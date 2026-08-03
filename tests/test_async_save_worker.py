@@ -37,6 +37,16 @@ class FileDiscardTracker:
         Path(self.marker).write_text("discarded", encoding="utf-8")
 
 
+class RaisingDiscardTracker:
+    def __init__(self, marker, message):
+        self.marker = str(marker)
+        self.message = message
+
+    def discard(self):
+        Path(self.marker).write_text("attempted", encoding="utf-8")
+        raise RuntimeError(self.message)
+
+
 def _wait_for(path, timeout=3.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -290,4 +300,67 @@ def test_abort_continues_cleanup_after_terminate_error(tmp_path):
     assert "staged_discard" in calls
     assert "artifact_discard" in calls
     assert not worker._pending
-    worker.abort(timeout=0.1)
+    with pytest.raises(RuntimeError, match="terminate.*staged.discard"):
+        worker.abort(timeout=0.1)
+
+
+def test_abort_aggregates_terminate_error_with_live_timeout():
+    class Unstoppable:
+        def is_alive(self):
+            return True
+
+        def terminate(self):
+            raise OSError("terminate denied")
+
+        def join(self, timeout=None):
+            return None
+
+    connection = SimpleNamespace(close=lambda: None)
+    worker = object.__new__(SaveWorker)
+    worker._condition = threading.Condition()
+    worker._closed = False
+    worker._aborted = False
+    worker._abort_complete = False
+    worker._process = Unstoppable()
+    worker._monitor = Unstoppable()
+    worker._connection = connection
+    worker._pending = {1: object()}
+
+    with pytest.raises(
+        TimeoutError,
+        match="terminate denied.*process_alive=True.*monitor_alive=True",
+    ):
+        worker.abort(timeout=0.0)
+
+
+def test_real_abort_surfaces_parent_ownership_discard_failures(tmp_path):
+    staged_marker = tmp_path / "staged.discard"
+    artifact_marker = tmp_path / "artifact.discard"
+    payload = SimpleNamespace(
+        marker=str(tmp_path / "episode_discard_failure"),
+        staged=RaisingDiscardTracker(staged_marker, "staged refused"),
+        artifact=RaisingDiscardTracker(artifact_marker, "artifact refused"),
+        wait_seconds=60.0,
+    )
+    worker = SaveWorker(save_fn=_run_test_save_namespace)
+    worker.submit(SaveJob("episode_discard_failure", payload))
+    _wait_for(tmp_path / "episode_discard_failure.started")
+
+    with pytest.raises(
+        RuntimeError,
+        match="staged.discard.*staged refused.*artifact.discard.*artifact refused",
+    ):
+        worker.abort(timeout=3.0)
+
+    assert staged_marker.read_text(encoding="utf-8") == "attempted"
+    assert artifact_marker.read_text(encoding="utf-8") == "attempted"
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            "episode_discard_failure.*exit code.*"
+            "staged.discard.*artifact.discard"
+        ),
+    ):
+        worker.drain(timeout=0.1)
+    with pytest.raises(RuntimeError, match="staged.discard.*artifact.discard"):
+        worker.shutdown(timeout=0.1)
