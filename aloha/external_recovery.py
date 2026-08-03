@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from pathlib import Path
 import signal
 import subprocess
@@ -129,3 +130,43 @@ def run_external_recovery(
             )
         if payload is None or payload.get("state") != "UNSAFE_HOLD":
             retry_requested(poll_seconds)
+
+
+def _new_recovery_id() -> str:
+    return uuid.uuid4().hex
+
+
+def supervise_external_recovery(
+    *,
+    robot_name: str,
+    gravity_compensation_active: bool,
+    sleep_script: Path,
+    retry_requested: Callable[[float], bool],
+    prepare_attempt: Callable[[str], None],
+    wait_for_restart: Callable[[str, ExternalRecoveryError], None],
+    recovery_id_factory: Callable[[], str] = _new_recovery_id,
+    run_attempt: Callable[..., SafeSleepReport] = run_external_recovery,
+    logger: Callable[[str], None] = print,
+) -> SafeSleepReport:
+    """Start fresh standalone children until one proves it is safe to stop."""
+
+    while True:
+        recovery_id = recovery_id_factory()
+        prepare_attempt(recovery_id)
+        try:
+            return run_attempt(
+                robot_name=robot_name,
+                recovery_id=recovery_id,
+                gravity_compensation_active=gravity_compensation_active,
+                sleep_script=sleep_script,
+                retry_requested=retry_requested,
+            )
+        except ExternalRecoveryError as exc:
+            detail = " ".join(str(exc).split())
+            logger(
+                (
+                    f"[external-recovery] {recovery_id} failed: "
+                    f"{detail}"
+                )[:512]
+            )
+            wait_for_restart(recovery_id, exc)
