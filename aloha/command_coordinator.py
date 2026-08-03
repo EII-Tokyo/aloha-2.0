@@ -47,3 +47,11 @@ class RecorderCommandCoordinator:
         with self._lock:
             defer_wakeup = should_defer_s_wakeup(self._trigger.phase)
             self._safe_stop.request_from_s(wake_main=not defer_wakeup)
+
+    def request_no_save(self, *, source: str) -> None:
+        with self._lock:
+            defer_wakeup = should_defer_s_wakeup(self._trigger.phase)
+            self._safe_stop.request_no_save(
+                source=source,
+                wake_main=not defer_wakeup,
+            )

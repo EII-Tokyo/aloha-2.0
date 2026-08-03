@@ -700,6 +700,16 @@ def _signal_handler(sig, frame):
         _SAFE_STOP_CONTROLLER.handle_sigint()
 
 
+def _handle_pedal_failure(error: BaseException) -> None:
+    coordinator = _COMMAND_COORDINATOR
+    if coordinator is None:
+        _SAFE_STOP_CONTROLLER.request_no_save(
+            source="foot-pedal-failure",
+        )
+        return
+    coordinator.request_no_save(source="foot-pedal-failure")
+
+
 def _handle_b_trigger(source: str) -> TriggerResult:
     """Route every local or remote b command through one atomic controller."""
     coordinator = _COMMAND_COORDINATOR
@@ -2880,6 +2890,7 @@ def main(args: Dict[str, any]) -> None:
             args.get("pedal_device", DEFAULT_PEDAL_PATH),
             lambda: _handle_b_trigger("foot-pedal"),
             debounce_seconds=pedal_debounce_seconds,
+            on_failure=_handle_pedal_failure,
         )
         if _START_RECORDING_TRIGGER == "b"
         else nullcontext()

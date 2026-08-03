@@ -5,7 +5,12 @@ import time
 
 import pytest
 
-from aloha.local_pedal import FootPedalEventDecoder, FootPedalListener
+import aloha.local_pedal as local_pedal
+from aloha.local_pedal import (
+    FootPedalEventDecoder,
+    FootPedalListener,
+    FootPedalUnavailable,
+)
 from aloha.record_trigger import (
     RecordingEvents,
     RecordingTriggerController,
@@ -45,6 +50,18 @@ def wait_until(predicate, timeout=1.0):
             return
         time.sleep(0.01)
     raise AssertionError("condition was not met before timeout")
+
+
+def make_pipe_listener(read_fd, on_press, **overrides):
+    options = {
+        "open_device": lambda _path, _flags: read_fd,
+        "close_device": lambda _fd: None,
+        "grab_device": lambda _fd: None,
+        "release_device": lambda _fd: None,
+        "poll_interval": 0.01,
+    }
+    options.update(overrides)
+    return FootPedalListener("/stable/pedal", on_press, **options)
 
 
 def test_decoder_accepts_only_key_b_press():
@@ -122,13 +139,9 @@ def test_decoder_rejects_negative_debounce():
 def test_listener_delivers_one_callback_for_one_press():
     read_fd, write_fd = os.pipe()
     received = []
-    listener = FootPedalListener(
-        "/unused",
+    listener = make_pipe_listener(
+        read_fd,
         lambda: received.append("b"),
-        open_device=lambda path, flags: read_fd,
-        close_device=lambda fd: None,
-        retry_interval=0.01,
-        poll_interval=0.01,
     )
     try:
         with listener:
@@ -143,13 +156,9 @@ def test_listener_drops_a_second_macro_inside_debounce_window():
     read_fd, write_fd = os.pipe()
     received = []
     logs = []
-    listener = FootPedalListener(
-        "/unused",
+    listener = make_pipe_listener(
+        read_fd,
         lambda: received.append("b"),
-        open_device=lambda path, flags: read_fd,
-        close_device=lambda fd: None,
-        retry_interval=0.01,
-        poll_interval=0.01,
         debounce_seconds=1.0,
         logger=logs.append,
     )
@@ -172,69 +181,142 @@ def test_listener_drops_a_second_macro_inside_debounce_window():
         os.close(write_fd)
 
 
-def test_listener_retries_missing_stable_path_without_replaying():
-    read_fd, write_fd = os.pipe()
-    received = []
-    attempts = []
-
-    def open_device(path, flags):
-        attempts.append(path)
-        if len(attempts) == 1:
-            raise FileNotFoundError(path)
-        return read_fd
-
-    listener = FootPedalListener(
-        "/stable/pedal",
-        lambda: received.append("b"),
-        open_device=open_device,
-        close_device=lambda fd: None,
-        retry_interval=0.01,
-        poll_interval=0.01,
-    )
-    try:
-        listener.start()
-        wait_until(lambda: len(attempts) >= 2)
-        assert received == []
-        os.write(write_fd, event_bytes())
-        wait_until(lambda: received == ["b"])
-    finally:
-        listener.close()
-        os.close(read_fd)
-        os.close(write_fd)
-
-
-def test_listener_closes_and_reopens_after_end_of_device():
-    attempts = []
-    closes = []
+def test_listener_opens_and_grabs_synchronously_before_start_returns():
+    calls = []
     listener = FootPedalListener(
         "/stable/pedal",
         lambda: None,
-        open_device=lambda path, flags: attempts.append(path) or len(attempts),
-        read_device=lambda fd, size: b"",
-        close_device=closes.append,
-        wait_readable=lambda read, write, errors, timeout: (read, [], []),
-        retry_interval=0.01,
+        open_device=lambda path, flags: calls.append(("open", path, flags)) or 17,
+        grab_device=lambda fd: calls.append(("grab", fd)),
+        release_device=lambda fd: calls.append(("release", fd)),
+        close_device=lambda fd: calls.append(("close", fd)),
+        wait_readable=lambda *_args: ([], [], []),
         poll_interval=0.01,
     )
 
     listener.start()
     try:
-        wait_until(lambda: len(attempts) >= 2)
+        assert calls[0][0] == "open"
+        assert calls[1] == ("grab", 17)
     finally:
         listener.close()
 
-    assert closes
-    assert attempts == ["/stable/pedal"] * len(attempts)
+    assert calls[-2:] == [("release", 17), ("close", 17)]
+
+
+def test_listener_open_failure_is_fail_closed_before_thread_start():
+    listener = FootPedalListener(
+        "/missing/pedal",
+        lambda: None,
+        open_device=lambda _path, _flags: (_ for _ in ()).throw(
+            FileNotFoundError("missing")
+        ),
+        grab_device=lambda _fd: pytest.fail("grab must not run"),
+    )
+
+    with pytest.raises(FootPedalUnavailable, match="/missing/pedal"):
+        listener.start()
+
+    assert listener._thread is None
+
+
+def test_listener_grab_failure_closes_descriptor_and_fails_closed():
+    closes = []
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda _path, _flags: 19,
+        grab_device=lambda _fd: (_ for _ in ()).throw(
+            PermissionError("busy")
+        ),
+        close_device=closes.append,
+    )
+
+    with pytest.raises(FootPedalUnavailable, match="exclusive"):
+        listener.start()
+
+    assert closes == [19]
+    assert listener._thread is None
+
+
+def test_listener_close_releases_once_and_is_idempotent():
+    calls = []
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda _path, _flags: 23,
+        grab_device=lambda _fd: None,
+        release_device=lambda fd: calls.append(("release", fd)),
+        close_device=lambda fd: calls.append(("close", fd)),
+        wait_readable=lambda *_args: ([], [], []),
+        poll_interval=0.01,
+    )
+
+    listener.start()
+    listener.close()
+    listener.close()
+
+    assert calls == [("release", 23), ("close", 23)]
+
+
+def test_listener_close_still_closes_when_explicit_release_fails():
+    closes = []
+    logs = []
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda _path, _flags: 29,
+        grab_device=lambda _fd: None,
+        release_device=lambda _fd: (_ for _ in ()).throw(
+            OSError("release failed")
+        ),
+        close_device=closes.append,
+        wait_readable=lambda *_args: ([], [], []),
+        poll_interval=0.01,
+        logger=logs.append,
+    )
+
+    listener.start()
+    listener.close()
+
+    assert closes == [29]
+    assert any("release failed" in message for message in logs)
+
+
+def test_listener_thread_start_failure_releases_and_closes(monkeypatch):
+    calls = []
+
+    class FailingThread:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread unavailable")
+
+    monkeypatch.setattr(local_pedal.threading, "Thread", FailingThread)
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda _path, _flags: 43,
+        grab_device=lambda fd: calls.append(("grab", fd)),
+        release_device=lambda fd: calls.append(("release", fd)),
+        close_device=lambda fd: calls.append(("close", fd)),
+        logger=lambda _message: None,
+    )
+
+    with pytest.raises(RuntimeError, match="thread unavailable"):
+        listener.start()
+
+    assert calls == [("grab", 43), ("release", 43), ("close", 43)]
+    assert listener._descriptor is None
+    assert listener._thread is None
 
 
 def test_listener_close_is_bounded_while_device_is_idle():
     read_fd, write_fd = os.pipe()
-    listener = FootPedalListener(
-        "/unused",
+    listener = make_pipe_listener(
+        read_fd,
         lambda: None,
-        open_device=lambda path, flags: read_fd,
-        close_device=lambda fd: None,
-        poll_interval=0.01,
     )
     try:
         listener.start()
@@ -254,13 +336,9 @@ def test_two_pedal_presses_share_recording_trigger_controller():
     )
     assert controller.complete_preparation() is True
     results = []
-    listener = FootPedalListener(
-        "/unused",
+    listener = make_pipe_listener(
+        read_fd,
         lambda: results.append(controller.handle_b()),
-        open_device=lambda path, flags: read_fd,
-        close_device=lambda fd: None,
-        retry_interval=0.01,
-        poll_interval=0.01,
     )
     try:
         listener.start()
@@ -287,6 +365,10 @@ def test_two_pedal_presses_share_recording_trigger_controller():
 
 def test_recorder_owns_local_pedal_listener_for_b_mode():
     source = RECORDER.read_text(encoding="utf-8")
+    failure_handler = source.split(
+        "def _handle_pedal_failure(",
+        1,
+    )[1].split("def _handle_b_trigger(", 1)[0]
 
     assert "from contextlib import nullcontext" in source
     assert "DEFAULT_PEDAL_PATH" in source
@@ -297,6 +379,11 @@ def test_recorder_owns_local_pedal_listener_for_b_mode():
     assert "with TriggerSocketServer" in source
     assert "pedal_context" in source
     assert '"--pedal-device"' in source
+    assert "def _handle_pedal_failure(" in source
+    assert "on_failure=_handle_pedal_failure" in source
+    assert 'coordinator.request_no_save(source="foot-pedal-failure")' in source
+    assert "run_keyboard_listener(" in source
+    assert "print(" not in failure_handler
 
 
 def test_recorder_wires_pedal_debounce_option():
@@ -305,3 +392,84 @@ def test_recorder_wires_pedal_debounce_option():
     assert '"--pedal-debounce-seconds"' in source
     assert 'args.get("pedal_debounce_seconds", 1.0)' in source
     assert "debounce_seconds=pedal_debounce_seconds" in source
+
+
+def test_listener_runtime_eof_reports_failure_once_without_reopening():
+    failures = []
+    opens = []
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda path, _flags: opens.append(path) or 31,
+        grab_device=lambda _fd: None,
+        release_device=lambda _fd: None,
+        close_device=lambda _fd: None,
+        read_device=lambda _fd, _size: b"",
+        wait_readable=lambda read, _write, _errors, _timeout: (read, [], []),
+        on_failure=failures.append,
+        poll_interval=0.01,
+    )
+
+    listener.start()
+    try:
+        wait_until(lambda: len(failures) == 1)
+        time.sleep(0.03)
+    finally:
+        listener.close()
+
+    assert len(failures) == 1
+    assert "ended" in str(failures[0]).lower()
+    assert opens == ["/stable/pedal"]
+
+
+def test_listener_runtime_read_error_reports_failure_once():
+    failures = []
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda _path, _flags: 37,
+        grab_device=lambda _fd: None,
+        release_device=lambda _fd: None,
+        close_device=lambda _fd: None,
+        read_device=lambda _fd, _size: (_ for _ in ()).throw(
+            OSError("disconnected")
+        ),
+        wait_readable=lambda read, _write, _errors, _timeout: (read, [], []),
+        on_failure=failures.append,
+        poll_interval=0.01,
+    )
+
+    listener.start()
+    try:
+        wait_until(lambda: len(failures) == 1)
+    finally:
+        listener.close()
+
+    assert len(failures) == 1
+    assert "disconnected" in str(failures[0])
+
+
+def test_listener_runtime_wait_error_reports_failure_once():
+    failures = []
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda _path, _flags: 41,
+        grab_device=lambda _fd: None,
+        release_device=lambda _fd: None,
+        close_device=lambda _fd: None,
+        wait_readable=lambda *_args: (_ for _ in ()).throw(
+            OSError("poll failed")
+        ),
+        on_failure=failures.append,
+        poll_interval=0.01,
+    )
+
+    listener.start()
+    try:
+        wait_until(lambda: len(failures) == 1)
+    finally:
+        listener.close()
+
+    assert len(failures) == 1
+    assert "poll failed" in str(failures[0])

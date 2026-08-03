@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import select
 import struct
@@ -13,9 +14,22 @@ from typing import Callable, Optional
 INPUT_EVENT_STRUCT = struct.Struct("llHHI")
 EV_KEY = 1
 KEY_B = 48
+EVIOCGRAB = 0x40044590
 DEFAULT_PEDAL_PATH = Path(
     "/dev/input/by-id/usb-PCsensor_FootSwitch-event-kbd"
 )
+
+
+class FootPedalUnavailable(RuntimeError):
+    """The configured pedal cannot be exclusively owned by the recorder."""
+
+
+def grab_input_device(descriptor: int) -> None:
+    fcntl.ioctl(descriptor, EVIOCGRAB, 1)
+
+
+def release_input_device(descriptor: int) -> None:
+    fcntl.ioctl(descriptor, EVIOCGRAB, 0)
 
 
 class FootPedalEventDecoder:
@@ -88,13 +102,15 @@ class FootPedalListener:
         read_device: Callable[[int, int], bytes] = os.read,
         close_device: Callable[[int], None] = os.close,
         wait_readable: Callable = select.select,
-        retry_interval: float = 1.0,
+        grab_device: Callable[[int], None] = grab_input_device,
+        release_device: Callable[[int], None] = release_input_device,
+        on_failure: Callable[[BaseException], None] | None = None,
         poll_interval: float = 0.2,
         debounce_seconds: float = 1.0,
         logger: Callable[[str], None] = print,
     ) -> None:
-        if retry_interval <= 0 or poll_interval <= 0:
-            raise ValueError("listener intervals must be positive")
+        if poll_interval <= 0:
+            raise ValueError("listener poll interval must be positive")
         if debounce_seconds < 0:
             raise ValueError("debounce_seconds must be non-negative")
         self.path = Path(path)
@@ -103,12 +119,17 @@ class FootPedalListener:
         self._read_device = read_device
         self._close_device = close_device
         self._wait_readable = wait_readable
-        self._retry_interval = retry_interval
+        self._grab_device = grab_device
+        self._release_device = release_device
+        self._on_failure = on_failure or (lambda _error: None)
         self._poll_interval = poll_interval
         self._debounce_seconds = float(debounce_seconds)
         self._logger = logger
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._descriptor: Optional[int] = None
+        self._state_lock = threading.Lock()
+        self._failure_reported = False
 
     def __enter__(self) -> "FootPedalListener":
         return self.start()
@@ -117,15 +138,54 @@ class FootPedalListener:
         self.close()
 
     def start(self) -> "FootPedalListener":
-        if self._thread is not None and self._thread.is_alive():
-            return self
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._run,
-            name="aloha-local-foot-pedal",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._state_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return self
+            descriptor = None
+            try:
+                descriptor = self._open_device(
+                    str(self.path),
+                    os.O_RDONLY | os.O_NONBLOCK,
+                )
+                self._grab_device(descriptor)
+            except OSError as exc:
+                if descriptor is not None:
+                    try:
+                        self._close_device(descriptor)
+                    except OSError:
+                        pass
+                raise FootPedalUnavailable(
+                    f"exclusive foot pedal unavailable: {self.path}: {exc}"
+                ) from exc
+
+            self._descriptor = descriptor
+            self._failure_reported = False
+            self._stop.clear()
+            try:
+                self._logger(
+                    f"[foot-pedal] exclusive device acquired: {self.path}"
+                )
+                self._thread = threading.Thread(
+                    target=self._run,
+                    args=(descriptor,),
+                    name="aloha-local-foot-pedal",
+                    daemon=True,
+                )
+                self._thread.start()
+            except BaseException:
+                self._stop.set()
+                self._thread = None
+                self._descriptor = None
+                try:
+                    self._release_device(descriptor)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        self._close_device(descriptor)
+                    except OSError:
+                        pass
+                raise
         return self
 
     def close(self) -> None:
@@ -135,27 +195,41 @@ class FootPedalListener:
         if thread is not None:
             thread.join(timeout=max(1.0, self._poll_interval * 2))
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            descriptor = None
+        with self._state_lock:
+            descriptor = self._descriptor
+            self._descriptor = None
+        if descriptor is None:
+            return
+        try:
+            self._release_device(descriptor)
+            self._logger(
+                f"[foot-pedal] exclusive device released: {self.path}"
+            )
+        except OSError as exc:
+            self._logger(f"[foot-pedal] exclusive release failed: {exc}")
+        finally:
             try:
-                descriptor = self._open_device(
-                    str(self.path),
-                    os.O_RDONLY | os.O_NONBLOCK,
-                )
-                self._logger(f"[foot-pedal] 监听设备：{self.path}")
-                self._read_open_device(descriptor)
+                self._close_device(descriptor)
             except OSError as exc:
-                if not self._stop.is_set():
-                    self._logger(f"[foot-pedal] 设备不可用，等待重试：{exc}")
-            finally:
-                if descriptor is not None:
-                    try:
-                        self._close_device(descriptor)
-                    except OSError:
-                        pass
+                self._logger(f"[foot-pedal] device close failed: {exc}")
+
+    def _run(self, descriptor: int) -> None:
+        try:
+            self._read_open_device(descriptor)
+        except (OSError, ValueError) as exc:
             if not self._stop.is_set():
-                self._stop.wait(self._retry_interval)
+                self._report_failure(exc)
+
+    def _report_failure(self, error: BaseException) -> None:
+        with self._state_lock:
+            if self._failure_reported:
+                return
+            self._failure_reported = True
+        self._logger(
+            "[foot-pedal] runtime device failure; requesting "
+            f"no-save safe stop: {error}"
+        )
+        self._on_failure(error)
 
     def _read_open_device(self, descriptor: int) -> None:
         decoder = FootPedalEventDecoder(
@@ -173,7 +247,7 @@ class FootPedalListener:
                 continue
             data = self._read_device(descriptor, INPUT_EVENT_STRUCT.size * 64)
             if not data:
-                return
+                raise OSError("foot pedal event stream ended")
             for command in decoder.feed(data):
                 if command == "b":
                     self._on_press()

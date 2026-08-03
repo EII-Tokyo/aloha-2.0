@@ -39,6 +39,32 @@ def make_controller():
     return controller, stop_no_save, stop_and_save, skip_sleep, interrupts, logs
 
 
+def test_named_no_save_request_wakes_main_and_logs_source():
+    controller, stop_no_save, stop_and_save, skip_sleep, interrupts, logs = (
+        make_controller()
+    )
+    stop_and_save.set()
+    skip_sleep.set()
+
+    controller.request_no_save(source="foot-pedal-failure")
+
+    assert stop_no_save.is_set()
+    assert not stop_and_save.is_set()
+    assert not skip_sleep.is_set()
+    assert interrupts == ["interrupt"]
+    assert any("foot-pedal-failure" in message for message in logs)
+
+
+def test_named_no_save_does_not_turn_unsafe_hold_into_retry():
+    controller, stop_no_save, *_rest = make_controller()
+    controller.enter_unsafe_hold()
+
+    controller.request_no_save(source="foot-pedal-failure")
+
+    assert not stop_no_save.is_set()
+    assert not controller.wait_for_safety_retry(timeout=0.0)
+
+
 def test_first_sigint_requests_no_save_and_sleep_without_raising():
     controller, stop_no_save, _, skip_sleep, interrupts, logs = make_controller()
     skip_sleep.set()
