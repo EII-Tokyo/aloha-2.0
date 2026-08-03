@@ -326,7 +326,10 @@ def test_supervisor_propagates_non_recovery_error_without_retrying():
     assert waited == []
 
 
-def test_external_recovery_is_unbuffered_and_accepts_only_child_state():
+def test_external_recovery_is_unbuffered_and_accepts_only_child_state(
+    monkeypatch,
+):
+    monkeypatch.setenv("PYTHONPATH", "/installed/aloha")
     process = FakeProcess()
     factory_calls = []
 
@@ -355,6 +358,10 @@ def test_external_recovery_is_unbuffered_and_accepts_only_child_state():
         "abc",
     ]
     assert factory_calls[0]["stdin"] is not None
+    child_pythonpath = factory_calls[0]["env"]["PYTHONPATH"].split(
+        external_recovery.os.pathsep
+    )
+    assert child_pythonpath[:2] == ["/repo", "/installed/aloha"]
     assert report.safe_to_stop
     assert report.results["leader_left"].torque_off_verified
     assert process.terminate_calls == 0

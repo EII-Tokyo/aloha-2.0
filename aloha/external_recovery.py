@@ -286,6 +286,14 @@ def run_external_recovery(
     ]
     if gravity_compensation_active:
         command.append("--gravity-compensation-active")
+    child_env = os.environ.copy()
+    repository_root = str(sleep_script.resolve().parent.parent)
+    inherited_pythonpath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = (
+        repository_root
+        if not inherited_pythonpath
+        else os.pathsep.join((repository_root, inherited_pythonpath))
+    )
     stop_timeout = max(0.0, float(process_stop_timeout_seconds))
     try:
         attempt = session.start_process(
@@ -295,6 +303,7 @@ def run_external_recovery(
             command=command,
             attempt_token=attempt_token,
             stdin=subprocess.DEVNULL,
+            env=child_env,
         )
     except OSError as exc:
         raise ExternalRecoveryError(
