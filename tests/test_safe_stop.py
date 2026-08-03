@@ -40,6 +40,55 @@ def make_controller(*, retry_input_available=True):
     return controller, stop_no_save, stop_and_save, skip_sleep, interrupts, logs
 
 
+def test_pose_deviation_policy_defaults_strict_and_s_freezes_relaxed():
+    controller, *_ = make_controller()
+
+    assert controller.allow_pose_deviation is False
+
+    controller.request_from_s(wake_main=False)
+
+    assert controller.allow_pose_deviation is True
+
+
+@pytest.mark.parametrize("request_kind", ["m", "save", "sigint", "sigterm"])
+def test_non_s_stop_paths_keep_pose_deviation_policy_strict(request_kind):
+    controller, *_ = make_controller()
+
+    if request_kind == "m":
+        controller.request_no_save(source="m", wake_main=False)
+    elif request_kind == "save":
+        assert controller.request_save(skip_sleep=False, source="m")
+    elif request_kind == "sigint":
+        controller.handle_sigint()
+    else:
+        controller.handle_sigterm()
+
+    assert controller.allow_pose_deviation is False
+
+
+def test_first_accepted_stop_request_freezes_pose_deviation_policy():
+    strict_controller, *_ = make_controller()
+    strict_controller.request_no_save(source="m", wake_main=False)
+    strict_controller.request_from_s(wake_main=False)
+
+    relaxed_controller, *_ = make_controller()
+    relaxed_controller.request_from_s(wake_main=False)
+    relaxed_controller.request_no_save(source="failure", wake_main=False)
+    relaxed_controller.force_no_save("cleanup failed")
+
+    assert strict_controller.allow_pose_deviation is False
+    assert relaxed_controller.allow_pose_deviation is True
+
+
+def test_s_retry_during_unsafe_hold_does_not_relax_strict_policy():
+    controller, *_ = make_controller()
+    controller.enter_unsafe_hold()
+
+    controller.request_from_s(wake_main=False)
+
+    assert controller.allow_pose_deviation is False
+
+
 def test_named_no_save_request_wakes_main_and_logs_source():
     controller, stop_no_save, stop_and_save, skip_sleep, interrupts, logs = (
         make_controller()

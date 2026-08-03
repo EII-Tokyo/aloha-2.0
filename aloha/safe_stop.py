@@ -100,10 +100,17 @@ class SafeStopController:
         self._logger = logger
         self._lock = lock or threading.RLock()
         self._s_interrupt_sent = False
+        self._allow_pose_deviation = False
+        self._pose_deviation_policy_frozen = False
         self._cleanup_started = False
         self._unsafe_hold = False
         self._safety_retry = threading.Event()
         self._retry_input_available = bool(retry_input_available)
+
+    @property
+    def allow_pose_deviation(self) -> bool:
+        with self._lock:
+            return self._allow_pose_deviation
 
     @property
     def retry_input_available(self) -> bool:
@@ -148,6 +155,9 @@ class SafeStopController:
                     f"\n[{source}] 第二次中断：强制退出阻塞并进入 sleep 清理..."
                 )
                 raise KeyboardInterrupt
+            if not self._pose_deviation_policy_frozen:
+                self._allow_pose_deviation = False
+                self._pose_deviation_policy_frozen = True
             self._skip_sleep.clear()
             self._stop_and_save.clear()
             self._stop_no_save.set()
@@ -197,6 +207,9 @@ class SafeStopController:
             self._logger(f"\n[{source}] 安全停止已在进行，忽略重复请求。")
             return
         self._s_interrupt_sent = True
+        if not self._pose_deviation_policy_frozen:
+            self._allow_pose_deviation = source == "s"
+            self._pose_deviation_policy_frozen = True
         self._skip_sleep.clear()
         self._stop_and_save.clear()
         self._stop_no_save.set()
@@ -231,6 +244,9 @@ class SafeStopController:
     def force_no_save(self, reason: str) -> None:
         """Make cleanup failure authoritative without interrupting cleanup."""
         with self._lock:
+            if not self._pose_deviation_policy_frozen:
+                self._allow_pose_deviation = False
+                self._pose_deviation_policy_frozen = True
             self._skip_sleep.clear()
             self._stop_and_save.clear()
             self._stop_no_save.set()
