@@ -879,3 +879,100 @@ def test_session_validates_timeout_before_process_factory():
 
     assert factory_calls == []
     assert session.active is None
+
+
+@pytest.mark.parametrize(
+    "factory_error",
+    (
+        KeyboardInterrupt("interrupted after possible spawn"),
+        SystemExit("exited after possible spawn"),
+    ),
+)
+def test_session_reserves_attempt_before_factory_base_exception(factory_error):
+    session = external_recovery.ExternalRecoverySession()
+    factory_calls = []
+
+    def interrupted_factory(*_args, **_kwargs):
+        factory_calls.append("attempt-1")
+        raise factory_error
+
+    with pytest.raises(type(factory_error), match="possible spawn"):
+        session.start_process(
+            recovery_id="attempt-1",
+            stop_timeout_seconds=0.0,
+            process_factory=interrupted_factory,
+            command=["sleep.py"],
+        )
+
+    assert session.active is not None
+    assert session.active.recovery_id == "attempt-1"
+    assert session.active.process is None
+
+    with pytest.raises(RuntimeError, match="session owns an attempt"):
+        session.start_process(
+            recovery_id="attempt-2",
+            stop_timeout_seconds=0.0,
+            process_factory=lambda *_args, **_kwargs: factory_calls.append(
+                "attempt-2"
+            ),
+            command=["sleep.py"],
+        )
+
+    assert factory_calls == ["attempt-1"]
+
+
+def test_spawning_session_reentry_never_creates_another_attempt():
+    session = external_recovery.ExternalRecoverySession()
+    id_calls = []
+    prepared = []
+    factory_calls = []
+
+    def recovery_id_factory():
+        recovery_id = f"attempt-{len(id_calls) + 1}"
+        id_calls.append(recovery_id)
+        return recovery_id
+
+    def run_attempt(**kwargs):
+        return run_external_recovery(
+            **kwargs,
+            process_factory=lambda *_args, **_kwargs: (
+                factory_calls.append(kwargs["recovery_id"])
+                or (_ for _ in ()).throw(
+                    KeyboardInterrupt("factory interrupted")
+                )
+            ),
+            read_state=lambda: pytest.fail("factory must not return"),
+        )
+
+    kwargs = _session_supervisor_kwargs(
+        session,
+        retry_requested=lambda _timeout: True,
+        run_attempt=run_attempt,
+        logger=lambda _message: None,
+    )
+    kwargs["recovery_id_factory"] = recovery_id_factory
+    kwargs["prepare_attempt"] = prepared.append
+
+    with pytest.raises(KeyboardInterrupt, match="factory interrupted"):
+        supervise_external_recovery(**kwargs)
+
+    assert session.active is not None
+    assert session.active.process is None
+
+    messages = []
+
+    def interrupted_logger(message):
+        messages.append(message)
+        raise KeyboardInterrupt("still spawning")
+
+    kwargs["logger"] = interrupted_logger
+    for _ in range(2):
+        with pytest.raises(KeyboardInterrupt, match="still spawning"):
+            supervise_external_recovery(**kwargs)
+
+    assert id_calls == ["attempt-1"]
+    assert prepared == ["attempt-1"]
+    assert factory_calls == ["attempt-1"]
+    assert len(messages) == 2
+    assert all("child identity unavailable" in message for message in messages)
+    assert all("\n" not in message and len(message) <= 512 for message in messages)

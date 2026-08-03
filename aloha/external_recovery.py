@@ -35,8 +35,9 @@ class ProcessStopResult:
 class ActiveRecoveryAttempt:
     token: object
     recovery_id: str
-    process: object
+    process: object | None
     stop_timeout_seconds: float
+    phase: str
 
 
 class ExternalRecoverySession:
@@ -61,23 +62,57 @@ class ExternalRecoverySession:
         stop_timeout_seconds: float,
         process_factory: Callable[..., object],
         command: list[str],
+        attempt_token: object | None = None,
         **process_kwargs,
     ) -> ActiveRecoveryAttempt:
+        stop_timeout = max(0.0, float(stop_timeout_seconds))
+        if attempt_token is None:
+            attempt = self.reserve_attempt(recovery_id)
+        else:
+            attempt = self._require_active_token(attempt_token)
+            if attempt.recovery_id != recovery_id:
+                raise RuntimeError("recovery attempt ID mismatch")
+        if attempt.phase != "PREPARING":
+            raise RuntimeError("recovery attempt is not ready to spawn")
+        spawning = ActiveRecoveryAttempt(
+            token=attempt.token,
+            recovery_id=recovery_id,
+            process=None,
+            stop_timeout_seconds=stop_timeout,
+            phase="SPAWNING",
+        )
+        self._active = spawning
+        process = process_factory(command, **process_kwargs)
+        running = ActiveRecoveryAttempt(
+            token=attempt.token,
+            recovery_id=recovery_id,
+            process=process,
+            stop_timeout_seconds=stop_timeout,
+            phase="RUNNING",
+        )
+        self._active = running
+        return running
+
+    def reserve_attempt(self, recovery_id: str) -> ActiveRecoveryAttempt:
         if self._safe_report is not None or self._active is not None:
             raise RuntimeError(
                 "cannot start a recovery child while a session owns an attempt"
             )
-        stop_timeout = max(0.0, float(stop_timeout_seconds))
-        token = object()
-        process = process_factory(command, **process_kwargs)
         attempt = ActiveRecoveryAttempt(
-            token=token,
+            token=object(),
             recovery_id=recovery_id,
-            process=process,
-            stop_timeout_seconds=stop_timeout,
+            process=None,
+            stop_timeout_seconds=0.0,
+            phase="PREPARING",
         )
         self._active = attempt
         return attempt
+
+    def cancel_preparing(self, token: object) -> None:
+        active = self._require_active_token(token)
+        if active.phase != "PREPARING" or active.process is not None:
+            raise RuntimeError("cannot cancel a recovery attempt after spawn")
+        self._active = None
 
     def _require_active_token(self, token: object) -> ActiveRecoveryAttempt:
         active = self._active
@@ -86,7 +121,9 @@ class ExternalRecoverySession:
         return active
 
     def mark_reaped(self, token: object) -> None:
-        self._require_active_token(token)
+        active = self._require_active_token(token)
+        if active.process is None:
+            raise RuntimeError("cannot mark an unidentified process reaped")
         self._active = None
 
     def mark_safe(self, token: object, report: SafeSleepReport) -> None:
@@ -232,6 +269,7 @@ def run_external_recovery(
     signal_process: Callable[[int, int], None] = os.kill,
     poll_seconds: float = 1.0,
     process_stop_timeout_seconds: float = 5.0,
+    attempt_token: object | None = None,
 ) -> SafeSleepReport:
     """Wait for one matching standalone child to prove every arm safe."""
 
@@ -254,6 +292,7 @@ def run_external_recovery(
             stop_timeout_seconds=stop_timeout,
             process_factory=process_factory,
             command=command,
+            attempt_token=attempt_token,
             stdin=subprocess.DEVNULL,
         )
     except OSError as exc:
@@ -362,6 +401,14 @@ def _wait_for_active_reap(
         active = session.active
         if active is None:
             return
+        if active.process is None:
+            bounded_best_effort_log(
+                logger,
+                "[external-recovery] child identity unavailable; refusing "
+                f"cleanup or respawn: recovery_id={active.recovery_id}, "
+                f"phase={active.phase}",
+            )
+            continue
         stop_result = _stop_process_bounded(
             active.process,
             timeout=active.stop_timeout_seconds,
@@ -409,16 +456,31 @@ def supervise_external_recovery(
             )
             continue
         recovery_id = recovery_id_factory()
-        prepare_attempt(recovery_id)
+        reservation = session.reserve_attempt(recovery_id)
         try:
-            return run_attempt(
+            prepare_attempt(recovery_id)
+        except BaseException:
+            session.cancel_preparing(reservation.token)
+            raise
+        try:
+            report = run_attempt(
                 robot_name=robot_name,
                 recovery_id=recovery_id,
                 gravity_compensation_active=gravity_compensation_active,
                 sleep_script=sleep_script,
                 retry_requested=retry_requested,
                 session=session,
+                attempt_token=reservation.token,
             )
+            if session.safe_report is None:
+                active = session.active
+                if (
+                    active is not None
+                    and active.token is reservation.token
+                    and active.phase == "PREPARING"
+                ):
+                    session.cancel_preparing(reservation.token)
+            return report
         except ExternalRecoveryChildStillAlive as exc:
             active = session.active
             if active is None or active.token is not exc.attempt_token:
@@ -439,6 +501,13 @@ def supervise_external_recovery(
             )
             continue
         except ExternalRecoveryError as exc:
+            active = session.active
+            if (
+                active is not None
+                and active.token is reservation.token
+                and active.phase == "PREPARING"
+            ):
+                session.cancel_preparing(reservation.token)
             if session.active is not None:
                 raise RuntimeError(
                     "external recovery failed while its child remains active"
@@ -448,3 +517,12 @@ def supervise_external_recovery(
                 f"[external-recovery] {recovery_id} failed: {exc}",
             )
             wait_for_restart(recovery_id, exc)
+        except BaseException:
+            active = session.active
+            if (
+                active is not None
+                and active.token is reservation.token
+                and active.phase == "PREPARING"
+            ):
+                session.cancel_preparing(reservation.token)
+            raise
