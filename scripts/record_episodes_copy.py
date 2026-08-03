@@ -181,7 +181,7 @@ def set_follower_arm_operating_mode(
 # ★ 退出事件
 STOP_NO_SAVE_EVENT = threading.Event()   # 不保存
 STOP_AND_SAVE_EVENT = threading.Event()  # 保存
-SKIP_SLEEP_EVENT = threading.Event()     # ★ 跳过 sleep（仅 'r' 设置，安全停止会清除）
+SKIP_SLEEP_EVENT = threading.Event()     # 'r' 结果标记；最终仍执行 fail-closed sleep
 RETURN_TO_START_EVENT = threading.Event()  # ★ 录制中按 b 键：回到初始位置并保存
 RECORDING_STARTED_EVENT = threading.Event()  # ★ 第一次按 b 键：开始真正写入 episode 数据
 DISCARD_AND_RETRY_EVENT = threading.Event()  # 放弃当前 attempt，回到初始位置后重新等待 b
@@ -775,7 +775,7 @@ def _handle_m_trigger() -> None:
         skip_sleep=False,
         source="m",
     ):
-        print("\n[m] 保存数据、回到 sleep 位并退出...")
+        print("\n[m] 保存数据；完成后启动独立 safe-sleep 并退出...")
 
 
 def _handle_s_trigger() -> None:
@@ -790,7 +790,10 @@ def _handle_r_trigger() -> None:
         skip_sleep=True,
         source="r",
     ):
-        print("\n[r] 保存数据并退出，不回 sleep 位...")
+        print(
+            "\n[r] 保存数据并退出；按 fail-closed 策略随后启动"
+            "独立 safe-sleep..."
+        )
 
 
 def _handle_ignored_retry_key(ch: str) -> None:
@@ -802,7 +805,7 @@ def _handle_keyboard_key(ch: str) -> None:
 
     - 'm' 保存并 sleep
     - 's' 不保存并 sleep，然后退出
-    - 'r' 保存、不 sleep
+    - 'r' 保存并退出；按 fail-closed 策略仍执行独立 safe-sleep
     - 'd' 放弃当前 attempt，回到初始位置后继续等待采集
     - in --start-trigger b mode, first 'b' starts recording
     - while recording, 'b' returns to start and saves; whether the return segment is saved is controlled by args
@@ -1408,6 +1411,8 @@ class RecorderRuntime:
     subscriptions_cleared: bool = False
     ros_shutdown: bool = False
     quiesced: bool = False
+    last_saved_episode_name: str | None = None
+    terminal_save_source: str | None = None
 
 
 class RecorderRuntimeShutdownError(RuntimeError):
@@ -1858,18 +1863,49 @@ def finalize_recorder_runtime(
             deferred_errors.append(log_error)
             logging_enabled = False
 
+    def emit_stage(message: str) -> None:
+        try:
+            bounded_best_effort_log(logger, message)
+        except BaseException as exc:
+            defer_error("operator stage log", exc)
+
+    save_drained = False
     try:
         save_worker.drain(timeout=save_drain_timeout_seconds)
+        save_drained = True
     except BaseException as exc:
         defer_error("save drain", exc)
         try:
             save_worker.abort(timeout=save_abort_timeout_seconds)
         except BaseException as abort_exc:
             defer_error("save abort", abort_exc)
+    if (
+        save_drained
+        and runtime.last_saved_episode_name is not None
+        and runtime.terminal_save_source in {"m", "r"}
+    ):
+        emit_stage(
+            f"[{runtime.terminal_save_source}] "
+            f"{runtime.last_saved_episode_name} 已保存完成，"
+            "开始独立 safe-sleep。",
+        )
     try:
         _quiesce_recorder_runtime(runtime)
     except BaseException as exc:
         defer_error("recorder quiesce", exc)
+
+    def _retry_guidance() -> str:
+        guidance = getattr(
+            _SAFE_STOP_CONTROLLER,
+            "retry_guidance",
+            None,
+        )
+        if callable(guidance):
+            return guidance()
+        return (
+            "保持 UNSAFE_HOLD。请由运维在交互终端接管并执行"
+            "独立恢复。"
+        )
 
     def wait_for_explicit_retry(reason: object) -> None:
         nonlocal logging_enabled
@@ -1885,7 +1921,7 @@ def finalize_recorder_runtime(
                     bounded_best_effort_log(
                         logger,
                         "[UNSAFE_HOLD] standalone recovery cannot continue: "
-                        f"{reason}. Press s to retry.",
+                        f"{reason}. {_retry_guidance()}",
                     )
                 except BaseException as log_error:
                     deferred_errors.append(log_error)
@@ -1943,7 +1979,7 @@ def finalize_recorder_runtime(
                         logger,
                         "[UNSAFE_HOLD] standalone recovery exited; "
                         f"recovery_id={recovery_id}; error={error}. "
-                        "Press s to retry.",
+                        f"{_retry_guidance()}",
                     )
                     last_log = now
         finally:
@@ -1957,6 +1993,10 @@ def finalize_recorder_runtime(
             _quiesce_recorder_runtime(runtime)
         except BaseException as exc:
             defer_error("recorder quiesce retry", exc)
+
+    emit_stage(
+        "[handoff] recorder ROS runtime 已关闭。",
+    )
 
     recovery_session = ExternalRecoverySession()
     report = None
@@ -1981,6 +2021,16 @@ def finalize_recorder_runtime(
             defer_error("external supervisor", exc)
             if recovery_session.active is None:
                 wait_for_explicit_retry(exc)
+
+    for arm_name, result in sorted(report.results.items()):
+        emit_stage(
+            f"[safe-sleep] {arm_name}: status={result.status.value} "
+            "torque_off_verified="
+            f"{str(result.torque_off_verified).lower()}",
+        )
+    emit_stage(
+        "[SAFE_TO_STOP] 四臂均已归位并验证扭矩关闭。",
+    )
 
     try:
         _SAFE_STOP_CONTROLLER.leave_unsafe_hold()
@@ -2593,6 +2643,15 @@ def capture_one_episode(
             )
             return SessionOutcome.EXIT_FAILURE_AND_SLEEP
 
+        if terminal_save:
+            runtime.last_saved_episode_name = dataset_name
+            if STOP_AND_SAVE_EVENT.is_set():
+                runtime.terminal_save_source = (
+                    "r" if SKIP_SLEEP_EVENT.is_set() else "m"
+                )
+            else:
+                runtime.terminal_save_source = "max-timesteps"
+
         print(
             f"[保存] {dataset_name} 已移交后台 worker；"
             "当前位置可用于下一轮重新唤醒。"
@@ -2896,6 +2955,7 @@ def main(args: Dict[str, any]) -> None:
         else nullcontext()
     )
     save_worker = SaveWorker(capacity=1)
+    _SAFE_STOP_CONTROLLER.set_retry_input_available(sys.stdin.isatty())
     kb_thread = threading.Thread(target=_keyboard_listener, daemon=True)
     kb_thread.start()
     session_failed = False
@@ -2973,7 +3033,7 @@ def main(args: Dict[str, any]) -> None:
         try:
             save_worker.shutdown(
                 timeout=SAVE_ABORT_TIMEOUT_SECONDS,
-                raise_failure=not session_failed,
+                raise_failure=True,
             )
         except BaseException as shutdown_error:
             if not session_failed:

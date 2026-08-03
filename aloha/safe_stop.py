@@ -91,6 +91,7 @@ class SafeStopController:
         lock: threading.RLock | None = None,
         interrupt_main: Callable[[], None] = send_sigint_to_process,
         logger: Callable[[str], None] = print,
+        retry_input_available: bool = True,
     ) -> None:
         self._stop_no_save = stop_no_save
         self._stop_and_save = stop_and_save
@@ -102,6 +103,25 @@ class SafeStopController:
         self._cleanup_started = False
         self._unsafe_hold = False
         self._safety_retry = threading.Event()
+        self._retry_input_available = bool(retry_input_available)
+
+    @property
+    def retry_input_available(self) -> bool:
+        with self._lock:
+            return self._retry_input_available
+
+    def set_retry_input_available(self, available: bool) -> None:
+        with self._lock:
+            self._retry_input_available = bool(available)
+
+    def retry_guidance(self) -> str:
+        with self._lock:
+            if self._retry_input_available:
+                return "恢复反馈后按 s 显式重试。"
+            return (
+                "当前无交互键盘；保持 UNSAFE_HOLD。请由运维在"
+                "交互终端接管并执行独立恢复。"
+            )
 
     def handle_sigint(self) -> None:
         self._handle_termination("Ctrl+C")
@@ -114,7 +134,7 @@ class SafeStopController:
             if self._unsafe_hold:
                 self._logger(
                     f"\n[{source}] 当前为 UNSAFE_HOLD；仍有机械臂未确认 "
-                    "sleep，拒绝关闭。恢复反馈后按 s 显式重试。"
+                    f"sleep，拒绝关闭。{self.retry_guidance()}"
                 )
                 return
             if self._cleanup_started:

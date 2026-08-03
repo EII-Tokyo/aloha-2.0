@@ -23,7 +23,7 @@ SERIALIZER = ROOT / "aloha/episode_serialization.py"
 SAFE_STOP_SCRIPT = ROOT / "scripts" / "safe_stop_container.sh"
 
 
-def make_controller():
+def make_controller(*, retry_input_available=True):
     stop_no_save = threading.Event()
     stop_and_save = threading.Event()
     skip_sleep = threading.Event()
@@ -35,6 +35,7 @@ def make_controller():
         skip_sleep,
         interrupt_main=lambda: interrupts.append("interrupt"),
         logger=logs.append,
+        retry_input_available=retry_input_available,
     )
     return controller, stop_no_save, stop_and_save, skip_sleep, interrupts, logs
 
@@ -114,6 +115,22 @@ def test_termination_is_blocked_during_unsafe_hold():
 
     assert not stop_no_save.is_set()
     assert sum("UNSAFE_HOLD" in message for message in logs) == 2
+
+
+def test_non_tty_unsafe_hold_never_prompts_for_s_and_names_external_recovery():
+    controller, stop_no_save, _, _, _, logs = make_controller(
+        retry_input_available=False
+    )
+    controller.enter_unsafe_hold()
+
+    controller.handle_sigint()
+    controller.handle_sigterm()
+
+    assert not stop_no_save.is_set()
+    assert all("按 s" not in message for message in logs)
+    assert all("Press s" not in message for message in logs)
+    assert all("交互终端" in message for message in logs)
+    assert all("独立恢复" in message for message in logs)
 
 
 def test_s_requests_explicit_retry_during_unsafe_hold():
@@ -784,6 +801,8 @@ def test_recorder_owns_ros_signals_and_always_externalizes_recovery():
     assert "context_ok=False" in finalizer
     assert "recover_robots_to_sleep" not in finalizer
     assert "SIGUSR1" not in main
+    assert "Press s" not in finalizer
+    assert 'return "恢复反馈后按 s' not in finalizer
 
 
 def test_recorder_main_wires_exact_outcome_worker_and_bounded_shutdown():
@@ -801,9 +820,22 @@ def test_recorder_main_wires_exact_outcome_worker_and_bounded_shutdown():
     assert "sleep_required=" not in main
     assert "save_worker.shutdown(" in main
     assert "timeout=SAVE_ABORT_TIMEOUT_SECONDS" in main
-    assert "raise_failure=not session_failed" in main
+    assert "raise_failure=True" in main
+    assert "raise_failure=not session_failed" not in main
     assert "except BaseException as shutdown_error:" in main
     assert "[保存] 后台 worker 收尾失败" in main
+    assert "set_retry_input_available(sys.stdin.isatty())" in main
+
+
+def test_capture_records_terminal_episode_identity_for_drain_confirmation():
+    source = RECORDER.read_text(encoding="utf-8")
+    capture = source.split(
+        "def capture_one_episode(",
+        1,
+    )[1].split("def get_auto_index(", 1)[0]
+
+    assert "runtime.last_saved_episode_name = dataset_name" in capture
+    assert "runtime.terminal_save_source =" in capture
 
 
 def test_recorder_wires_staging_validation_and_continuous_session():

@@ -1286,6 +1286,9 @@ def test_manual_sleep_uses_isolated_recovery_and_fails_closed():
     shutdown = source.index("robot_shutdown(node)", owner_grace)
     assert safe_handoff < owner_grace < shutdown
     assert "recover_robots_to_sleep" in source
+    assert "输入 s 回车" not in source
+    assert "等待已核验的 SIGUSR1 " in source
+    assert '"显式重试。"' in source
     assert "sleep_arms" not in source
     assert "for robot_name, result in report.results.items()" in source
     assert "if not report.safe_to_stop:" in source

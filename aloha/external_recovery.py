@@ -270,6 +270,7 @@ def run_external_recovery(
     poll_seconds: float = 1.0,
     process_stop_timeout_seconds: float = 5.0,
     attempt_token: object | None = None,
+    logger: Callable[[str], None] = print,
 ) -> SafeSleepReport:
     """Wait for one matching standalone child to prove every arm safe."""
 
@@ -300,6 +301,11 @@ def run_external_recovery(
             f"failed to start standalone recovery: {exc}"
         ) from exc
     process = attempt.process
+    bounded_best_effort_log(
+        logger,
+        "[handoff] 已启动独立 safe-sleep: "
+        f"pid={process.pid} recovery_id={recovery_id}.",
+    )
 
     try:
         while True:
@@ -471,6 +477,7 @@ def supervise_external_recovery(
                 retry_requested=retry_requested,
                 session=session,
                 attempt_token=reservation.token,
+                logger=logger,
             )
             if session.safe_report is None:
                 active = session.active

@@ -360,6 +360,32 @@ def test_external_recovery_is_unbuffered_and_accepts_only_child_state():
     assert process.terminate_calls == 0
 
 
+def test_external_recovery_logs_real_child_pid_after_process_start():
+    process = FakeProcess(pid=7654)
+    messages = []
+
+    report = run_external_recovery(
+        session=ExternalRecoverySession(),
+        robot_name="aloha_stationary",
+        recovery_id="attempt-42",
+        gravity_compensation_active=False,
+        sleep_script=Path("/repo/scripts/sleep.py"),
+        process_factory=process_factory_for(process, []),
+        read_state=lambda: safe_payload(
+            recovery_id="attempt-42",
+            owner_pid=7654,
+        ),
+        retry_requested=lambda _timeout: False,
+        logger=messages.append,
+    )
+
+    assert report.safe_to_stop
+    assert messages == [
+        "[handoff] 已启动独立 safe-sleep: pid=7654 "
+        "recovery_id=attempt-42."
+    ]
+
+
 def test_explicit_gravity_state_is_forwarded_only_when_active():
     process = FakeProcess()
 

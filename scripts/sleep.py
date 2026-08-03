@@ -400,8 +400,8 @@ def main(argv=None) -> int:
         if not report.safe_to_stop:
             publish_state("UNSAFE_HOLD", report=report)
             logger(
-                "[UNSAFE_HOLD] ROS 保持运行。反馈恢复后输入 s 回车，"
-                "或发送 SIGUSR1，显式重试。"
+                "[UNSAFE_HOLD] ROS 保持运行，等待已核验的 SIGUSR1 "
+                "显式重试。"
             )
             report = hold_unsafe_until_safe(
                 controller=controller,
