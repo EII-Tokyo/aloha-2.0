@@ -816,6 +816,7 @@ def test_continued_post_torque_motion_fails_after_one_window():
         settle_error_rad=0.02,
         gate_timeout=1.0,
         verification_clock=lambda: next(clock_values),
+        allow_pose_deviation=True,
     )
 
     result = report.results["leader_left"]
@@ -939,6 +940,63 @@ def test_middle_pre_torque_sample_outside_tolerance_fails_closed():
     assert result.max_error_rad == 0.15
 
 
+def test_s_policy_records_finite_pose_deviation_then_verifies_torque_off():
+    robot = robot_with_group(
+        names=("waist",),
+        sleep=(0.2,),
+        lower=(-2.0,),
+        upper=(2.0,),
+    )
+
+    class Scope:
+        def __init__(self):
+            import threading
+
+            self.fault_event = threading.Event()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def raise_if_faulted(self):
+            return None
+
+    class Health(SnapshotHealth):
+        def arm_scope(self, *_args, **_kwargs):
+            return Scope()
+
+        def wait_for_fresh(self, names, **_kwargs):
+            return {name: snapshot(name) for name in names}
+
+    torque_off_calls = []
+    positions = iter(
+        [[0.0], [0.1], [0.2], [0.35], [0.35], [0.35], [0.35], [0.35]]
+    )
+    report = recover_robots_to_sleep(
+        robots={"leader_left": robot},
+        health=Health({"leader_left": snapshot("leader_left")}),
+        prepare_robot=lambda *_args: None,
+        torque_off_robot=lambda *args: torque_off_calls.append(args),
+        read_positions=lambda _robot: next(positions),
+        home_positions=[0.1],
+        settle_sleep=lambda _seconds: None,
+        move_guarded=lambda **_kwargs: None,
+        plan_duration=lambda *_args, **_kwargs: 4.0,
+        max_error_rad=0.10,
+        allow_pose_deviation=True,
+    )
+
+    result = report.results["leader_left"]
+    assert result.status is SleepStatus.SLEPT_VERIFIED
+    assert result.torque_off_verified
+    assert result.max_error_rad == pytest.approx(0.15)
+    assert "pose deviation accepted for s exit" in result.reason
+    assert len(torque_off_calls) == 1
+    assert report.safe_to_stop
+
+
 def test_non_finite_pose_sample_fails_closed():
     robot = robot_with_group(
         names=("waist",),
@@ -982,6 +1040,7 @@ def test_non_finite_pose_sample_fails_closed():
         settle_sleep=lambda _seconds: None,
         move_guarded=lambda **_kwargs: None,
         plan_duration=lambda *_args, **_kwargs: 4.0,
+        allow_pose_deviation=True,
     )
 
     result = report.results["leader_left"]
@@ -1035,6 +1094,7 @@ def test_torque_off_failure_is_reported_and_not_verified():
         settle_sleep=lambda _seconds: None,
         move_guarded=lambda **_kwargs: None,
         plan_duration=lambda *_args, **_kwargs: 4.0,
+        allow_pose_deviation=True,
     )
 
     result = report.results["leader_left"]

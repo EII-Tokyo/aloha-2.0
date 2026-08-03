@@ -71,6 +71,7 @@ def recover_robots_to_sleep(
     settle_sleep: Callable[[float], None] = time.sleep,
     verification_clock: Callable[[], float] = time.monotonic,
     stop_requested: Callable[[], bool] = lambda: False,
+    allow_pose_deviation: bool = False,
     move_guarded=move_robots_guarded,
     plan_duration=plan_motion_duration,
     logger: Callable[[str], None] = print,
@@ -152,6 +153,7 @@ def recover_robots_to_sleep(
                 settle_sleep=settle_sleep,
                 verification_clock=verification_clock,
                 stop_requested=stop_requested,
+                allow_pose_deviation=allow_pose_deviation,
                 move_guarded=move_guarded,
                 plan_duration=plan_duration,
             )
@@ -204,6 +206,7 @@ def _sleep_one_robot(
     settle_sleep: Callable[[float], None],
     verification_clock: Callable[[], float],
     stop_requested: Callable[[], bool],
+    allow_pose_deviation: bool,
     move_guarded,
     plan_duration,
 ) -> RobotSleepResult:
@@ -269,7 +272,11 @@ def _sleep_one_robot(
             health_check=scope.raise_if_faulted,
         )
 
-        max_error, verification_error = _verify_pose_samples(
+        (
+            max_error,
+            verification_error,
+            pose_tolerance_exceeded,
+        ) = _verify_pose_samples(
             robot_name=robot_name,
             robot=robot,
             health=health,
@@ -283,7 +290,14 @@ def _sleep_one_robot(
             tolerance=max_error_rad,
             error_label="sleep pose error",
         )
-        if verification_error is not None:
+        pose_deviation_reason = None
+        if (
+            verification_error is not None
+            and allow_pose_deviation
+            and pose_tolerance_exceeded
+        ):
+            pose_deviation_reason = verification_error
+        elif verification_error is not None:
             return RobotSleepResult(
                 robot_name=robot_name,
                 status=SleepStatus.FAILED,
@@ -335,15 +349,28 @@ def _sleep_one_robot(
                 torque_off_verified=False,
             )
 
-    return RobotSleepResult(
-        robot_name=robot_name,
-        status=SleepStatus.SLEPT_VERIFIED,
-        max_error_rad=settle_error,
-        reason=(
+    if pose_deviation_reason is None:
+        result_max_error = settle_error
+        reason = (
             "sleep pose and torque-off stability verified; "
             f"max step={settle_error:.3f} rad; "
             f"target displacement={target_displacement:.3f} rad"
-        ),
+        )
+    else:
+        result_max_error = max_error
+        reason = (
+            "pose deviation accepted for s exit: "
+            f"{pose_deviation_reason}; "
+            "torque-off stability verified; "
+            f"max step={settle_error:.3f} rad; "
+            f"target displacement={target_displacement:.3f} rad"
+        )
+
+    return RobotSleepResult(
+        robot_name=robot_name,
+        status=SleepStatus.SLEPT_VERIFIED,
+        max_error_rad=result_max_error,
+        reason=reason,
         phase="complete",
         torque_off_verified=True,
     )
@@ -383,7 +410,7 @@ def _verify_pose_samples(
     stop_requested: Callable[[], bool],
     tolerance: float,
     error_label: str,
-) -> tuple[float | None, str | None]:
+) -> tuple[float | None, str | None, bool]:
     maximum = 0.0
     for sample_index in range(1, sample_count + 1):
         health.wait_for_fresh(
@@ -400,18 +427,22 @@ def _verify_pose_samples(
             )
             error = _maximum_joint_error(positions, target)
         except (TypeError, ValueError) as exc:
-            return None, (
+            return (
+                None,
                 f"{error_label} sample {sample_index}/{sample_count} "
-                f"is invalid: {exc}"
+                f"is invalid: {exc}",
+                False,
             )
         maximum = max(maximum, error)
         if error > tolerance:
-            return maximum, (
+            return (
+                maximum,
                 f"{error_label} {error:.3f} rad exceeds "
                 f"{tolerance:.3f} rad at sample "
-                f"{sample_index}/{sample_count}"
+                f"{sample_index}/{sample_count}",
+                True,
             )
-    return maximum, None
+    return maximum, None, False
 
 
 def _verify_stable_samples(
