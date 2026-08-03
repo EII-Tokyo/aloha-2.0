@@ -362,8 +362,8 @@ def test_two_episodes_share_one_runtime_and_cleanup_once():
         ),
         next_index=lambda index: index + 1,
         initial_index=6,
-        final_cleanup=lambda seen_runtime, sleep: calls.append(
-            ("cleanup", seen_runtime, sleep)
+        final_cleanup=lambda seen_runtime, outcome: calls.append(
+            ("cleanup", seen_runtime, outcome)
         ),
     )
 
@@ -372,7 +372,7 @@ def test_two_episodes_share_one_runtime_and_cleanup_once():
         "startup",
         ("capture", runtime, 6),
         ("capture", runtime, 7),
-        ("cleanup", runtime, True),
+        ("cleanup", runtime, SessionOutcome.EXIT_DISCARD_AND_SLEEP),
     ]
 
 
@@ -388,8 +388,8 @@ def test_r_cleans_up_once_without_sleep():
         ),
         next_index=lambda index: pytest.fail("next_index must not run"),
         initial_index=3,
-        final_cleanup=lambda seen_runtime, sleep: calls.append(
-            ("cleanup", seen_runtime, sleep)
+        final_cleanup=lambda seen_runtime, outcome: calls.append(
+            ("cleanup", seen_runtime, outcome)
         ),
     )
 
@@ -397,11 +397,11 @@ def test_r_cleans_up_once_without_sleep():
     assert calls == [
         "startup",
         ("capture", runtime, 3),
-        ("cleanup", runtime, False),
+        ("cleanup", runtime, SessionOutcome.EXIT_SAVE_WITHOUT_SLEEP),
     ]
 
 
-def test_invalid_capture_result_cleans_up_once_with_sleep_and_raises_type_error():
+def test_invalid_capture_result_cleans_up_with_failure_outcome_and_raises():
     calls = []
     runtime = object()
     invalid_outcome = {"outcome": "continue"}
@@ -415,12 +415,14 @@ def test_invalid_capture_result_cleans_up_once_with_sleep_and_raises_type_error(
             capture_episode=lambda seen_runtime, index: invalid_outcome,
             next_index=lambda index: pytest.fail("next_index must not run"),
             initial_index=4,
-            final_cleanup=lambda seen_runtime, sleep: calls.append(
-                ("cleanup", seen_runtime, sleep)
+            final_cleanup=lambda seen_runtime, outcome: calls.append(
+                ("cleanup", seen_runtime, outcome)
             ),
         )
 
-    assert calls == [("cleanup", runtime, True)]
+    assert calls == [
+        ("cleanup", runtime, SessionOutcome.EXIT_FAILURE_AND_SLEEP)
+    ]
 
 
 def test_create_runtime_failure_propagates_without_final_cleanup():
@@ -438,7 +440,7 @@ def test_create_runtime_failure_propagates_without_final_cleanup():
             ),
             next_index=lambda index: pytest.fail("next_index must not run"),
             initial_index=0,
-            final_cleanup=lambda runtime, sleep: calls.append("cleanup"),
+            final_cleanup=lambda runtime, outcome: calls.append("cleanup"),
         )
 
     assert calls == ["startup"]
@@ -447,9 +449,9 @@ def test_create_runtime_failure_propagates_without_final_cleanup():
 def test_cleanup_failure_after_terminal_outcome_propagates():
     runtime = object()
 
-    def failing_cleanup(seen_runtime, sleep):
+    def failing_cleanup(seen_runtime, outcome):
         assert seen_runtime is runtime
-        assert sleep is True
+        assert outcome is SessionOutcome.EXIT_SAVE_AND_SLEEP
         raise RuntimeError("cleanup broke")
 
     with pytest.raises(RuntimeError, match="cleanup broke"):
@@ -464,8 +466,27 @@ def test_cleanup_failure_after_terminal_outcome_propagates():
         )
 
 
+def test_loop_exception_cleans_up_with_failure_outcome():
+    calls = []
+    runtime = object()
+
+    def fail_capture(_runtime, _index):
+        raise RuntimeError("capture broke")
+
+    with pytest.raises(RuntimeError, match="capture broke"):
+        run_continuous_session(
+            create_runtime=lambda: runtime,
+            capture_episode=fail_capture,
+            next_index=lambda index: index + 1,
+            initial_index=0,
+            final_cleanup=lambda seen, outcome: calls.append((seen, outcome)),
+        )
+
+    assert calls == [(runtime, SessionOutcome.EXIT_FAILURE_AND_SLEEP)]
+
+
 @pytest.mark.parametrize("failure_source", ["capture", "next_index"])
-def test_loop_exception_cleans_up_once_with_sleep_then_propagates(failure_source):
+def test_loop_exception_cleans_up_once_then_propagates(failure_source):
     calls = []
     runtime = object()
 
@@ -488,15 +509,17 @@ def test_loop_exception_cleans_up_once_with_sleep_then_propagates(failure_source
             capture_episode=capture_episode,
             next_index=next_index,
             initial_index=11,
-            final_cleanup=lambda seen_runtime, sleep: calls.append(
-                ("cleanup", seen_runtime, sleep)
+            final_cleanup=lambda seen_runtime, outcome: calls.append(
+                ("cleanup", seen_runtime, outcome)
             ),
         )
 
     expected = ["startup", ("capture", runtime, 11)]
     if failure_source == "next_index":
         expected.append(("next_index", 11))
-    expected.append(("cleanup", runtime, True))
+    expected.append(
+        ("cleanup", runtime, SessionOutcome.EXIT_FAILURE_AND_SLEEP)
+    )
     assert calls == expected
 
 
@@ -504,7 +527,7 @@ def test_loop_exception_cleans_up_once_with_sleep_then_propagates(failure_source
     "failure_type",
     [KeyboardInterrupt, SystemExit],
 )
-def test_process_base_exception_cleans_up_with_sleep_then_propagates(failure_type):
+def test_process_base_exception_cleans_up_with_failure_outcome(failure_type):
     calls = []
     runtime = object()
 
@@ -518,14 +541,14 @@ def test_process_base_exception_cleans_up_with_sleep_then_propagates(failure_typ
             capture_episode=capture_episode,
             next_index=lambda index: pytest.fail("next_index must not run"),
             initial_index=8,
-            final_cleanup=lambda seen_runtime, sleep: calls.append(
-                ("cleanup", seen_runtime, sleep)
+            final_cleanup=lambda seen_runtime, outcome: calls.append(
+                ("cleanup", seen_runtime, outcome)
             ),
         )
 
     assert calls == [
         ("capture", runtime, 8),
-        ("cleanup", runtime, True),
+        ("cleanup", runtime, SessionOutcome.EXIT_FAILURE_AND_SLEEP),
     ]
 
 
@@ -542,9 +565,9 @@ def test_cleanup_failure_does_not_mask_active_loop_exception(failure_source):
     def next_index(index):
         raise RuntimeError("index broke")
 
-    def failing_cleanup(seen_runtime, sleep):
+    def failing_cleanup(seen_runtime, outcome):
         assert seen_runtime is runtime
-        assert sleep is True
+        assert outcome is SessionOutcome.EXIT_FAILURE_AND_SLEEP
         raise DeliberateBaseException("cleanup base failure")
 
     expected_message = (
@@ -570,7 +593,7 @@ def test_logger_failure_does_not_mask_active_capture_exception():
     def failing_capture(seen_runtime, index):
         raise RuntimeError("capture remains primary")
 
-    def failing_cleanup(seen_runtime, sleep):
+    def failing_cleanup(seen_runtime, outcome):
         raise RuntimeError("cleanup is secondary")
 
     def failing_logger(_message):

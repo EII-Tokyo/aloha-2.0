@@ -165,7 +165,7 @@ def run_continuous_session(
     capture_episode: Callable[[RuntimeT, IndexT], SessionOutcome],
     next_index: Callable[[IndexT], IndexT],
     initial_index: IndexT,
-    final_cleanup: Callable[[RuntimeT, bool], Any],
+    final_cleanup: Callable[[RuntimeT, SessionOutcome], Any],
     logger: Logger = print,
 ) -> SessionOutcome:
     """Run episode captures inside one runtime and clean it up exactly once.
@@ -177,7 +177,7 @@ def run_continuous_session(
 
     runtime = create_runtime()
     index = initial_index
-    sleep_required = True
+    cleanup_outcome = SessionOutcome.EXIT_FAILURE_AND_SLEEP
     active_session_failure = False
     try:
         while True:
@@ -189,7 +189,7 @@ def run_continuous_session(
                     "expected SessionOutcome"
                 )
             if outcome is not SessionOutcome.CONTINUE_NEXT_EPISODE:
-                sleep_required = outcome.requires_sleep
+                cleanup_outcome = outcome
                 return outcome
             index = next_index(index)
     except BaseException:
@@ -197,7 +197,7 @@ def run_continuous_session(
         raise
     finally:
         try:
-            final_cleanup(runtime, sleep_required)
+            final_cleanup(runtime, cleanup_outcome)
         except BaseException as exc:
             if not active_session_failure:
                 raise
