@@ -120,6 +120,35 @@ def test_supervisor_returns_first_success_without_waiting_for_restart():
     assert waited == []
 
 
+def test_supervisor_preserves_pose_policy_across_fresh_child_retries():
+    report = safe_report()
+    recovery_ids = iter(["attempt-1", "attempt-2"])
+    policies = []
+
+    def run_attempt(**kwargs):
+        policies.append(kwargs["allow_pose_deviation"])
+        if kwargs["recovery_id"] == "attempt-1":
+            raise ExternalRecoveryError("first child exited")
+        return report
+
+    result = supervise_external_recovery(
+        session=ExternalRecoverySession(),
+        robot_name="aloha_stationary",
+        gravity_compensation_active=False,
+        allow_pose_deviation=True,
+        sleep_script=Path("/repo/scripts/sleep.py"),
+        retry_requested=lambda _timeout: False,
+        prepare_attempt=lambda _recovery_id: None,
+        wait_for_restart=lambda _recovery_id, _exc: None,
+        recovery_id_factory=lambda: next(recovery_ids),
+        run_attempt=run_attempt,
+        logger=lambda _message: None,
+    )
+
+    assert result is report
+    assert policies == [True, True]
+
+
 def test_supervisor_restarts_with_fresh_id_after_child_exit():
     report = safe_report()
     recovery_ids = iter(["attempt-1", "attempt-2"])
@@ -408,6 +437,24 @@ def test_explicit_gravity_state_is_forwarded_only_when_active():
     )
 
     assert process.command[-1] == "--gravity-compensation-active"
+
+
+def test_pose_deviation_policy_is_forwarded_only_when_enabled():
+    process = FakeProcess()
+
+    run_external_recovery(
+        session=ExternalRecoverySession(),
+        robot_name="aloha_stationary",
+        recovery_id="abc",
+        gravity_compensation_active=False,
+        allow_pose_deviation=True,
+        sleep_script=Path("/repo/scripts/sleep.py"),
+        process_factory=process_factory_for(process, []),
+        read_state=lambda: safe_payload(),
+        retry_requested=lambda _timeout: False,
+    )
+
+    assert process.command[-1] == "--allow-pose-deviation"
 
 
 @pytest.mark.parametrize(

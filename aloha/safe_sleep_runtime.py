@@ -53,6 +53,15 @@ def parse_sleep_args(
         help="Recovery ID supplied by a recorder fallback.",
     )
     parser.add_argument(
+        "--allow-pose-deviation",
+        action="store_true",
+        default=False,
+        help=(
+            "Recorder keyboard-s policy: record a finite sleep-pose "
+            "deviation but continue strict torque-off verification."
+        ),
+    )
+    parser.add_argument(
         "--fast-sleep",
         action="store_true",
         default=False,

@@ -23,6 +23,19 @@ def test_gravity_compensation_is_inactive_by_default():
 
     assert args.gravity_compensation_active is False
     assert args.skip_gravity_compensation is False
+    assert args.allow_pose_deviation is False
+
+
+def test_pose_deviation_policy_requires_explicit_cli_flag():
+    args = parse_sleep_args(
+        [
+            "--robot",
+            "aloha_stationary",
+            "--allow-pose-deviation",
+        ]
+    )
+
+    assert args.allow_pose_deviation is True
 
 
 def test_deprecated_skip_alias_keeps_gravity_inactive():
@@ -65,6 +78,7 @@ def test_manual_sleep_uses_dedicated_safe_sleep_floor():
 
     assert "SAFE_SLEEP_MIN_SECONDS" in source
     assert "minimum_seconds=SAFE_SLEEP_MIN_SECONDS" in source
+    assert "allow_pose_deviation=args.allow_pose_deviation" in source
 
 
 def test_inactive_gravity_never_calls_service():

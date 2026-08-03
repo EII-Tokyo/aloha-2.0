@@ -389,6 +389,7 @@ def main(argv=None) -> int:
                     moving_timeout=MOVING_TIMEOUT_SECONDS,
                     idle_timeout=IDLE_TIMEOUT_SECONDS,
                     stop_requested=lambda: False,
+                    allow_pose_deviation=args.allow_pose_deviation,
                     logger=logger,
                 ),
                 initialization_failures,

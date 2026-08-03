@@ -263,6 +263,7 @@ def run_external_recovery(
     session: ExternalRecoverySession,
     gravity_compensation_active: bool,
     sleep_script: Path,
+    allow_pose_deviation: bool = False,
     process_factory: Callable[..., object] = subprocess.Popen,
     read_state: Callable[[], dict] = read_safety_state,
     retry_requested: Callable[[float], bool],
@@ -286,6 +287,8 @@ def run_external_recovery(
     ]
     if gravity_compensation_active:
         command.append("--gravity-compensation-active")
+    if allow_pose_deviation:
+        command.append("--allow-pose-deviation")
     child_env = os.environ.copy()
     repository_root = str(sleep_script.resolve().parent.parent)
     inherited_pythonpath = child_env.get("PYTHONPATH")
@@ -450,6 +453,7 @@ def supervise_external_recovery(
     prepare_attempt: Callable[[str], None],
     wait_for_restart: Callable[[str, ExternalRecoveryError], None],
     session: ExternalRecoverySession,
+    allow_pose_deviation: bool = False,
     recovery_id_factory: Callable[[], str] = _new_recovery_id,
     run_attempt: Callable[..., SafeSleepReport] = run_external_recovery,
     logger: Callable[[str], None] = print,
@@ -482,6 +486,7 @@ def supervise_external_recovery(
                 robot_name=robot_name,
                 recovery_id=recovery_id,
                 gravity_compensation_active=gravity_compensation_active,
+                allow_pose_deviation=allow_pose_deviation,
                 sleep_script=sleep_script,
                 retry_requested=retry_requested,
                 session=session,
