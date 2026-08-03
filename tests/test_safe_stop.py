@@ -117,13 +117,17 @@ def test_termination_is_blocked_during_unsafe_hold():
 
 
 def test_s_requests_explicit_retry_during_unsafe_hold():
-    controller, *_ = make_controller()
+    controller, *_, logs = make_controller()
     controller.enter_unsafe_hold()
 
     controller.request_from_s()
 
     assert controller.wait_for_safety_retry(timeout=0.0)
     assert not controller.wait_for_safety_retry(timeout=0.0)
+    assert logs == [
+        "\n[s] UNSAFE_HOLD 显式重试已请求；"
+        "将重试当前独立进程或启动全新 safe-sleep。"
+    ]
 
 
 def test_safety_state_is_published_atomically(tmp_path):
@@ -207,7 +211,11 @@ def test_s_requests_main_thread_interrupt_without_skipping_sleep():
     assert stop_no_save.is_set()
     assert not skip_sleep.is_set()
     assert interrupts == ["interrupt"]
-    assert any("[s]" in message for message in logs)
+    assert logs[0] == (
+        "\n[s] 已收到：停止采集并丢弃当前未完成 episode；"
+        "随后启动独立 safe-sleep。"
+    )
+    assert logs[1:] == ["\n[s] 安全停止已在进行，忽略重复请求。"]
 
 
 def test_s_cancels_a_pending_save_request():
@@ -234,7 +242,10 @@ def test_deferred_s_dominates_pending_save_without_interrupting_main():
     assert not stop_and_save.is_set()
     assert not skip_sleep.is_set()
     assert interrupts == []
-    assert any("安全停止" in message for message in logs)
+    assert logs == [
+        "\n[s] 已收到：停止采集并丢弃当前未完成 episode；"
+        "随后启动独立 safe-sleep。"
+    ]
 
 
 def test_deferred_s_is_idempotent_and_later_calls_do_not_wake_main():
@@ -772,6 +783,27 @@ def test_recorder_owns_ros_signals_and_always_externalizes_recovery():
     assert "supervise_external_recovery" in source
     assert "context_ok=False" in finalizer
     assert "recover_robots_to_sleep" not in finalizer
+    assert "SIGUSR1" not in main
+
+
+def test_recorder_main_wires_exact_outcome_worker_and_bounded_shutdown():
+    source = RECORDER.read_text(encoding="utf-8")
+    main = source.split("def main(", 1)[1].split(
+        'if __name__ == "__main__":',
+        1,
+    )[0]
+
+    assert "final_cleanup=lambda runtime, outcome:" in main
+    assert "outcome=outcome" in main
+    assert "save_worker=save_worker" in main
+    assert "robot_name=robot_base" in main
+    assert "gravity_compensation_active=(" in main
+    assert "sleep_required=" not in main
+    assert "save_worker.shutdown(" in main
+    assert "timeout=SAVE_ABORT_TIMEOUT_SECONDS" in main
+    assert "raise_failure=not session_failed" in main
+    assert "except BaseException as shutdown_error:" in main
+    assert "[保存] 后台 worker 收尾失败" in main
 
 
 def test_recorder_wires_staging_validation_and_continuous_session():

@@ -1,3 +1,4 @@
+import io
 import os
 import pty
 import termios
@@ -52,3 +53,21 @@ def test_listener_reads_multiple_keys_and_restores_terminal_on_program_exit():
         slave.close()
         os.close(slave_fd)
         os.close(master_fd)
+
+
+def test_non_tty_disables_hotkeys_without_instructing_operator_to_press_s():
+    logs = []
+    received = []
+
+    run_keyboard_listener(
+        threading.Event(),
+        received.append,
+        stdin=io.StringIO("s"),
+        logger=logs.append,
+    )
+
+    assert received == []
+    assert logs == [
+        "[keyboard] stdin is not a TTY; keyboard hotkeys disabled for this run."
+    ]
+    assert all("按 s" not in message for message in logs)

@@ -146,8 +146,8 @@ class SafeStopController:
             if self._unsafe_hold:
                 self._safety_retry.set()
                 self._logger(
-                    "\n[s] UNSAFE_HOLD 显式重试已请求；仅重新检查并回收"
-                    "已有新鲜反馈的机械臂。"
+                    "\n[s] UNSAFE_HOLD 显式重试已请求；"
+                    "将重试当前独立进程或启动全新 safe-sleep。"
                 )
                 return
             self._request_no_save_locked("s", wake_main=wake_main)
@@ -180,9 +180,16 @@ class SafeStopController:
         self._skip_sleep.clear()
         self._stop_and_save.clear()
         self._stop_no_save.set()
-        self._logger(
-            f"\n[{source}] 请求安全停止：不保存数据，随后回到 sleep 位并退出..."
-        )
+        if source == "s":
+            self._logger(
+                "\n[s] 已收到：停止采集并丢弃当前未完成 episode；"
+                "随后启动独立 safe-sleep。"
+            )
+        else:
+            self._logger(
+                f"\n[{source}] 请求安全停止：不保存数据，"
+                "随后回到 sleep 位并退出..."
+            )
         if wake_main:
             self._interrupt_main()
 

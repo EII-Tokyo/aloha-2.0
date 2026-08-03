@@ -2948,15 +2948,12 @@ def main(args: Dict[str, any]) -> None:
                     start_index=index + 1,
                 ),
                 initial_index=initial_episode_idx,
-                final_cleanup=lambda runtime, sleep_required: (
+                final_cleanup=lambda runtime, outcome: (
                     finalize_recorder_runtime(
                         runtime,
-                        sleep_required=sleep_required,
+                        outcome=outcome,
+                        save_worker=save_worker,
                         robot_name=robot_base,
-                        safe_sleep_positions=config.get(
-                            "safe_sleep_positions",
-                            {},
-                        ),
                         gravity_compensation_active=(
                             gravity_compensation
                         ),
@@ -2973,7 +2970,19 @@ def main(args: Dict[str, any]) -> None:
         if kb_thread.is_alive():
             print("[keyboard] 警告：监听线程未在 1 秒内退出。")
         print("[保存] 等待后台 worker 完成已接收的 episode...")
-        save_worker.shutdown(raise_failure=not session_failed)
+        try:
+            save_worker.shutdown(
+                timeout=SAVE_ABORT_TIMEOUT_SECONDS,
+                raise_failure=not session_failed,
+            )
+        except BaseException as shutdown_error:
+            if not session_failed:
+                raise
+            bounded_best_effort_log(
+                print,
+                "[保存] 后台 worker 收尾失败（会话已有错误）: "
+                f"{type(shutdown_error).__name__}: {shutdown_error}",
+            )
 
 
 if __name__ == "__main__":

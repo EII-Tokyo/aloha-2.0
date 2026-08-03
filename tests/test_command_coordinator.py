@@ -10,7 +10,7 @@ from aloha.record_trigger import (
 from aloha.safe_stop import SafeStopController
 
 
-def make_coordinator():
+def make_coordinator(*, logger=lambda _message: None):
     lock = threading.RLock()
     events = RecordingEvents.create()
     interrupts = []
@@ -21,7 +21,7 @@ def make_coordinator():
         events.skip_sleep,
         lock=lock,
         interrupt_main=lambda: interrupts.append("interrupt"),
-        logger=lambda _message: None,
+        logger=logger,
     )
     coordinator = RecorderCommandCoordinator(trigger, safe_stop, lock=lock)
     assert trigger.complete_preparation() is True
@@ -102,6 +102,21 @@ def test_s_while_recording_still_wakes_main():
 
     assert events.stop_no_save.is_set()
     assert interrupts == ["interrupt"]
+
+
+def test_s_routes_authoritative_discard_then_standalone_sleep_message():
+    logs = []
+    events, _, _, coordinator, interrupts = make_coordinator(
+        logger=logs.append
+    )
+    coordinator.request_no_save_from_s()
+
+    assert events.stop_no_save.is_set()
+    assert interrupts == ["interrupt"]
+    assert logs == [
+        "\n[s] 已收到：停止采集并丢弃当前未完成 episode；"
+        "随后启动独立 safe-sleep。"
+    ]
 
 
 def test_d_holds_shared_lock_until_transition_so_concurrent_m_cannot_pass():
