@@ -218,13 +218,21 @@ def _sleep_one_robot(
             f"{robot_name} HOME and sleep pose lengths do not match"
         )
 
+    prepare_robot(robot_name, robot)
+    health.wait_for_fresh(
+        {robot_name},
+        consecutive=3,
+        max_age=moving_timeout,
+        timeout=gate_timeout,
+        stop_requested=stop_requested,
+    )
+
     with health.arm_scope(
         {robot_name},
         phase=f"safe_sleep:{robot_name}",
         max_age=moving_timeout,
         latch_global=False,
     ) as scope:
-        prepare_robot(robot_name, robot)
         scope.raise_if_faulted()
 
         current = tuple(float(value) for value in read_positions(robot))
