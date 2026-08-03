@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+import aloha.local_pedal as local_pedal
 from aloha.local_pedal import (
     FootPedalEventDecoder,
     FootPedalListener,
@@ -282,6 +283,35 @@ def test_listener_close_still_closes_when_explicit_release_fails():
     assert any("release failed" in message for message in logs)
 
 
+def test_listener_thread_start_failure_releases_and_closes(monkeypatch):
+    calls = []
+
+    class FailingThread:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread unavailable")
+
+    monkeypatch.setattr(local_pedal.threading, "Thread", FailingThread)
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda _path, _flags: 43,
+        grab_device=lambda fd: calls.append(("grab", fd)),
+        release_device=lambda fd: calls.append(("release", fd)),
+        close_device=lambda fd: calls.append(("close", fd)),
+        logger=lambda _message: None,
+    )
+
+    with pytest.raises(RuntimeError, match="thread unavailable"):
+        listener.start()
+
+    assert calls == [("grab", 43), ("release", 43), ("close", 43)]
+    assert listener._descriptor is None
+    assert listener._thread is None
+
+
 def test_listener_close_is_bounded_while_device_is_idle():
     read_fd, write_fd = os.pipe()
     listener = make_pipe_listener(
@@ -335,6 +365,10 @@ def test_two_pedal_presses_share_recording_trigger_controller():
 
 def test_recorder_owns_local_pedal_listener_for_b_mode():
     source = RECORDER.read_text(encoding="utf-8")
+    failure_handler = source.split(
+        "def _handle_pedal_failure(",
+        1,
+    )[1].split("def _handle_b_trigger(", 1)[0]
 
     assert "from contextlib import nullcontext" in source
     assert "DEFAULT_PEDAL_PATH" in source
@@ -349,6 +383,7 @@ def test_recorder_owns_local_pedal_listener_for_b_mode():
     assert "on_failure=_handle_pedal_failure" in source
     assert 'coordinator.request_no_save(source="foot-pedal-failure")' in source
     assert "run_keyboard_listener(" in source
+    assert "print(" not in failure_handler
 
 
 def test_recorder_wires_pedal_debounce_option():

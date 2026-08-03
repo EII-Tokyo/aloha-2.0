@@ -701,10 +701,6 @@ def _signal_handler(sig, frame):
 
 
 def _handle_pedal_failure(error: BaseException) -> None:
-    print(
-        "\n[foot-pedal] runtime device failure; "
-        f"requesting no-save safe stop: {error}"
-    )
     coordinator = _COMMAND_COORDINATOR
     if coordinator is None:
         _SAFE_STOP_CONTROLLER.request_no_save(

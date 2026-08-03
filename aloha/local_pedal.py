@@ -161,16 +161,31 @@ class FootPedalListener:
             self._descriptor = descriptor
             self._failure_reported = False
             self._stop.clear()
-            self._logger(
-                f"[foot-pedal] exclusive device acquired: {self.path}"
-            )
-            self._thread = threading.Thread(
-                target=self._run,
-                args=(descriptor,),
-                name="aloha-local-foot-pedal",
-                daemon=True,
-            )
-            self._thread.start()
+            try:
+                self._logger(
+                    f"[foot-pedal] exclusive device acquired: {self.path}"
+                )
+                self._thread = threading.Thread(
+                    target=self._run,
+                    args=(descriptor,),
+                    name="aloha-local-foot-pedal",
+                    daemon=True,
+                )
+                self._thread.start()
+            except BaseException:
+                self._stop.set()
+                self._thread = None
+                self._descriptor = None
+                try:
+                    self._release_device(descriptor)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        self._close_device(descriptor)
+                    except OSError:
+                        pass
+                raise
         return self
 
     def close(self) -> None:
