@@ -1,5 +1,7 @@
-from types import SimpleNamespace
+import importlib.util
 from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -15,6 +17,51 @@ from aloha.safe_sleep import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SLEEP_SCRIPT = ROOT / "scripts" / "sleep.py"
+
+
+def load_standalone_sleep(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "aloha.robot_utils",
+        SimpleNamespace(
+            get_arm_joint_positions=lambda _robot: [],
+            load_yaml_file=lambda *_args, **_kwargs: {},
+        ),
+    )
+    for package_name in (
+        "interbotix_common_modules",
+        "interbotix_common_modules.common_robot",
+        "interbotix_xs_modules",
+        "interbotix_xs_modules.xs_robot",
+    ):
+        package = ModuleType(package_name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, package_name, package)
+    robot_module = ModuleType(
+        "interbotix_common_modules.common_robot.robot"
+    )
+    robot_module.create_interbotix_global_node = lambda *_args: None
+    robot_module.robot_shutdown = lambda *_args: None
+    robot_module.robot_startup = lambda *_args: None
+    monkeypatch.setitem(
+        sys.modules,
+        "interbotix_common_modules.common_robot.robot",
+        robot_module,
+    )
+    arm_module = ModuleType("interbotix_xs_modules.xs_robot.arm")
+    arm_module.InterbotixManipulatorXS = object
+    monkeypatch.setitem(
+        sys.modules,
+        "interbotix_xs_modules.xs_robot.arm",
+        arm_module,
+    )
+    spec = importlib.util.spec_from_file_location(
+        "standalone_sleep_for_test",
+        SLEEP_SCRIPT,
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def snapshot(name, *, valid=True, age=0.01):
@@ -997,6 +1044,214 @@ def test_torque_off_failure_is_reported_and_not_verified():
     assert "torque service failed" in result.reason
 
 
+def test_gripper_restore_forwards_follower_profiles_with_one_timeout(
+    monkeypatch,
+):
+    sleep_script = load_standalone_sleep(monkeypatch)
+    robots = {
+        "follower_left": object(),
+        "follower_right": object(),
+    }
+    mode_calls = []
+    profiles = {
+        "follower_left": ("velocity", 50, 10),
+        "follower_right": ("velocity", 0, 0),
+    }
+
+    def configure_follower(
+        robot_name,
+        robot,
+        *,
+        set_operating_modes,
+    ):
+        profile_type, velocity, acceleration = profiles[robot_name]
+        set_operating_modes(
+            robot,
+            "single",
+            "gripper",
+            "current_based_position",
+            profile_type=profile_type,
+            profile_velocity=velocity,
+            profile_acceleration=acceleration,
+        )
+
+    def restore_idle(
+        robots,
+        *,
+        configure_follower_gripper,
+        torque_enable,
+        logger,
+    ):
+        del torque_enable, logger
+        for robot_name, robot in robots.items():
+            configure_follower_gripper(robot_name, robot)
+
+    sleep_script._restore_post_session_grippers(
+        robots,
+        logger=lambda _message: None,
+        configure_follower=configure_follower,
+        restore_idle=restore_idle,
+        set_modes=lambda *args, **kwargs: mode_calls.append(
+            (args, kwargs)
+        ),
+    )
+
+    assert mode_calls == [
+        (
+            (
+                robots["follower_left"],
+                "single",
+                "gripper",
+                "current_based_position",
+            ),
+            {
+                "timeout_sec": sleep_script.SERVICE_TIMEOUT_SECONDS,
+                "profile_type": "velocity",
+                "profile_velocity": 50,
+                "profile_acceleration": 10,
+            },
+        ),
+        (
+            (
+                robots["follower_right"],
+                "single",
+                "gripper",
+                "current_based_position",
+            ),
+            {
+                "timeout_sec": sleep_script.SERVICE_TIMEOUT_SECONDS,
+                "profile_type": "velocity",
+                "profile_velocity": 0,
+                "profile_acceleration": 0,
+            },
+        ),
+    ]
+
+
+def test_gripper_restore_uses_real_idle_policy_and_torque_order(
+    monkeypatch,
+):
+    sleep_script = load_standalone_sleep(monkeypatch)
+    robots = {
+        "leader_left": object(),
+        "follower_left": object(),
+        "leader_right": object(),
+        "follower_right": object(),
+    }
+    events = []
+
+    def configure_follower(
+        robot_name,
+        _robot,
+        *,
+        set_operating_modes,
+    ):
+        del set_operating_modes
+        events.append(("configure", robot_name))
+
+    sleep_script._restore_post_session_grippers(
+        robots,
+        logger=lambda message: events.append(("log", message)),
+        configure_follower=configure_follower,
+        set_torque=lambda robot, command_type, name, enabled, **kwargs: (
+            events.append(
+                (
+                    "torque",
+                    robot,
+                    command_type,
+                    name,
+                    enabled,
+                    kwargs,
+                )
+            )
+        ),
+    )
+
+    timeout = {"timeout_sec": sleep_script.SERVICE_TIMEOUT_SECONDS}
+    assert events == [
+        (
+            "torque",
+            robots["leader_left"],
+            "single",
+            "gripper",
+            False,
+            timeout,
+        ),
+        ("configure", "follower_left"),
+        (
+            "torque",
+            robots["follower_left"],
+            "single",
+            "gripper",
+            True,
+            timeout,
+        ),
+        (
+            "torque",
+            robots["leader_right"],
+            "single",
+            "gripper",
+            False,
+            timeout,
+        ),
+        ("configure", "follower_right"),
+        (
+            "torque",
+            robots["follower_right"],
+            "single",
+            "gripper",
+            True,
+            timeout,
+        ),
+    ]
+
+
+@pytest.mark.parametrize("failure", ["mode", "torque"])
+def test_gripper_restore_failure_logs_before_safe_publish(
+    monkeypatch,
+    failure,
+):
+    sleep_script = load_standalone_sleep(monkeypatch)
+    events = []
+    report = object()
+    robots = {
+        "follower_left" if failure == "mode" else "leader_left": (
+            object()
+        )
+    }
+
+    def set_modes(*_args, **_kwargs):
+        events.append("restore")
+        raise RuntimeError("mode unavailable")
+
+    def set_torque(*_args, **_kwargs):
+        events.append("restore")
+        raise RuntimeError("torque unavailable")
+
+    def restore_grippers(robots, logger):
+        sleep_script._restore_post_session_grippers(
+            robots,
+            logger,
+            set_modes=set_modes,
+            set_torque=set_torque,
+        )
+
+    sleep_script._publish_safe_recovery(
+        report,
+        robots,
+        lambda message: events.append(("log", message)),
+        lambda state, *, report: events.append(
+            ("publish", state, report)
+        ),
+        restore_grippers=restore_grippers,
+    )
+
+    assert events[0] == "restore"
+    assert events[1][0] == "log"
+    assert failure in events[1][1]
+    assert events[2] == ("publish", "SAFE_TO_STOP", report)
+
+
 def test_manual_sleep_uses_isolated_recovery_and_fails_closed():
     source = SLEEP_SCRIPT.read_text(encoding="utf-8")
 
@@ -1010,44 +1265,26 @@ def test_manual_sleep_uses_isolated_recovery_and_fails_closed():
     assert "gravity_compensation_active=" in source
     assert '"safe_sleep_positions"' in source
     assert "torque_off_robot=" in source
-    assert "restore_gripper_idle_modes(" in source
-    assert "def configure_follower_gripper(" in source
-    set_mode_adapter = source[
-        source.index("def set_gripper_operating_modes("):
-        source.index("def configure_follower_gripper(")
+    assert "_restore_post_session_grippers(" in source
+    publish_helper = source[
+        source.index("def _publish_safe_recovery("):
+        source.index("def _expected_joint_state_names(")
     ]
-    assert "set_operating_modes_with_timeout(" in set_mode_adapter
-    assert "timeout_sec=SERVICE_TIMEOUT_SECONDS" in set_mode_adapter
-    assert "**profile_kwargs" in set_mode_adapter
-    configure_adapter = source[
-        source.index("def configure_follower_gripper("):
-        source.index("def torque_gripper(")
-    ]
-    assert "configure_follower_gripper_mode(" in configure_adapter
-    assert (
-        "set_operating_modes=set_gripper_operating_modes"
-        in configure_adapter
+    restore_idle = publish_helper.index("restore_grippers(robots, logger)")
+    safe_publish = publish_helper.index(
+        'publish_state("SAFE_TO_STOP"'
     )
-    torque_adapter = source[
-        source.index("def torque_gripper("):
-        source.index("recovery_attempt = 0")
-    ]
-    assert "torque_enable_with_timeout(" in torque_adapter
-    assert "timeout_sec=SERVICE_TIMEOUT_SECONDS" in torque_adapter
-    restore_idle = source.index("restore_gripper_idle_modes(")
-    safe_publish = source.index('publish_state("SAFE_TO_STOP"')
-    restore_block = source[restore_idle:safe_publish]
-    assert (
-        "configure_follower_gripper=configure_follower_gripper"
-        in restore_block
+    assert restore_idle < safe_publish
+    safe_handoff = source.index(
+        "_publish_safe_recovery(",
+        source.index("def main("),
     )
-    assert "torque_enable=torque_gripper" in restore_block
     owner_grace = source.index(
         "SAFE_STATE_OWNER_GRACE_SECONDS",
-        safe_publish,
+        safe_handoff,
     )
     shutdown = source.index("robot_shutdown(node)", owner_grace)
-    assert restore_idle < safe_publish < owner_grace < shutdown
+    assert safe_handoff < owner_grace < shutdown
     assert "recover_robots_to_sleep" in source
     assert "sleep_arms" not in source
     assert "for robot_name, result in report.results.items()" in source

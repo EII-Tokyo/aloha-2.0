@@ -59,6 +59,73 @@ RECOVERY_LOG_MAX_BYTES = 1_000_000
 SAFE_STATE_OWNER_GRACE_SECONDS = 2.0
 
 
+def _restore_post_session_grippers(
+    robots,
+    logger,
+    *,
+    configure_follower=configure_follower_gripper_mode,
+    restore_idle=restore_gripper_idle_modes,
+    set_modes=set_operating_modes_with_timeout,
+    set_torque=torque_enable_with_timeout,
+    timeout_seconds=SERVICE_TIMEOUT_SECONDS,
+):
+    def set_gripper_operating_modes(
+        robot,
+        command_type,
+        name,
+        mode,
+        *,
+        profile_type="velocity",
+        profile_velocity=0,
+        profile_acceleration=0,
+    ):
+        set_modes(
+            robot,
+            command_type,
+            name,
+            mode,
+            timeout_sec=timeout_seconds,
+            profile_type=profile_type,
+            profile_velocity=profile_velocity,
+            profile_acceleration=profile_acceleration,
+        )
+
+    def configure_follower_gripper(robot_name, robot):
+        configure_follower(
+            robot_name,
+            robot,
+            set_operating_modes=set_gripper_operating_modes,
+        )
+
+    def torque_gripper(robot, command_type, name, enabled):
+        set_torque(
+            robot,
+            command_type,
+            name,
+            enabled,
+            timeout_sec=timeout_seconds,
+        )
+
+    restore_idle(
+        robots,
+        configure_follower_gripper=configure_follower_gripper,
+        torque_enable=torque_gripper,
+        logger=logger,
+    )
+
+
+def _publish_safe_recovery(
+    report,
+    robots,
+    logger,
+    publish_state,
+    *,
+    restore_grippers=_restore_post_session_grippers,
+):
+    restore_grippers(robots, logger)
+    publish_state("SAFE_TO_STOP", report=report)
+
+
 def _expected_joint_state_names(robot) -> set[str]:
     expected = set(robot.arm.group_info.joint_names)
     expected.update(robot.gripper.gripper_info.joint_names)
@@ -242,38 +309,6 @@ def main(argv=None) -> int:
                 timeout_sec=SERVICE_TIMEOUT_SECONDS,
             )
 
-        def set_gripper_operating_modes(
-            robot,
-            command_type,
-            name,
-            mode,
-            **profile_kwargs,
-        ):
-            set_operating_modes_with_timeout(
-                robot,
-                command_type,
-                name,
-                mode,
-                timeout_sec=SERVICE_TIMEOUT_SECONDS,
-                **profile_kwargs,
-            )
-
-        def configure_follower_gripper(robot_name, robot):
-            configure_follower_gripper_mode(
-                robot_name,
-                robot,
-                set_operating_modes=set_gripper_operating_modes,
-            )
-
-        def torque_gripper(robot, command_type, name, enabled):
-            torque_enable_with_timeout(
-                robot,
-                command_type,
-                name,
-                enabled,
-                timeout_sec=SERVICE_TIMEOUT_SECONDS,
-            )
-
         recovery_attempt = 0
 
         def recover():
@@ -377,13 +412,12 @@ def main(argv=None) -> int:
             )
             _print_report(report, logger)
 
-        restore_gripper_idle_modes(
+        _publish_safe_recovery(
+            report,
             robots,
-            configure_follower_gripper=configure_follower_gripper,
-            torque_enable=torque_gripper,
-            logger=logger,
+            logger,
+            publish_state,
         )
-        publish_state("SAFE_TO_STOP", report=report)
         time.sleep(SAFE_STATE_OWNER_GRACE_SECONDS)
         health.stop()
         del health_subscriptions
