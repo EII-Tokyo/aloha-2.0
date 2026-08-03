@@ -477,52 +477,26 @@ def test_attempt_cleanup_is_local_and_process_cleanup_is_finalized_once():
     assert "robot_shutdown()" not in capture
 
     begin = finalizer.index("_SAFE_STOP_CONTROLLER.begin_cleanup()")
-    recovery = finalizer.index("report = recover(runtime=runtime)", begin)
-    unsafe_gate = finalizer.index("if not report.safe_to_stop:", recovery)
-    safe_state = finalizer.index(
-        'publish_owned_state("SAFE_TO_STOP"',
-        unsafe_gate,
-    )
-    restore_idle = finalizer.index(
-        "_restore_post_session_gripper_idle_modes(",
-        safe_state,
-    )
-    health_stop = finalizer.index("runtime.health.stop()", restore_idle)
-    camera_close = finalizer.index(
-        "runtime.camera_runtime.close()",
-        health_stop,
-    )
-    shutdown = finalizer.index("robot_shutdown()", camera_close)
-    assert (
-        begin
-        < recovery
-        < unsafe_gate
-        < safe_state
-        < restore_idle
-        < health_stop
-        < camera_close
-        < shutdown
-    )
-    assert 'publish_owned_state("UNSAFE_HOLD"' in finalizer
-    assert "return report" in finalizer[unsafe_gate:safe_state]
+    drain = finalizer.index("save_worker.drain()", begin)
+    quiesce = finalizer.index("_quiesce_recorder_runtime(runtime)", drain)
+    supervise = finalizer.index("report = supervise_recovery(", quiesce)
+    assert begin < drain < quiesce < supervise
+    assert "recover_robots_to_sleep" not in finalizer
+    assert "_restore_post_session_gripper_idle_modes" not in finalizer
 
 
-def test_recorder_keeps_safe_state_owner_live_before_shutdown():
+def test_recorder_handoff_state_is_owned_by_short_recorder_lease():
     source = RECORDER.read_text(encoding="utf-8")
     finalizer = source.split("def finalize_recorder_runtime(", 1)[1].split(
         "def capture_one_episode(",
         1,
     )[0]
 
-    safe_publish = finalizer.index(
-        'publish_owned_state("SAFE_TO_STOP"'
-    )
-    grace = finalizer.index(
-        "owner_grace_sleep(owner_grace_seconds)",
-        safe_publish,
-    )
-    shutdown = finalizer.index("robot_shutdown()", grace)
-    assert safe_publish < grace < shutdown
+    assert "RecoveryIdentity(" in finalizer
+    assert 'source="recorder"' in finalizer
+    assert '"EXTERNAL_RECOVERY_REQUIRED"' in finalizer
+    assert 'publish_for_lease(lease, "UNSAFE_HOLD")' in finalizer
+    assert finalizer.count("lease.release()") == 2
 
 
 def test_main_wires_proceed_separately_from_confirmed_overwrite_authority():
@@ -629,7 +603,7 @@ def test_motor_diagnostics_are_opt_in_bounded_and_role_aware():
     assert 'args.get("motor6_diagnostics_rate_hz", 0.5)' in source
 
 
-def test_pre_sleep_paths_use_in_process_isolated_recovery():
+def test_recorder_finalizer_uses_only_standalone_sleep_recovery():
     source = RECORDER.read_text(encoding="utf-8")
     accepted_pre_sleep = source.split(
         'print("[pre-sleep] leaders detected:"',
@@ -640,7 +614,9 @@ def test_pre_sleep_paths_use_in_process_isolated_recovery():
     assert "_set_operating_modes_bounded(" in accepted_pre_sleep
     assert "_torque_on_bounded(" in accepted_pre_sleep
     assert "def _run_sleep_pose(" not in source
-    assert "recover_robots_to_sleep(" in source
+    assert "recover_robots_to_sleep(" not in source
+    assert "supervise_external_recovery" in source
+    assert 'Path(__file__).with_name("sleep.py")' in source
     assert "subprocess.run(" not in source
 
 
@@ -753,17 +729,17 @@ def test_robot_runtime_lifecycle_is_process_scoped():
     assert runtime_factory.count("make_real_env(") == 1
     assert runtime_factory.count("robot_startup(") == 1
     assert "_SAFE_STOP_CONTROLLER.begin_cleanup()" in runtime_finalizer
-    assert "report = recover(runtime=runtime)" in runtime_finalizer
-    assert 'publish_owned_state("UNSAFE_HOLD"' in runtime_finalizer
-    assert 'publish_owned_state("SAFE_TO_STOP"' in runtime_finalizer
-    assert "robot_shutdown()" in runtime_finalizer
+    assert "save_worker.drain()" in runtime_finalizer
+    assert "_quiesce_recorder_runtime(runtime)" in runtime_finalizer
+    assert "report = supervise_recovery(" in runtime_finalizer
+    assert "recover_robots_to_sleep" not in runtime_finalizer
 
     for process_scoped_call in (
         "create_interbotix_global_node(",
         "make_real_env(",
         "robot_startup(",
         "_SAFE_STOP_CONTROLLER.begin_cleanup()",
-        "recover(runtime=runtime)",
+        "supervise_recovery(",
         "robot_shutdown()",
     ):
         assert process_scoped_call not in capture
@@ -772,7 +748,7 @@ def test_robot_runtime_lifecycle_is_process_scoped():
     assert main.count("finalize_recorder_runtime(") == 1
 
 
-def test_recorder_owns_ros_signals_and_gates_invalid_context():
+def test_recorder_owns_ros_signals_and_always_externalizes_recovery():
     source = RECORDER.read_text(encoding="utf-8")
     main = source.split("def main(", 1)[1].split(
         'if __name__ == "__main__":',
@@ -786,14 +762,10 @@ def test_recorder_owns_ros_signals_and_gates_invalid_context():
     assert "SignalHandlerOptions.NO" in main
     assert "initialize_ros_context(" in main
     assert "RecoveryLease.acquire" in finalizer
-    assert "if context_ok():" in finalizer
     assert "EXTERNAL_RECOVERY_REQUIRED" in finalizer
-    assert "run_external_recovery(" in source
-    invalid_branch = finalizer.split(
-        "        else:\n            publish_owned_state",
-        1,
-    )[1]
-    assert "recover(runtime=runtime" not in invalid_branch
+    assert "supervise_external_recovery" in source
+    assert "context_ok=False" in finalizer
+    assert "recover_robots_to_sleep" not in finalizer
 
 
 def test_recorder_wires_staging_validation_and_continuous_session():

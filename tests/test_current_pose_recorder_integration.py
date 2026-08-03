@@ -165,33 +165,6 @@ def test_opening_defaults_preserve_official_floor_and_speed_limit():
     assert recorder._OPENING_MAX_JOINT_SPEED == 0.4
 
 
-def test_recorder_recovery_uses_two_seconds_but_opening_stays_four(
-    monkeypatch,
-):
-    recorder = load_recorder()
-    captured = {}
-    expected_report = SafeSleepReport(results={})
-    monkeypatch.setattr(
-        recorder,
-        "recover_robots_to_sleep",
-        lambda **kwargs: captured.update(kwargs) or expected_report,
-    )
-    runtime = recorder.RecorderRuntime(
-        node=object(),
-        env=SimpleNamespace(robots={}),
-        health=object(),
-        health_subscriptions=[],
-        dt=0.02,
-    )
-
-    report = recorder._recover_runtime_to_sleep(runtime=runtime)
-
-    assert report is expected_report
-    assert captured["minimum_seconds"] == 2.0
-    assert captured["max_joint_speed"] == 0.4
-    assert recorder._OPENING_HOME_MIN_SECONDS == 4.0
-
-
 def test_opening_gate_rejects_a_previously_latched_health_fault():
     recorder = load_recorder()
     health = SimpleNamespace(
@@ -361,310 +334,6 @@ def test_runtime_creation_injects_isolated_image_recorder(monkeypatch):
         "config": {"fps": 50, "base": False},
         "context": node.context,
     }) in calls
-
-
-def test_finalizer_closes_camera_after_health_before_robot_shutdown(
-    monkeypatch,
-):
-    recorder = load_recorder()
-    calls = []
-    runtime = fake_finalizer_runtime()
-    runtime.health.stop = lambda: calls.append("health_stop")
-    runtime.camera_runtime = SimpleNamespace(
-        close=lambda: calls.append("camera_close"),
-    )
-    monkeypatch.setattr(
-        recorder,
-        "_SAFE_STOP_CONTROLLER",
-        SimpleNamespace(begin_cleanup=lambda: None),
-    )
-    monkeypatch.setattr(
-        recorder,
-        "_restore_post_session_gripper_idle_modes",
-        lambda _robots: None,
-    )
-    monkeypatch.setattr(
-        recorder,
-        "robot_shutdown",
-        lambda: calls.append("robot_shutdown"),
-    )
-
-    recorder.finalize_recorder_runtime(
-        runtime,
-        sleep_required=True,
-        recover_to_sleep=lambda **_kwargs: sleep_report(safe=True),
-        publish_state=lambda *_args, **_kwargs: None,
-        context_ok=lambda: True,
-        owner_grace_sleep=lambda _seconds: None,
-    )
-
-    assert calls[-3:] == [
-        "health_stop",
-        "camera_close",
-        "robot_shutdown",
-    ]
-
-
-def test_finalizer_still_shuts_robot_down_when_camera_close_fails(
-    monkeypatch,
-):
-    recorder = load_recorder()
-    calls = []
-    runtime = fake_finalizer_runtime()
-
-    def fail_camera_close():
-        calls.append("camera_close")
-        raise RuntimeError("camera close failed")
-
-    runtime.camera_runtime = SimpleNamespace(close=fail_camera_close)
-    monkeypatch.setattr(
-        recorder,
-        "_SAFE_STOP_CONTROLLER",
-        SimpleNamespace(begin_cleanup=lambda: None),
-    )
-    monkeypatch.setattr(
-        recorder,
-        "_restore_post_session_gripper_idle_modes",
-        lambda _robots: None,
-    )
-    monkeypatch.setattr(
-        recorder,
-        "robot_shutdown",
-        lambda: calls.append("robot_shutdown"),
-    )
-
-    with pytest.raises(RuntimeError, match="camera close failed"):
-        recorder.finalize_recorder_runtime(
-            runtime,
-            sleep_required=True,
-            recover_to_sleep=lambda **_kwargs: sleep_report(safe=True),
-            publish_state=lambda *_args, **_kwargs: None,
-            context_ok=lambda: True,
-            owner_grace_sleep=lambda _seconds: None,
-        )
-
-    assert calls[-2:] == ["camera_close", "robot_shutdown"]
-
-
-def test_finalizer_sleeps_responsive_robots_after_opening_failure(
-    monkeypatch,
-):
-    recorder = load_recorder()
-    runtime = fake_finalizer_runtime()
-    calls = []
-    monkeypatch.setattr(
-        recorder,
-        "_SAFE_STOP_CONTROLLER",
-        SimpleNamespace(
-            begin_cleanup=lambda: calls.append("begin_cleanup"),
-        ),
-    )
-    monkeypatch.setattr(
-        recorder,
-        "_restore_post_session_gripper_idle_modes",
-        lambda _robots: None,
-    )
-    monkeypatch.setattr(
-        recorder,
-        "robot_shutdown",
-        lambda: calls.append("robot_shutdown"),
-    )
-
-    recorder.finalize_recorder_runtime(
-        runtime,
-        sleep_required=True,
-        recover_to_sleep=lambda **_kwargs: (
-            calls.append("recover_to_sleep") or sleep_report(safe=True)
-        ),
-        publish_state=lambda *_args, **_kwargs: None,
-        context_ok=lambda: True,
-        owner_grace_sleep=lambda _seconds: None,
-    )
-
-    assert calls[:2] == ["begin_cleanup", "recover_to_sleep"]
-
-
-def test_finalizer_calls_shutdown_only_after_complete_verified_report(
-    monkeypatch,
-):
-    recorder = load_recorder()
-
-    def run(report):
-        runtime = fake_finalizer_runtime()
-        calls = []
-        monkeypatch.setattr(
-            recorder,
-            "_SAFE_STOP_CONTROLLER",
-            SimpleNamespace(begin_cleanup=lambda: None),
-        )
-        monkeypatch.setattr(
-            recorder,
-            "_restore_post_session_gripper_idle_modes",
-            lambda _robots: None,
-        )
-        monkeypatch.setattr(
-            recorder,
-            "robot_shutdown",
-            lambda: calls.append("robot_shutdown"),
-        )
-        recorder.finalize_recorder_runtime(
-            runtime,
-            sleep_required=True,
-                recover_to_sleep=lambda **_kwargs: report,
-                publish_state=lambda *_args, **_kwargs: None,
-                unsafe_hold=lambda **_kwargs: None,
-                context_ok=lambda: True,
-                owner_grace_sleep=lambda _seconds: None,
-        )
-        return runtime, calls
-
-    safe_runtime, safe_calls = run(sleep_report(safe=True))
-    unsafe_runtime, unsafe_calls = run(sleep_report(safe=False))
-
-    assert "robot_shutdown" in safe_calls
-    assert safe_runtime.health.stopped
-    assert "robot_shutdown" not in unsafe_calls
-    assert not unsafe_runtime.health.stopped
-
-
-def test_unsafe_report_enters_latched_hold_and_keeps_monitor_alive(
-    monkeypatch,
-):
-    recorder = load_recorder()
-    runtime = fake_finalizer_runtime()
-    states = []
-    hold_reports = []
-    monkeypatch.setattr(
-        recorder,
-        "_SAFE_STOP_CONTROLLER",
-        SimpleNamespace(begin_cleanup=lambda: None),
-    )
-    monkeypatch.setattr(
-        recorder,
-        "robot_shutdown",
-        lambda: pytest.fail("unsafe report must not shut down"),
-    )
-
-    recorder.finalize_recorder_runtime(
-        runtime,
-        sleep_required=True,
-        recover_to_sleep=lambda **_kwargs: sleep_report(safe=False),
-        publish_state=lambda state, report=None, **_kwargs: states.append(
-            state
-        ),
-        unsafe_hold=lambda **kwargs: hold_reports.append(
-            kwargs["report"]
-        ),
-        context_ok=lambda: True,
-        owner_grace_sleep=lambda _seconds: None,
-    )
-
-    assert states[-1] == "UNSAFE_HOLD"
-    assert hold_reports
-    assert not runtime.health.stopped
-
-
-def test_invalid_context_uses_external_recovery_without_parent_robot_calls(
-    monkeypatch,
-):
-    recorder = load_recorder()
-    runtime = fake_finalizer_runtime()
-    calls = []
-    runtime.camera_runtime = SimpleNamespace(
-        close=lambda: calls.append("camera_close"),
-    )
-
-    class Lease:
-        metadata = SimpleNamespace(
-            recovery_id="fallback-1",
-            owner_pid=123,
-            source="recorder",
-        )
-
-        def release(self):
-            calls.append("release")
-
-    monkeypatch.setattr(
-        recorder,
-        "_SAFE_STOP_CONTROLLER",
-        SimpleNamespace(
-            begin_cleanup=lambda: calls.append("begin_cleanup"),
-            enter_unsafe_hold=lambda: calls.append("enter_external"),
-            leave_unsafe_hold=lambda: calls.append("leave_external"),
-        ),
-    )
-    monkeypatch.setattr(
-        recorder,
-        "robot_shutdown",
-        lambda: pytest.fail(
-            "invalid parent context must not call robot_shutdown"
-        ),
-    )
-
-    report = recorder.finalize_recorder_runtime(
-        runtime,
-        sleep_required=True,
-        robot_name="aloha_stationary",
-        gravity_compensation_active=False,
-        context_ok=lambda: False,
-        lease_factory=lambda **_kwargs: Lease(),
-        recover_to_sleep=lambda **_kwargs: pytest.fail(
-            "invalid context must not run in-process recovery"
-        ),
-        external_recovery=lambda **kwargs: (
-            calls.append(("external", kwargs))
-            or sleep_report(safe=True)
-        ),
-        publish_state=lambda state, **kwargs: calls.append(
-            ("state", state, kwargs["context_ok"])
-        ),
-    )
-
-    assert report.safe_to_stop
-    assert (
-        "external",
-        {
-            "robot_name": "aloha_stationary",
-            "recovery_id": "fallback-1",
-            "gravity_compensation_active": False,
-        },
-    ) in calls
-    assert ("state", "EXTERNAL_RECOVERY_REQUIRED", False) in calls
-    assert calls.count("release") == 2
-    assert calls.count("camera_close") == 1
-    assert not runtime.health.stopped
-
-
-def test_recorder_safe_sleep_skips_gravity_service_when_inactive(
-    monkeypatch,
-):
-    recorder = load_recorder()
-    calls = []
-    monkeypatch.setattr(
-        recorder,
-        "_disable_gravity_compensation_bounded",
-        lambda _robot: pytest.fail(
-            "inactive gravity must not create or wait for a service"
-        ),
-    )
-    monkeypatch.setattr(
-        recorder,
-        "_set_operating_modes_bounded",
-        lambda *_args, **_kwargs: calls.append("mode"),
-    )
-    monkeypatch.setattr(
-        recorder,
-        "_torque_enable_bounded",
-        lambda *_args, **_kwargs: calls.append("torque"),
-    )
-
-    recorder._prepare_robot_for_safe_sleep(
-        "leader_left",
-        object(),
-        gravity_compensation_active=False,
-    )
-
-    assert calls == ["mode", "torque"]
 
 
 def test_prepare_episode_start_moves_home_once_then_rearms_current_pose(
@@ -1129,3 +798,294 @@ def test_recorder_wires_positive_health_and_opening_motion_options():
     assert "joint_state_moving_timeout must be positive" in source
     assert "joint_state_idle_timeout must be positive" in source
     assert "health_watchdog_rate_hz must be positive" in source
+
+
+class FakeRecoveryLease:
+    def __init__(self, calls, recovery_id):
+        self.calls = calls
+        self.metadata = SimpleNamespace(
+            recovery_id=recovery_id,
+            owner_pid=4321,
+            source="recorder",
+        )
+
+    def release(self):
+        self.calls.append(("lease_release", self.metadata.recovery_id))
+
+
+def external_finalizer_fakes(recorder, calls, *, drain_error=None):
+    class Worker:
+        def drain(self):
+            calls.append("save_drain")
+            if drain_error is not None:
+                raise drain_error
+
+    runtime = recorder.RecorderRuntime(
+        node=object(),
+        env=SimpleNamespace(robots={}),
+        health=SimpleNamespace(stop=lambda: calls.append("health_stop")),
+        health_subscriptions=[object()],
+        camera_runtime=SimpleNamespace(close=lambda: calls.append("camera_close")),
+    )
+    controller = SimpleNamespace(
+        begin_cleanup=lambda: calls.append("begin_cleanup"),
+        enter_unsafe_hold=lambda: calls.append("enter_unsafe"),
+        leave_unsafe_hold=lambda: calls.append("leave_unsafe"),
+        wait_for_safety_retry=lambda timeout: True,
+    )
+    return runtime, Worker(), controller
+
+
+@pytest.mark.parametrize(
+    "outcome_name",
+    [
+        "EXIT_SAVE_AND_SLEEP",
+        "EXIT_SAVE_WITHOUT_SLEEP",
+    ],
+)
+def test_external_finalizer_drains_quiesces_then_supervises(
+    monkeypatch, outcome_name
+):
+    recorder = load_recorder()
+    calls = []
+    runtime, worker, controller = external_finalizer_fakes(recorder, calls)
+    expected = sleep_report(safe=True)
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(
+        recorder,
+        "robot_shutdown",
+        lambda node: calls.append(("robot_shutdown", node)),
+    )
+
+    report = recorder.finalize_recorder_runtime(
+        runtime,
+        outcome=getattr(recorder.SessionOutcome, outcome_name),
+        save_worker=worker,
+        robot_name="aloha_stationary",
+        supervise_recovery=lambda **_kwargs: (
+            calls.append("external_recovery") or expected
+        ),
+        publish_state=lambda *_args, **_kwargs: None,
+        lease_factory=lambda **kwargs: FakeRecoveryLease(
+            calls, kwargs["recovery_id"]
+        ),
+    )
+
+    assert report is expected
+    assert calls.index("save_drain") < calls.index("camera_close")
+    assert calls.index(("robot_shutdown", runtime.node)) < calls.index(
+        "external_recovery"
+    )
+
+
+def test_external_finalizer_defers_save_error_until_child_is_safe(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+    save_error = RuntimeError("save drain failed")
+    runtime, worker, controller = external_finalizer_fakes(
+        recorder, calls, drain_error=save_error
+    )
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(recorder, "robot_shutdown", lambda _node: None)
+
+    with pytest.raises(RuntimeError, match="save drain failed") as raised:
+        recorder.finalize_recorder_runtime(
+            runtime,
+            outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+            save_worker=worker,
+            robot_name="aloha_stationary",
+            supervise_recovery=lambda **_kwargs: (
+                calls.append("child_safe") or sleep_report(safe=True)
+            ),
+            publish_state=lambda *_args, **_kwargs: None,
+            lease_factory=lambda **kwargs: FakeRecoveryLease(
+                calls, kwargs["recovery_id"]
+            ),
+        )
+
+    assert raised.value is save_error
+    assert "health_stop" in calls
+    assert "child_safe" in calls
+
+
+def test_quiesce_aggregates_camera_error_and_is_idempotent(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+
+    def close_camera():
+        calls.append("camera_close")
+        raise RuntimeError("camera failed")
+
+    runtime = recorder.RecorderRuntime(
+        node=object(),
+        env=object(),
+        health=SimpleNamespace(stop=lambda: calls.append("health_stop")),
+        health_subscriptions=[object()],
+        camera_runtime=SimpleNamespace(close=close_camera),
+    )
+    monkeypatch.setattr(
+        recorder,
+        "robot_shutdown",
+        lambda node: calls.append(("robot_shutdown", node)),
+    )
+
+    with pytest.raises(
+        recorder.RecorderRuntimeShutdownError, match="camera.close"
+    ):
+        recorder._quiesce_recorder_runtime(runtime)
+    recorder._quiesce_recorder_runtime(runtime)
+
+    assert calls == [
+        "camera_close",
+        "health_stop",
+        ("robot_shutdown", runtime.node),
+    ]
+    assert runtime.health_subscriptions == []
+    assert runtime.camera_runtime is None
+
+
+def test_finalizer_defers_quiesce_error_until_external_safe(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+    runtime, worker, controller = external_finalizer_fakes(recorder, calls)
+
+    def close_camera():
+        calls.append("camera_close")
+        raise RuntimeError("camera failed")
+
+    runtime.camera_runtime.close = close_camera
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(
+        recorder,
+        "robot_shutdown",
+        lambda node: calls.append(("robot_shutdown", node)),
+    )
+
+    with pytest.raises(
+        recorder.RecorderRuntimeShutdownError, match="camera.close"
+    ):
+        recorder.finalize_recorder_runtime(
+            runtime,
+            outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+            save_worker=worker,
+            robot_name="aloha_stationary",
+            supervise_recovery=lambda **_kwargs: (
+                calls.append("child_safe") or sleep_report(safe=True)
+            ),
+            publish_state=lambda *_args, **_kwargs: None,
+            lease_factory=lambda **kwargs: FakeRecoveryLease(
+                calls, kwargs["recovery_id"]
+            ),
+        )
+
+    assert "health_stop" in calls
+    assert runtime.health_subscriptions == []
+    assert ("robot_shutdown", runtime.node) in calls
+    assert "child_safe" in calls
+
+
+def test_finalizer_handoff_callbacks_hold_lease_until_explicit_retry(
+    monkeypatch,
+):
+    recorder = load_recorder()
+    calls = []
+    runtime, worker, controller = external_finalizer_fakes(recorder, calls)
+    retries = iter((False, False, True))
+    controller.wait_for_safety_retry = lambda timeout: (
+        calls.append(("retry_wait", timeout)) or next(retries)
+    )
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(recorder, "robot_shutdown", lambda _node: None)
+
+    def lease_factory(**kwargs):
+        calls.append(("lease_acquire", kwargs.copy()))
+        return FakeRecoveryLease(calls, kwargs["recovery_id"])
+
+    def supervise(**kwargs):
+        kwargs["prepare_attempt"]("attempt-1")
+        kwargs["wait_for_restart"]("attempt-1", RuntimeError("early exit"))
+        calls.append("respawn_allowed")
+        return sleep_report(safe=True)
+
+    recorder.finalize_recorder_runtime(
+        runtime,
+        outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+        save_worker=worker,
+        robot_name="aloha_stationary",
+        supervise_recovery=supervise,
+        publish_state=lambda state, **kwargs: calls.append(
+            ("state", state, kwargs)
+        ),
+        lease_factory=lease_factory,
+        logger=lambda message: calls.append(("log", message)),
+        clock=iter((0.0, 0.2, 2.0)).__next__,
+    )
+
+    acquired = [item for item in calls if item[0] == "lease_acquire"]
+    assert [item[1]["recovery_id"] for item in acquired] == [
+        "attempt-1",
+        "attempt-1",
+    ]
+    states = [item for item in calls if item[0] == "state"]
+    assert states[0][1] == "EXTERNAL_RECOVERY_REQUIRED"
+    assert states[0][2]["context_ok"] is False
+    assert states[1][1] == "UNSAFE_HOLD"
+    assert calls.count(("retry_wait", 1.0)) == 3
+    assert len([item for item in calls if item[0] == "log"]) <= 2
+    wait_release = max(
+        index
+        for index, item in enumerate(calls)
+        if item == ("lease_release", "attempt-1")
+    )
+    assert wait_release < calls.index("respawn_allowed")
+
+
+def test_finalizer_latches_unsafe_controller_around_supervision(monkeypatch):
+    recorder = load_recorder()
+    calls = []
+    runtime, worker, _controller = external_finalizer_fakes(recorder, calls)
+    stop_no_save = threading.Event()
+    controller = recorder.SafeStopController(
+        stop_no_save,
+        threading.Event(),
+        threading.Event(),
+        interrupt_main=lambda: pytest.fail("must not interrupt supervision"),
+        logger=lambda message: calls.append(("signal_log", message)),
+    )
+    monkeypatch.setattr(recorder, "_SAFE_STOP_CONTROLLER", controller)
+    monkeypatch.setattr(recorder, "robot_shutdown", lambda _node: None)
+
+    def supervise(**_kwargs):
+        calls.append("supervising")
+        controller.handle_sigint()
+        controller.handle_sigterm()
+        calls.append("signals_ignored")
+        return sleep_report(safe=True)
+
+    recorder.finalize_recorder_runtime(
+        runtime,
+        outcome=recorder.SessionOutcome.EXIT_SAVE_AND_SLEEP,
+        save_worker=worker,
+        robot_name="aloha_stationary",
+        supervise_recovery=supervise,
+        publish_state=lambda *_args, **_kwargs: None,
+        lease_factory=lambda **kwargs: FakeRecoveryLease(
+            calls, kwargs["recovery_id"]
+        ),
+    )
+
+    assert calls.index("supervising") < calls.index("signals_ignored")
+    assert not stop_no_save.is_set()
+    assert len([item for item in calls if item[0] == "signal_log"]) == 2
+    assert controller._unsafe_hold is False
+
+
+def test_finalizer_source_has_no_parent_arm_recovery_path():
+    source = RECORDER.read_text(encoding="utf-8")
+    finalizer = source.split("def finalize_recorder_runtime(", 1)[1].split(
+        "def capture_one_episode(", 1
+    )[0]
+
+    assert "_recover_runtime_to_sleep" not in finalizer
+    assert "recover_robots_to_sleep" not in finalizer
+    assert "_restore_post_session_gripper_idle_modes" not in finalizer

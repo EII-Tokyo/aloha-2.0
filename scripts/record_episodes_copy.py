@@ -38,7 +38,7 @@ from aloha.episode_image_spool import (
     EpisodeImageSpoolWriter,
     strip_and_spool_timestep,
 )
-from aloha.external_recovery import run_external_recovery
+from aloha.external_recovery import supervise_external_recovery
 from aloha.episode_serialization import (
     EpisodeSavePayload,
     build_camera_map,
@@ -67,7 +67,6 @@ from aloha.episode_attempt import (
 )
 from aloha.gripper_control import (
     configure_follower_gripper_mode,
-    restore_gripper_idle_modes,
 )
 from aloha.interbotix_service import (
     set_gravity_compensation_with_timeout,
@@ -92,16 +91,11 @@ from aloha.robot_health import (
 )
 from aloha.safe_motion import move_robots_guarded, plan_motion_duration
 from aloha.safe_sleep import (
-    SAFE_SLEEP_MIN_SECONDS,
-    RobotSleepResult,
     SafeSleepReport,
-    SleepStatus,
-    recover_robots_to_sleep,
 )
 from aloha.safe_sleep_runtime import initialize_ros_context
 from aloha.safe_stop import (
     SafeStopController,
-    hold_unsafe_until_safe,
 )
 from aloha.safety_state import RecoveryIdentity, publish_safety_state
 
@@ -304,15 +298,6 @@ def _torque_enable_bounded(
         name,
         enable,
         timeout_sec=INTERBOTIX_RETURN_SERVICE_TIMEOUT_SEC,
-    )
-
-
-def _restore_post_session_gripper_idle_modes(robots) -> None:
-    restore_gripper_idle_modes(
-        robots,
-        configure_follower_gripper=_configure_follower_gripper_mode_bounded,
-        torque_enable=_torque_enable_bounded,
-        logger=print,
     )
 
 
@@ -1412,6 +1397,11 @@ class RecorderRuntime:
     camera_runtime: object | None = None
     dt: float = 0.02
     home_initialized: bool = False
+    quiesced: bool = False
+
+
+class RecorderRuntimeShutdownError(RuntimeError):
+    """Recorder ROS teardown failed after all stages were attempted."""
 
 
 def hold_leaders_for_current_pose_rearm(
@@ -1756,240 +1746,137 @@ def _expected_joint_state_names(robot) -> set[str]:
     return expected
 
 
-def _prepare_robot_for_safe_sleep(
-    robot_name: str,
-    robot,
-    *,
-    gravity_compensation_active: bool,
-) -> None:
-    if (
-        gravity_compensation_active
-        and robot_name.startswith("leader_")
-    ):
-        _disable_gravity_compensation_bounded(robot)
-    _set_operating_modes_bounded(
-        robot,
-        "group",
-        "arm",
-        "position",
-    )
-    _torque_enable_bounded(
-        robot,
-        "group",
-        "arm",
-        True,
-    )
+def _quiesce_recorder_runtime(runtime: RecorderRuntime) -> None:
+    """Permanently stop the recorder ROS runtime without moving a robot."""
 
+    if runtime.quiesced:
+        return
+    runtime.quiesced = True
+    failures = []
 
-def _torque_off_robot_for_safe_sleep(
-    _robot_name: str,
-    robot,
-) -> None:
-    _torque_enable_bounded(
-        robot,
-        "group",
-        "arm",
-        False,
-    )
+    camera = runtime.camera_runtime
+    runtime.camera_runtime = None
+    if camera is not None:
+        try:
+            camera.close()
+        except BaseException as exc:
+            failures.append(("camera.close", exc))
 
+    try:
+        runtime.health.stop()
+    except BaseException as exc:
+        failures.append(("health.stop", exc))
 
-def _recover_runtime_to_sleep(
-    *,
-    runtime: RecorderRuntime,
-    safe_sleep_positions=None,
-    gravity_compensation_active: bool = False,
-) -> SafeSleepReport:
-    return recover_robots_to_sleep(
-        robots=getattr(runtime.env, "robots", {}),
-        health=runtime.health,
-        prepare_robot=lambda robot_name, robot: (
-            _prepare_robot_for_safe_sleep(
-                robot_name,
-                robot,
-                gravity_compensation_active=(
-                    gravity_compensation_active
-                ),
-            )
-        ),
-        torque_off_robot=_torque_off_robot_for_safe_sleep,
-        read_positions=get_arm_joint_positions,
-        safe_sleep_positions=safe_sleep_positions or {},
-        dt=runtime.dt,
-        minimum_seconds=SAFE_SLEEP_MIN_SECONDS,
-        max_joint_speed=_OPENING_MAX_JOINT_SPEED,
-        moving_timeout=_JOINT_STATE_MOVING_TIMEOUT,
-        idle_timeout=_JOINT_STATE_IDLE_TIMEOUT,
-        stop_requested=lambda: False,
-        logger=print,
-    )
+    try:
+        runtime.health_subscriptions.clear()
+    except BaseException as exc:
+        failures.append(("subscriptions.clear", exc))
 
+    try:
+        robot_shutdown(runtime.node)
+    except BaseException as exc:
+        failures.append(("robot_shutdown", exc))
 
-def _failed_recovery_report(
-    runtime: RecorderRuntime,
-    error: BaseException,
-) -> SafeSleepReport:
-    return SafeSleepReport(
-        results={
-            robot_name: RobotSleepResult(
-                robot_name=robot_name,
-                status=SleepStatus.FAILED,
-                max_error_rad=None,
-                reason=f"{type(error).__name__}: {error}",
-            )
-            for robot_name in getattr(runtime.env, "robots", {})
-        }
-    )
-
-
-def _hold_unsafe_runtime(
-    *,
-    runtime: RecorderRuntime,
-    report: SafeSleepReport,
-    recover_to_sleep,
-    publish_state,
-    log_interval_seconds: float = 10.0,
-    clock=time.monotonic,
-) -> SafeSleepReport:
-    """Keep ROS alive until the operator explicitly retries a safe recovery."""
-    return hold_unsafe_until_safe(
-        controller=_SAFE_STOP_CONTROLLER,
-        report=report,
-        retry_recovery=lambda: recover_to_sleep(runtime=runtime),
-        publish_state=publish_state,
-        logger=print,
-        log_interval_seconds=log_interval_seconds,
-        clock=clock,
-    )
+    if failures:
+        details = "; ".join(
+            f"{stage}: {type(error).__name__}: {error}"
+            for stage, error in failures
+        )
+        raise RecorderRuntimeShutdownError(details)
 
 
 def finalize_recorder_runtime(
     runtime: RecorderRuntime,
     *,
-    sleep_required: bool,
-    robot_name: str | None = None,
-    safe_sleep_positions=None,
+    outcome: SessionOutcome,
+    save_worker: SaveWorker,
+    robot_name: str,
     gravity_compensation_active: bool = False,
-    recover_to_sleep=None,
+    supervise_recovery=supervise_external_recovery,
     publish_state=publish_safety_state,
-    unsafe_hold=None,
-    context_ok=rclpy.ok,
-    lease_factory=None,
-    external_recovery=None,
-    owner_grace_sleep=time.sleep,
-    owner_grace_seconds: float = _SAFE_STATE_OWNER_GRACE_SECONDS,
+    lease_factory=RecoveryLease.acquire,
+    clock=time.monotonic,
+    logger=print,
+    log_interval_seconds: float = 10.0,
 ) -> SafeSleepReport:
-    """Only release the ROS runtime after every arm has verified sleep."""
+    """Quiesce the recorder and hand all recovery to standalone children."""
 
     _SAFE_STOP_CONTROLLER.begin_cleanup()
-    if not sleep_required:
-        print(
-            "[safe-sleep] 安全策略覆盖 skip-sleep：关闭前仍需逐臂确认 "
-            "sleep。"
-        )
-    configured_robot = robot_name or _GLOBAL_ROBOT_BASE or "unknown"
-    recover = recover_to_sleep or (
-        lambda *, runtime: _recover_runtime_to_sleep(
-            runtime=runtime,
-            safe_sleep_positions=safe_sleep_positions,
-            gravity_compensation_active=(
-                gravity_compensation_active
-            ),
-        )
-    )
-    hold = unsafe_hold or _hold_unsafe_runtime
-    acquire_lease = lease_factory or RecoveryLease.acquire
-    lease = acquire_lease(
-        source="recorder",
-        robot=configured_robot,
-    )
-    identity = RecoveryIdentity(
-        recovery_id=lease.metadata.recovery_id,
-        owner_pid=lease.metadata.owner_pid,
-        source=lease.metadata.source,
-    )
+    deferred_errors = []
+    try:
+        save_worker.drain()
+    except BaseException as exc:
+        deferred_errors.append(exc)
+    try:
+        _quiesce_recorder_runtime(runtime)
+    except BaseException as exc:
+        deferred_errors.append(exc)
 
-    def publish_owned_state(state, *, report=None, context=None):
+    def publish_for_lease(lease, state):
         publish_state(
             state,
-            report=report,
-            recovery=identity,
-            context_ok=(
-                context_ok() if context is None else context
+            recovery=RecoveryIdentity(
+                recovery_id=lease.metadata.recovery_id,
+                owner_pid=lease.metadata.owner_pid,
+                source=lease.metadata.source,
             ),
+            context_ok=False,
         )
 
-    try:
-        if context_ok():
-            publish_owned_state("RECOVERY_IN_PROGRESS")
-            try:
-                report = recover(runtime=runtime)
-            except BaseException as exc:
-                print(
-                    "[safe-sleep] 回收协调器异常，进入 UNSAFE_HOLD: "
-                    f"{exc}"
-                )
-                report = _failed_recovery_report(runtime, exc)
-
-            if not report.safe_to_stop:
-                publish_owned_state("UNSAFE_HOLD", report=report)
-                recovered_report = hold(
-                    runtime=runtime,
-                    report=report,
-                    recover_to_sleep=recover,
-                    publish_state=publish_owned_state,
-                )
-                if (
-                    recovered_report is None
-                    or not recovered_report.safe_to_stop
-                ):
-                    return report
-                report = recovered_report
-
-            publish_owned_state("SAFE_TO_STOP", report=report)
-            owner_grace_sleep(owner_grace_seconds)
-            all_robots = getattr(runtime.env, "robots", {})
-            _restore_post_session_gripper_idle_modes(all_robots)
-            runtime.health.stop()
-            try:
-                if runtime.camera_runtime is not None:
-                    runtime.camera_runtime.close()
-            finally:
-                robot_shutdown()
-            return report
-        else:
-            publish_owned_state(
+    def prepare_attempt(recovery_id):
+        lease = lease_factory(
+            source="recorder",
+            robot=robot_name,
+            recovery_id=recovery_id,
+        )
+        try:
+            publish_for_lease(
+                lease,
                 "EXTERNAL_RECOVERY_REQUIRED",
-                context=False,
             )
-            recovery_id = identity.recovery_id
+        finally:
             lease.release()
-            _SAFE_STOP_CONTROLLER.enter_unsafe_hold()
-            try:
-                if external_recovery is not None:
-                    return external_recovery(
-                        robot_name=configured_robot,
-                        recovery_id=recovery_id,
-                        gravity_compensation_active=(
-                            gravity_compensation_active
-                        ),
+
+    def wait_for_restart(recovery_id, error):
+        lease = lease_factory(
+            source="recorder",
+            robot=robot_name,
+            recovery_id=recovery_id,
+        )
+        try:
+            publish_for_lease(lease, "UNSAFE_HOLD")
+            last_log = float("-inf")
+            while not _SAFE_STOP_CONTROLLER.wait_for_safety_retry(
+                timeout=1.0
+            ):
+                now = clock()
+                if now - last_log >= log_interval_seconds:
+                    logger(
+                        "[UNSAFE_HOLD] standalone recovery exited; "
+                        f"recovery_id={recovery_id}; error={error}. "
+                        "Press s to retry."
                     )
-                return run_external_recovery(
-                    robot_name=configured_robot,
-                    recovery_id=recovery_id,
-                    gravity_compensation_active=(
-                        gravity_compensation_active
-                    ),
-                    sleep_script=Path(__file__).with_name("sleep.py"),
-                    retry_requested=(
-                        _SAFE_STOP_CONTROLLER.wait_for_safety_retry
-                    ),
-                )
-            finally:
-                _SAFE_STOP_CONTROLLER.leave_unsafe_hold()
-                if runtime.camera_runtime is not None:
-                    runtime.camera_runtime.close()
+                    last_log = now
+        finally:
+            lease.release()
+
+    _SAFE_STOP_CONTROLLER.enter_unsafe_hold()
+    try:
+        report = supervise_recovery(
+            robot_name=robot_name,
+            gravity_compensation_active=gravity_compensation_active,
+            sleep_script=Path(__file__).with_name("sleep.py"),
+            retry_requested=_SAFE_STOP_CONTROLLER.wait_for_safety_retry,
+            prepare_attempt=prepare_attempt,
+            wait_for_restart=wait_for_restart,
+            logger=logger,
+        )
     finally:
-        lease.release()
+        _SAFE_STOP_CONTROLLER.leave_unsafe_hold()
+
+    if deferred_errors:
+        raise deferred_errors[0]
+    return report
 
 
 def capture_one_episode(
