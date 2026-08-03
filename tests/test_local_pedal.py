@@ -353,3 +353,84 @@ def test_recorder_wires_pedal_debounce_option():
     assert '"--pedal-debounce-seconds"' in source
     assert 'args.get("pedal_debounce_seconds", 1.0)' in source
     assert "debounce_seconds=pedal_debounce_seconds" in source
+
+
+def test_listener_runtime_eof_reports_failure_once_without_reopening():
+    failures = []
+    opens = []
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda path, _flags: opens.append(path) or 31,
+        grab_device=lambda _fd: None,
+        release_device=lambda _fd: None,
+        close_device=lambda _fd: None,
+        read_device=lambda _fd, _size: b"",
+        wait_readable=lambda read, _write, _errors, _timeout: (read, [], []),
+        on_failure=failures.append,
+        poll_interval=0.01,
+    )
+
+    listener.start()
+    try:
+        wait_until(lambda: len(failures) == 1)
+        time.sleep(0.03)
+    finally:
+        listener.close()
+
+    assert len(failures) == 1
+    assert "ended" in str(failures[0]).lower()
+    assert opens == ["/stable/pedal"]
+
+
+def test_listener_runtime_read_error_reports_failure_once():
+    failures = []
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda _path, _flags: 37,
+        grab_device=lambda _fd: None,
+        release_device=lambda _fd: None,
+        close_device=lambda _fd: None,
+        read_device=lambda _fd, _size: (_ for _ in ()).throw(
+            OSError("disconnected")
+        ),
+        wait_readable=lambda read, _write, _errors, _timeout: (read, [], []),
+        on_failure=failures.append,
+        poll_interval=0.01,
+    )
+
+    listener.start()
+    try:
+        wait_until(lambda: len(failures) == 1)
+    finally:
+        listener.close()
+
+    assert len(failures) == 1
+    assert "disconnected" in str(failures[0])
+
+
+def test_listener_runtime_wait_error_reports_failure_once():
+    failures = []
+    listener = FootPedalListener(
+        "/stable/pedal",
+        lambda: None,
+        open_device=lambda _path, _flags: 41,
+        grab_device=lambda _fd: None,
+        release_device=lambda _fd: None,
+        close_device=lambda _fd: None,
+        wait_readable=lambda *_args: (_ for _ in ()).throw(
+            OSError("poll failed")
+        ),
+        on_failure=failures.append,
+        poll_interval=0.01,
+    )
+
+    listener.start()
+    try:
+        wait_until(lambda: len(failures) == 1)
+    finally:
+        listener.close()
+
+    assert len(failures) == 1
+    assert "poll failed" in str(failures[0])

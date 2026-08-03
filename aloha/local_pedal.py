@@ -205,6 +205,17 @@ class FootPedalListener:
             if not self._stop.is_set():
                 self._report_failure(exc)
 
+    def _report_failure(self, error: BaseException) -> None:
+        with self._state_lock:
+            if self._failure_reported:
+                return
+            self._failure_reported = True
+        self._logger(
+            "[foot-pedal] runtime device failure; requesting "
+            f"no-save safe stop: {error}"
+        )
+        self._on_failure(error)
+
     def _read_open_device(self, descriptor: int) -> None:
         decoder = FootPedalEventDecoder(
             debounce_seconds=self._debounce_seconds,
@@ -221,7 +232,7 @@ class FootPedalListener:
                 continue
             data = self._read_device(descriptor, INPUT_EVENT_STRUCT.size * 64)
             if not data:
-                return
+                raise OSError("foot pedal event stream ended")
             for command in decoder.feed(data):
                 if command == "b":
                     self._on_press()
