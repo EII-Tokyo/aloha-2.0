@@ -260,6 +260,11 @@ def capture_one_episode(
       - "ABORT_SAVE"：按 m/r 触发，已保存（m 会 sleep，r 不 sleep）
       - "ABORT_NO_SAVE"：Ctrl+C 或 s 触发，不保存（Ctrl+C 会 sleep，s 不 sleep）
     """
+    # GoPro gate: both USB identities and HyperSmooth before real hardware.
+    import runpy as _camera_runpy
+    from pathlib import Path as _CameraPath
+    _verify_cameras = _camera_runpy.run_path(str(_CameraPath(__file__).resolve().with_name("eii_gopro_guard.py")))["require_off"]
+    _verify_cameras()
     IS_MOBILE = config.get("base", False)
     DT = 1 / config.get("fps", 50)
 
@@ -541,6 +546,11 @@ def debug() -> None:
 
 def main(args: Dict[str, any]) -> None:
     """Main 入口：支持 Ctrl+C、m、s、r 的优雅退出。"""
+    # GoPro gate: both USB identities and HyperSmooth before real hardware.
+    import runpy as _camera_runpy
+    from pathlib import Path as _CameraPath
+    _verify_cameras = _camera_runpy.run_path(str(_CameraPath(__file__).resolve().with_name("eii_gopro_guard.py")))["require_off"]
+    _verify_cameras()
     global _GLOBAL_ROBOT_BASE
     torque_base = args.get("enable_base_torque", False)
     gravity_compensation = args.get("gravity_compensation", False)
