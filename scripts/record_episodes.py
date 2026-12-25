@@ -189,6 +189,11 @@ def capture_one_episode(
     :return: True if data collection is successful; False if data quality is low.
     """
     # Determine if the robot has a mobile base and set the control frequency
+    # GoPro gate: both USB identities and HyperSmooth before real hardware.
+    import runpy as _camera_runpy
+    from pathlib import Path as _CameraPath
+    _verify_cameras = _camera_runpy.run_path(str(_CameraPath(__file__).resolve().with_name("eii_gopro_guard.py")))["require_off"]
+    _verify_cameras()
     IS_MOBILE = config.get("base", False)
     DT = 1 / config.get("fps", 50)
 
@@ -485,6 +490,11 @@ def main(args: Dict[str, any]) -> None:
         - "episode_idx" (Optional[int]): Episode index for dataset naming; if None, auto-indexing is used.
     """
     # Retrieve arguments and configuration settings
+    # GoPro gate: both USB identities and HyperSmooth before real hardware.
+    import runpy as _camera_runpy
+    from pathlib import Path as _CameraPath
+    _verify_cameras = _camera_runpy.run_path(str(_CameraPath(__file__).resolve().with_name("eii_gopro_guard.py")))["require_off"]
+    _verify_cameras()
     torque_base = args.get("enable_base_torque", False)
     gravity_compensation = args.get("gravity_compensation", False)
     robot_base = args.get("robot", "")
