@@ -2077,6 +2077,11 @@ def capture_one_episode(
     joint_state_moving_timeout: float = _JOINT_STATE_MOVING_TIMEOUT,
 ) -> SessionOutcome:
     """使用进程级运行时采集、验证并原子完成一条 episode。"""
+    # GoPro gate: both USB identities and HyperSmooth before real hardware.
+    import runpy as _camera_runpy
+    from pathlib import Path as _CameraPath
+    _verify_cameras = _camera_runpy.run_path(str(_CameraPath(__file__).resolve().with_name("eii_gopro_guard.py")))["require_off"]
+    _verify_cameras()
     IS_MOBILE = config.get("base", False)
     DT = 1 / config.get("fps", 50)
     joint_unwrapper = (
@@ -2746,6 +2751,11 @@ def debug() -> None:
 
 def main(args: Dict[str, any]) -> None:
     """Main 入口：支持 Ctrl+C、m、s、r 的优雅退出。"""
+    # GoPro gate: both USB identities and HyperSmooth before real hardware.
+    import runpy as _camera_runpy
+    from pathlib import Path as _CameraPath
+    _verify_cameras = _camera_runpy.run_path(str(_CameraPath(__file__).resolve().with_name("eii_gopro_guard.py")))["require_off"]
+    _verify_cameras()
     global _GLOBAL_ROBOT_BASE
     global _ENABLE_RANDOM_START_POSITIONS
     global _SAVE_RETURN_TO_START_DATA_ON_B

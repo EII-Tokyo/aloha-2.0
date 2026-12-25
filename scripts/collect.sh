@@ -287,6 +287,10 @@ if [[ "$MODE" == "dry-run" ]]; then
     exit 0
 fi
 
+if [[ "$MODE" == "run" && "${WORKFLOW:-record}" == "record" ]]; then
+    python3 "$REPO_ROOT/scripts/eii_gopro_guard.py" --enforce
+fi
+
 if container_exists; then
     check "validating existing ${CONTAINER_NAME}"
     validate_container

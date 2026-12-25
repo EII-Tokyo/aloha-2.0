@@ -209,6 +209,11 @@ def capture_one_episode(
     :return: 数据收集成功返回True；数据质量低返回False / True if data collection is successful; False if data quality is low.
     """
     # 确定机器人是否有移动底座并设置控制频率 / Determine if the robot has a mobile base and set the control frequency
+    # GoPro gate: both USB identities and HyperSmooth before real hardware.
+    import runpy as _camera_runpy
+    from pathlib import Path as _CameraPath
+    _verify_cameras = _camera_runpy.run_path(str(_CameraPath(__file__).resolve().with_name("eii_gopro_guard.py")))["require_off"]
+    _verify_cameras()
     IS_MOBILE = config.get("base", False)  # 检查是否为移动机器人 / Check if it's a mobile robot
     DT = 1 / config.get("fps", 50)         # 控制周期，默认50Hz / Control period, default 50Hz
 
@@ -502,6 +507,11 @@ def main(args: Dict[str, any]) -> None:
         - "episode_idx" (Optional[int]): 用于数据集命名的片段索引；如果为None，则使用自动索引 / Episode index for dataset naming; if None, auto-indexing is used.
     """
     # 检索参数和配置设置 / Retrieve arguments and configuration settings
+    # GoPro gate: both USB identities and HyperSmooth before real hardware.
+    import runpy as _camera_runpy
+    from pathlib import Path as _CameraPath
+    _verify_cameras = _camera_runpy.run_path(str(_CameraPath(__file__).resolve().with_name("eii_gopro_guard.py")))["require_off"]
+    _verify_cameras()
     torque_base = args.get("enable_base_torque", False)      # 底座扭矩设置 / Base torque setting
     gravity_compensation = args.get("gravity_compensation", False)  # 重力补偿设置 / Gravity compensation setting
     robot_base = args.get("robot", "")                      # 机器人基础配置 / Robot base configuration
